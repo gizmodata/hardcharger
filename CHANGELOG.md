@@ -7,6 +7,23 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A prepared statement on a DuckLake catalog could crash the server**
+  ([#93](https://github.com/gizmodata/hardcharger/issues/93)). A statement prepared with bound
+  parameters (an ADBC `executemany`, a dbt seed, any `INSERT ... VALUES (?, ?)` a driver prepares
+  and runs again) was planned in one transaction and run in a later one. When another session
+  changed the DuckLake catalog's schema in between (`CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`,
+  `DROP TABLE`), or ran `ducklake_expire_snapshots()`, DuckLake freed the catalog entries the plan
+  still pointed to, and the server could die with SIGSEGV or SIGBUS. The administrator, and every
+  session of a server without an access-control store, were exposed; access-control store users
+  were not. Now a prepared statement that touches a DuckLake catalog is bound and planned again
+  in the transaction that runs it, from its parsed form, unless it was prepared in that same open
+  transaction; this adds a fraction of a millisecond to such an execution and no metadata queries.
+  Statements on other catalogs keep their plan. Upstream: duckdb/ducklake#1911, duckdb/duckdb#28326.
+- A prepared statement on a DuckLake catalog whose unqualified names now resolve to another catalog
+  (after `USE`) is refused with "Prepare the statement again" instead of running there.
+
 ## [2.14.0] - 2026-11-22
 
 ### Highlights

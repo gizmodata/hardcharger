@@ -1081,6 +1081,9 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
     guard_ = access->Bind(connection(), std::move(who));
   }
   if (principal_.role == "readonly") authz::BindReadOnlySession(connection(), principal_.name);
+  // Every session, the administrator's and those of a server without access control
+  // included: prepared DuckLake statements are bound again where they run (issue #93).
+  authz::BindDuckLakePlanGuard(connection());
   runtime_.sessions.Add(this, capped);
   runtime_.metrics.CountSessionOpened();
   if (runtime_.instrumentation != nullptr) runtime_.instrumentation->SessionStarted(*this);

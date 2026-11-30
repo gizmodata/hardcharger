@@ -3279,7 +3279,7 @@ dd::RebindQueryInfo RbacSessionState::FinalizePrepareLocked(dd::PreparedStatemen
 
 dd::RebindQueryInfo RbacSessionState::RebindIfGrantsChanged(
     const dd::PreparedStatementData&) {
-  if (bypassed() || administrator_) return dd::RebindQueryInfo::DO_NOT_REBIND;
+  if (!RebindsEveryRun()) return dd::RebindQueryInfo::DO_NOT_REBIND;
   // Every run is planned and checked again: a prepared statement's address can be reused
   // by another statement, so it cannot identify a previously checked plan. Store users
   // also re-plan while acting as System Admin, so SET/RESET ROLE and policy exemptions

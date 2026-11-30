@@ -295,6 +295,7 @@ add_library(hardcharger_authz OBJECT
   src/authz/authz.cc
   src/authz/ddl.cc
   src/authz/ducklake_calls.cc
+  src/authz/ducklake_plan_guard.cc
   src/authz/enforcement.cc
   src/authz/engine.cc
   src/authz/extension_cpu_guard.cc
