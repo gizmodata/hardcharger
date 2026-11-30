@@ -220,11 +220,17 @@ def test_concurrent_prepared_writes_and_schema_changes(server):
                     response = execute(session=loader, prepared_id=prepared["prepared_id"],
                                        parameters=[f"key-{row}", 4994948184064830045 - row])
                     assert server.process.poll() is None, f"the server died: {server.log()[-4000:]}"
+                    outcome = response.text
                     if response.status_code in (200, 201):
-                        break
-                    assert "onflict" in response.text or "Failed to commit" in response.text, response.text
+                        doc = response.json()
+                        if doc.get("state") not in (None, "succeeded", "failed", "cancelled"):
+                            doc = loader.wait_done(statement_id=doc["statement_id"])
+                        if doc.get("state") in (None, "succeeded"):
+                            break
+                        outcome = str(doc)
+                    assert "onflict" in outcome or "Failed to commit" in outcome, outcome
                 else:
-                    pytest.fail(reason=f"row {row} kept conflicting: {response.text}")
+                    pytest.fail(reason=f"row {row} kept conflicting: {outcome}")
             assert session.scalar(sql=f"SELECT count(*) FROM {table}_ids") == rows
             retried(session=session, sql=f"DROP TABLE {table}_ids")
             retried(session=session, sql=f"DROP TABLE {table}")
