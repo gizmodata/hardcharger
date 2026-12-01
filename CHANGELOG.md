@@ -23,6 +23,8 @@ own changelog in `python/CHANGELOG.md`.
   adds about 0.2 ms of server CPU to a prepared DuckLake write run in autocommit, and no extra
   queries to the DuckLake metadata catalog. Statements on other catalogs keep their plan.
   Upstream: duckdb/ducklake#1911, duckdb/duckdb#28326.
+- Bulk ingest now refuses the server's own catalogs (the instrumentation and log catalogs), as SQL
+  already did, for every session.
 
 ### Changed
 
