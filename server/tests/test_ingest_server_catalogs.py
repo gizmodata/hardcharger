@@ -4,8 +4,12 @@ create, replace, also as a partitioned ingest) is refused the same way, whoever 
 however the target names the catalog, and the catalog's tables are left as they were.
 """
 
+import time
+
 import pyarrow as pa
 import pytest
+
+from conftest import TIMEOUT_SCALE
 
 from rbac import ChargewireError, expect_allowed, start_rbac_server
 
@@ -40,7 +44,10 @@ TARGETS = [("append", "sql_statements", INSTR, "main"), ("replace", "sql_stateme
 def test_the_administrator_cannot_ingest_into_the_instrumentation_catalog(server):
     admin = server.admin()
     admin.execute(sql="SELECT 'something to log'")
-    before = statement_log(session=admin)
+    # Instrumentation writes in the background: wait until the log has rows.
+    deadline = time.monotonic() + 30 * TIMEOUT_SCALE
+    while not (before := statement_log(session=admin))["has_rows"] and time.monotonic() < deadline:
+        time.sleep(0.1)
     assert before["has_rows"] and "sql_text" in before["columns"], before
     for mode, table, catalog, schema in TARGETS:
         response = admin.ingest(table=ROWS, name=table, mode=mode, catalog=catalog, schema=schema)
