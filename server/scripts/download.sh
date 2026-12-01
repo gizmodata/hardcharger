@@ -66,6 +66,10 @@ hardcharger_download() {
     http://127.0.0.1:*|http://127.0.0.1/*) proto='=http' ;;
     *) echo "hardcharger_download: $url is not an https URL" >&2; return 2 ;;
   esac
+  # A complete earlier download of the pinned file is used as is.
+  if [ -n "$want" ] && [ -f "$file" ] && [ "$(_hardcharger_sha256 "$file")" = "$want" ]; then
+    return 0
+  fi
   _hardcharger_attempts "Download of $url" _hardcharger_curl "$url" "$file" "$proto" || return
   if [ -n "$want" ]; then
     have=$(_hardcharger_sha256 "$file")

@@ -10,7 +10,7 @@ cat > "$context/Dockerfile" <<'EOF'
 ARG IMAGE
 FROM ${IMAGE}
 USER root
-RUN apt-get update && apt-get install --no-install-recommends -y python3-venv \
+RUN apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install --no-install-recommends -y python3-venv \
  && python3 -m venv /test-env \
  && /test-env/bin/pip install --no-cache-dir 'adbc-driver-manager==1.12.0' 'pyarrow==26.0.0'
 COPY test-adbc.py /test-adbc.py

@@ -7,8 +7,8 @@
 FROM ubuntu:24.04
 
 ARG TARGETARCH
-RUN apt-get update \
- && apt-get install --no-install-recommends -y ca-certificates tzdata \
+RUN apt-get -o Acquire::Retries=5 update \
+ && apt-get -o Acquire::Retries=5 install --no-install-recommends -y ca-certificates tzdata \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --create-home --home-dir /var/lib/hardcharger hardcharger
 

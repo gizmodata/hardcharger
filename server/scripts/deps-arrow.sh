@@ -29,8 +29,40 @@ SIMD_LEVEL=DEFAULT
 if [[ "$(uname -m)" == aarch64 && "${CXXFLAGS:-}" == *-fsanitize=thread* ]]; then
   export CMAKE_TOOLCHAIN_FILE="$HERE/scripts/arrow-arm64-tsan.cmake"
 fi
-CHARGEWIRE_ARROW_SIMD_LEVEL="$SIMD_LEVEL" CHARGEWIRE_DEPS_DIR="$DEPS" \
-  "$HERE/../third_party/chargewire/cpp/scripts/build-arrow.sh"
+BUILD_ARROW="$HERE/../third_party/chargewire/cpp/scripts/build-arrow.sh"
+# Downloads that retry (server/scripts/download.sh): the Arrow source (cloned here as
+# build-arrow.sh would, which then uses it), and the archives Arrow's bundled build fetches
+# for this configuration, handed to it as local files through Arrow's ARROW_<NAME>_URL
+# variables. Arrow's own download retries only connection errors, never an HTTP error
+# status (GitHub's release assets answer 618 for a few seconds now and then). Arrow still
+# checks each archive against the SHA-256 in its versions.txt; so does the download here.
+source "$HERE/scripts/download.sh"
+ARROW_TAG=$(sed -n 's/^ARROW_TAG=//p' "$BUILD_ARROW")
+[ -n "$ARROW_TAG" ] || { echo "deps-arrow.sh: no ARROW_TAG= in $BUILD_ARROW" >&2; exit 1; }
+if [ ! -d "$DEPS/arrow/.git" ]; then
+  mkdir -p "$DEPS"
+  hardcharger_retry git clone --quiet --depth 1 --branch "$ARROW_TAG" https://github.com/apache/arrow.git "$DEPS/arrow"
+fi
+versions="$DEPS/arrow/cpp/thirdparty/versions.txt"
+# What -DARROW_DEPENDENCY_SOURCE=BUNDLED downloads for build-arrow.sh's options (IPC, ZSTD, LZ4).
+for dep in LZ4 URIPARSER XSIMD ZSTD; do
+  version=$(sed -n "s/^ARROW_${dep}_BUILD_VERSION=//p" "$versions")
+  sha256=$(sed -n "s/^ARROW_${dep}_BUILD_SHA256_CHECKSUM=//p" "$versions")
+  # "ARROW_LZ4_URL lz4-${ARROW_LZ4_BUILD_VERSION}.tar.gz https://github.com/..."
+  entry=$(sed -n "s/^ *\"ARROW_${dep}_URL \([^ ]*\) \(https:[^\"]*\)\"$/\1 \2/p" "$versions")
+  entry="${entry//\$\{ARROW_${dep}_BUILD_VERSION\}/$version}"
+  name="${entry%% *}" url="${entry#* }"
+  if [ -z "$version" ] || [ -z "$sha256" ] || [ -z "$name" ] || [ "$url" = "$entry" ]; then
+    echo "deps-arrow.sh: no ARROW_${dep}_* version, checksum or URL in $versions" >&2; exit 1
+  fi
+  file="$DEPS/arrow-downloads/$name"
+  mkdir -p "$DEPS/arrow-downloads"
+  hardcharger_download "$url" "$file" "$sha256"
+  # Windows (Git Bash): CMake needs a Windows path.
+  if command -v cygpath >/dev/null 2>&1; then file=$(cygpath -m "$file"); fi
+  export "ARROW_${dep}_URL=$file"
+done
+CHARGEWIRE_ARROW_SIMD_LEVEL="$SIMD_LEVEL" CHARGEWIRE_DEPS_DIR="$DEPS" "$BUILD_ARROW"
 # CMake installs libraries into lib64 on RPM-based systems; the server's CMake uses lib.
 if [ -d "$DEPS/arrow-install/lib64" ] && [ ! -e "$DEPS/arrow-install/lib" ]; then
   ln -s lib64 "$DEPS/arrow-install/lib"

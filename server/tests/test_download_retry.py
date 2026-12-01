@@ -219,3 +219,14 @@ message(STATUS "fetched ${{content}}")
                            capture_output=True, text=True, timeout=120)
     assert again.returncode == 0, again.stdout + again.stderr
     assert server.requests[path] == 2
+
+
+@pytest.mark.parametrize("download", DOWNLOADERS)
+def test_a_complete_earlier_download_is_reused(download, server, tmp_path):
+    path = "/fail/0/618/dep.tar"
+    first, target, _ = download(tmp_path, server.url(path), PAYLOAD_SHA256)
+    assert first.returncode == 0, first.stderr
+    again, _, _ = download(tmp_path, server.url(path), PAYLOAD_SHA256)
+    assert again.returncode == 0, again.stderr
+    assert server.requests[path] == 1
+    assert target.read_bytes() == PAYLOAD
