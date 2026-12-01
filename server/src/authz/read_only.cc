@@ -17,10 +17,11 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/client_context_state.hpp>
 #include <duckdb/main/config.hpp>
+#include <duckdb/main/database_manager.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/main/setting_info.hpp>
-#include <duckdb/parser/parser.hpp>
 #include <duckdb/parser/parsed_data/create_type_info.hpp>
+#include <duckdb/parser/parser.hpp>
 #include <duckdb/parser/statement/set_statement.hpp>
 
 #include <algorithm>
@@ -187,6 +188,11 @@ std::optional<std::string> ReadOnlyRefusal(dd::ClientContext& context) {
   auto state = context.registered_state->Get<ReadOnlySessionState>(kReadOnlyStateName);
   if (!state) return std::nullopt;
   return RefusalMessage(state->user());
+}
+
+std::string CurrentCatalog(duckdb_v2_connection_handle connection) {
+  auto& context = *dd::capiv2::Convert(connection)->context;
+  return Str(dd::DatabaseManager::TryGetDefaultDatabase(context));
 }
 
 void BindReadOnlySession(duckdb_v2_connection_handle connection, const std::string& user_name) {

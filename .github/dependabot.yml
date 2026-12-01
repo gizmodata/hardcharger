@@ -53,9 +53,9 @@ updates:
       npm-major:
         update-types: [major]
 
-  # The Python package (python/) and the server's test suite (server/tests/).
+  # The Python package (python/).
   - package-ecosystem: pip
-    directories: ["/python", "/server/tests"]
+    directory: /python
     schedule:
       interval: weekly
       day: monday
@@ -65,6 +65,30 @@ updates:
     labels: [dependencies]
     commit-message:
       prefix: "Dependencies"
+    groups:
+      pip-minor-patch:
+        update-types: [minor, patch]
+      pip-major:
+        update-types: [major]
+
+  # The server's test suite (server/tests/).
+  - package-ecosystem: pip
+    directory: /server/tests
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    labels: [dependencies]
+    commit-message:
+      prefix: "Dependencies"
+    # DuckDB stays on 1.5.x on purpose: it is the independent older reader that
+    # test_ducklake_duckdb_metadata.py checks the server's DuckLake metadata with (it asserts
+    # duckdb 1.5). Patch releases of 1.5 still come through.
+    ignore:
+      - dependency-name: duckdb
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       pip-minor-patch:
         update-types: [minor, patch]

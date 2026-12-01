@@ -238,6 +238,17 @@ bool BaselineCpuLacksV3();
 // state." Called once, before any statement runs on the connection.
 void BindReadOnlySession(duckdb_v2_connection_handle connection, const std::string& user_name);
 
+// The catalog an unqualified name on `connection` resolves in now (USE, default_catalog).
+std::string CurrentCatalog(duckdb_v2_connection_handle connection);
+
+// Every client session (ducklake_plan_guard.cc): a prepared statement that touches a DuckLake
+// catalog and runs outside the transaction it was bound in is bound again in the transaction
+// that runs it, so it never runs a plan whose catalog entries DuckLake has freed (issue #93).
+// A re-bind that would reach a catalog the statement did not use when it was prepared is
+// refused ("Prepare the statement again"). Sessions whose prepared runs access control
+// re-plans anyway are left to it. Called once, before any statement runs on the connection.
+void BindDuckLakePlanGuard(duckdb_v2_connection_handle connection);
+
 // Whether a readonly session may run `sql`, one SET or RESET of a DuckDB setting: only a
 // setting DuckDB keeps for the session (SET SESSION, or a plain SET of a setting whose
 // default scope is the session) that doesn't reach the host or the instance, switch the

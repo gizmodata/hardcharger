@@ -1024,6 +1024,19 @@ limit at startup (v2.1.1+) and warns in its log when the hard limit is below 819
 that with `ulimit -Hn`, `docker run --ulimit nofile=1048576:1048576`, Compose's
 `ulimits: nofile:`, or systemd's `LimitNOFILE=`.
 
+**Prepared statements (v2.14.1+).** A prepared statement that writes to a DuckLake catalog is
+bound and planned again each time it runs outside the transaction that prepared it, so it always
+uses the catalog as that transaction sees it. Its unqualified names are resolved again at each run:
+after `USE <catalog>.<schema>` within the same catalog, an unqualified table name means that
+schema's table. A statement whose names would now resolve in another catalog (after `USE` of
+another database) is refused with "Prepare the statement again"; prepare it again, or name the
+catalog in the statement. This applies to the administrator's sessions; every other session
+(users of the access-control store, tokens with `catalog_access` rules) already plans and checks
+every run of a prepared statement against its grants or rules, is not refused, and follows `USE`
+as before.
+Statements prepared and run inside one explicit transaction keep their plan, and statements on
+other catalogs are unchanged.
+
 ### Logs
 
 The server logs to stderr (`log_file` for a file), at `log_level` (`info` by default), as

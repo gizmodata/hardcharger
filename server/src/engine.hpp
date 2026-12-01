@@ -307,6 +307,8 @@ class Session : public chargewire_duckdb::DuckDBSession {
   };
   std::vector<ManagedCatalog> ManagedCatalogs() const;
   void GuardManagedCatalog(const Piece& piece, DUCKDB_V2_STATEMENT_TYPE type, const ManagedCatalog& managed) const;
+  // A bulk ingest never writes a catalog the server owns, whoever asks (SQL can't either).
+  void RefuseIngestIntoManagedCatalog(const chargewire::IngestTarget& target) const;
   // Turns DuckDB's profiler on or off for the next execution; returns where it will write
   // the profile (empty: none).
   std::string PrepareProfile(const std::string& execution_id, bool allowed);

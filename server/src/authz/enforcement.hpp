@@ -165,6 +165,10 @@ class RbacSessionState : public duckdb::ClientContextState {
   // and Hardcharger's own.
   bool unchecked() const { return bypassed() || administrator_ || principal().superuser; }
 
+  // Every run of this session's prepared statements is planned and checked again
+  // (RebindIfGrantsChanged): all but the administrator's and Hardcharger's own.
+  bool RebindsEveryRun() const { return !(bypassed() || administrator_); }
+
   // Called by the pre-optimize hook once a plan passed (or needs no check).
   // `prepare_only`: the plan is a PREPARE (DuckDB 2.x prepares a client-side
   // statement by running one), so its ownership changes wait for a later run.

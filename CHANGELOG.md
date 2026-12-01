@@ -7,6 +7,41 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A prepared statement on a DuckLake catalog could crash the server**
+  ([#93](https://github.com/gizmodata/hardcharger/issues/93)). A statement prepared with bound
+  parameters (an ADBC `executemany`, a dbt seed, any `INSERT ... VALUES (?, ?)` a driver prepares
+  and runs again) was planned in one transaction and run in a later one. When another session
+  changed the DuckLake catalog's schema in between (`CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`,
+  `DROP TABLE`), or ran `ducklake_expire_snapshots()`, DuckLake freed the catalog entries the plan
+  still pointed to, and the server could die with SIGSEGV or SIGBUS. Only the administrator's
+  sessions (signed in as the server's administrator, without `catalog_access` rules) were exposed:
+  every other session's prepared statements were already planned again on every run. Now a
+  prepared statement that touches a DuckLake catalog is bound and planned again in the transaction
+  that runs it, from its parsed form, unless it was prepared in that same open transaction. That
+  adds about 0.2 ms of server CPU to a prepared DuckLake write run in autocommit, and no extra
+  queries to the DuckLake metadata catalog. Statements on other catalogs keep their plan.
+  Upstream: duckdb/ducklake#1911, duckdb/duckdb#28326.
+- Bulk ingest now refuses the server's own catalogs (the instrumentation and log catalogs), as SQL
+  already did, for every session.
+
+### Changed
+
+- **Unqualified names in a prepared DuckLake write are resolved at each run.** Outside the
+  transaction that prepared it, an administrator's prepared write to a DuckLake catalog follows
+  `USE <catalog>.<schema>` within that catalog: after `USE lake.s2`, `INSERT INTO t ...` writes
+  `lake.s2.t` (2.14.0 kept the table it was prepared for). This is how every other session's
+  prepared statements already behaved.
+- **A prepared DuckLake write whose names would now resolve in another catalog is refused** with
+  "Prepare the statement again", for the administrator's sessions: after `USE` of another
+  database, whether the statement is bound again because of this fix, because the catalog's
+  schema changed, or because a parameter arrived with another type (a JSON number for an
+  `INTEGER` column, `EXECUTE name(2)`), also under `EXPLAIN ANALYZE EXECUTE`. In 2.14.0 such a
+  statement either kept its prepared table or wrote to the other catalog, depending on those
+  conditions. Other sessions are not refused: their prepared statements are planned and checked
+  against their grants or rules on every run, and follow `USE` as before.
+
 ## [2.14.0] - 2026-11-22
 
 ### Highlights

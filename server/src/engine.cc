@@ -1081,6 +1081,9 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
     guard_ = access->Bind(connection(), std::move(who));
   }
   if (principal_.role == "readonly") authz::BindReadOnlySession(connection(), principal_.name);
+  // Every session, the administrator's and those of a server without access control
+  // included: prepared DuckLake statements are bound again where they run (issue #93).
+  authz::BindDuckLakePlanGuard(connection());
   runtime_.sessions.Add(this, capped);
   runtime_.metrics.CountSessionOpened();
   if (runtime_.instrumentation != nullptr) runtime_.instrumentation->SessionStarted(*this);
@@ -1432,6 +1435,27 @@ void Session::GuardManagedCatalog(const Piece& piece, DUCKDB_V2_STATEMENT_TYPE t
   if (use || search_path || !ReadOnlyStatement(type)) {
     throw Error(ErrorCode::kPermissionDenied, "Cannot modify " + what + ": it is read-only (Access denied).",
                 "42501");
+  }
+}
+
+// The target as the ingest's SQL resolves it: its catalog, or with none the session's
+// current one; with no catalog, a schema name can also name a catalog (DuckDB resolves
+// "x"."t" as catalog x when the current catalog has no schema x).
+void Session::RefuseIngestIntoManagedCatalog(const chargewire::IngestTarget& target) const {
+  if (target.temporary) return;  // the session's own temporary catalog
+  const auto lower = [](std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
+    return text;
+  };
+  std::vector<std::string> named = {
+      lower(target.catalog.empty() ? authz::CurrentCatalog(connection()) : target.catalog)};
+  if (target.catalog.empty() && !target.schema.empty()) named.push_back(lower(target.schema));
+  for (const auto& managed : ManagedCatalogs()) {
+    if (std::find(named.begin(), named.end(), lower(managed.name)) == named.end()) continue;
+    throw Error(
+        ErrorCode::kPermissionDenied,
+        "Cannot modify the " + managed.label + " catalog '" + managed.name + "': it is read-only (Access denied).",
+        "42501");
   }
 }
 
@@ -1891,6 +1915,7 @@ int64_t Session::Ingest(const chargewire::IngestTarget& target, std::shared_ptr<
   CheckAlive();
   if (guard_) guard_->RefuseUntilPasswordChanged("an ingest", std::nullopt);
   SessionScope scope(this);
+  RefuseIngestIntoManagedCatalog(target);
   if (principal_.role == "readonly") {
     throw Error(ErrorCode::kPermissionDenied,
                 "User '" + principal_.name + "' has a readonly session and cannot ingest data.", "42501");
@@ -1984,9 +2009,9 @@ void Session::RefuseOptionsUntilPasswordChanged() const {
 }
 
 void Session::OpeningIngest(const chargewire::IngestTarget& target) {
-  (void)target;
   CheckAlive();
   if (guard_) guard_->RefuseUntilPasswordChanged("an ingest", std::nullopt);
+  RefuseIngestIntoManagedCatalog(target);
 }
 
 chargewire::OptionErrors Session::SetOptions(const json::object& options) {
