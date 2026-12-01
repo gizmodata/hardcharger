@@ -13,13 +13,15 @@ BUILD="$DEPS/replxx-build"
 PREFIX="$DEPS/replxx-install"
 
 mkdir -p "$DEPS"
+source "$HERE/scripts/download.sh"
 if [ ! -d "$SRC/.git" ]; then
-  git clone --quiet --depth 1 --branch "$REPLXX_TAG" https://github.com/AmokHuginnsson/replxx.git "$SRC"
+  # A failed clone removes the directory it made, so the next attempt starts clean.
+  hardcharger_retry git clone --quiet --depth 1 --branch "$REPLXX_TAG" https://github.com/AmokHuginnsson/replxx.git "$SRC"
 fi
 # A checkout of another tag (an older pin) is rebuilt from this one.
 have=$(git -C "$SRC" describe --tags --exact-match 2>/dev/null || true)
 if [ "$have" != "$REPLXX_TAG" ]; then
-  git -C "$SRC" fetch --quiet --depth 1 origin tag "$REPLXX_TAG"
+  hardcharger_retry git -C "$SRC" fetch --quiet --depth 1 origin tag "$REPLXX_TAG"
   git -C "$SRC" checkout --quiet "$REPLXX_TAG"
   rm -rf "$BUILD" "$PREFIX"
 fi

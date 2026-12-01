@@ -33,10 +33,9 @@ if [ -n "$IOS" ] && [ -z "${CMAKE_TOOLCHAIN_FILE:-}" ]; then
   echo "HARDCHARGER_IOS_SDK=$IOS needs CMAKE_TOOLCHAIN_FILE (ios/cmake/ios.toolchain.cmake)" >&2; exit 2
 fi
 
-sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
-fetch() {  # url sha256 dir: download, verify, unpack into dir
-  curl -fsSL -o "$3.tar" "$1"
-  [ "$(sha256 "$3.tar")" = "$2" ] || { echo "checksum mismatch for $1" >&2; exit 1; }
+source "$HERE/scripts/download.sh"
+fetch() {  # url sha256 dir: download (retrying), verify, unpack into dir
+  hardcharger_download "$1" "$3.tar" "$2"
   mkdir -p "$3" && tar -xf "$3.tar" -C "$3" --strip-components=1 && rm "$3.tar"
 }
 

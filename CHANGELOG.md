@@ -7,6 +7,20 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+### Changed
+
+- **Build and CI downloads retry with exponential backoff, up to a limit**
+  ([#97](https://github.com/gizmodata/hardcharger/issues/97)). A short failure of a download host
+  (GitHub release assets answering `618 jwt:expired`, a timeout) used to fail the build at once:
+  CMake's own download retries only connection errors, never an HTTP error status. The server's
+  CMake archives (Boost, googletest, jwt-cpp, yaml-cpp, zlib) now download through
+  `server/cmake/RetryDownload.cmake`, the dependency scripts (OpenSSL, CRoaring, libpq, libcurl,
+  replxx, the engine source and SDK) through `server/scripts/download.sh`, and the workflows' own
+  `curl` steps use `--retry 5 --retry-all-errors --retry-max-time 120`. Each tries 5 times, waiting
+  2, 4, 8 and 16 s between attempts within a total time limit, logs every failed attempt with its
+  URL and error, and keeps its hash check: a hash mismatch fails at once, without retrying. Pinned
+  versions and hashes are unchanged.
+
 ## [2.14.1] - 2026-12-01
 
 ### Fixed

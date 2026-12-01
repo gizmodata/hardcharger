@@ -10,7 +10,8 @@ prepare_duckdb_source() {
     git -C "$SRC" remote add origin "$DUCKDB_REPOSITORY"
   fi
   if ! git -C "$SRC" cat-file -e "$DUCKDB_COMMIT^{commit}" 2>/dev/null; then
-    git -C "$SRC" fetch --quiet --depth 1 --no-tags "$DUCKDB_REPOSITORY" "$DUCKDB_COMMIT"
+    source "$HERE/scripts/download.sh"
+    hardcharger_retry git -C "$SRC" fetch --quiet --depth 1 --no-tags "$DUCKDB_REPOSITORY" "$DUCKDB_COMMIT"
   fi
   git -C "$SRC" checkout --quiet --detach "$DUCKDB_COMMIT"
   cmake -DDUCKDB_SOURCE_DIR="$SRC" -P "$HERE/scripts/retire-ducklake-patch.cmake"

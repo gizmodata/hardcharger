@@ -324,7 +324,7 @@ jobs:
             if [ -n "$dir" ] && [ -x "$dir/initdb.exe" ]; then pgbin="$dir"; fi
           done
           if [ -z "$pgbin" ]; then
-            curl -sSfL -o "$RUNNER_TEMP/pg.zip" https://get.enterprisedb.com/postgresql/postgresql-17.6-1-windows-x64-binaries.zip
+            curl -sSfL --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o "$RUNNER_TEMP/pg.zip" https://get.enterprisedb.com/postgresql/postgresql-17.6-1-windows-x64-binaries.zip
             pwsh -NoProfile -Command "Expand-Archive -Path '$RUNNER_TEMP/pg.zip' -DestinationPath '$RUNNER_TEMP/pg-bin'"
             pgbin="$(cygpath -u "$RUNNER_TEMP")/pg-bin/pgsql/bin"
           fi

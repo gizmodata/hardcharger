@@ -20,6 +20,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(FetchContent)
+# Every archive is downloaded through hardcharger_fetchcontent_declare: retries with
+# exponential backoff up to a limit, the same hash checks (cmake/RetryDownload.cmake).
+include(cmake/RetryDownload.cmake)
 
 # MSVC: the static C runtime (/MT) for everything, as DuckDB always builds with it.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -220,6 +223,23 @@ endif()
 # The Chargewire server SDK and its DuckDB backend, and its client library (for the
 # command-line client). Its own tests (chargewire-client-tests) build on request only.
 set(CHARGEWIRE_BUILD_TESTS ON)
+# Chargewire's archives (Boost; googletest, which this build's unit tests use too), declared
+# here first so they download through the retrying helper: FetchContent keeps the first
+# declaration of a name, and Chargewire's own then reuses it. Their pins stay in Chargewire.
+set(_chargewire_cmakelists "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/chargewire/cpp/CMakeLists.txt")
+hardcharger_submodule_pin("${_chargewire_cmakelists}" CHARGEWIRE_BOOST_URL _boost_url _boost_sha256)
+hardcharger_fetchcontent_declare(
+  Boost
+  URL ${_boost_url}
+  URL_HASH SHA256=${_boost_sha256}
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  EXCLUDE_FROM_ALL)
+hardcharger_submodule_pin("${_chargewire_cmakelists}" CHARGEWIRE_GTEST_URL _gtest_url _gtest_sha256)
+hardcharger_fetchcontent_declare(
+  googletest
+  URL ${_gtest_url}
+  URL_HASH SHA256=${_gtest_sha256}
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 # SYSTEM: its headers (and DuckDB's, which it passes on) are includes of a dependency here.
 add_subdirectory(../third_party/chargewire/cpp chargewire EXCLUDE_FROM_ALL SYSTEM)
 if(MSVC)
@@ -230,7 +250,7 @@ endif()
 # jwt-cpp 0.7.2 (header-only; Boost.JSON traits).
 set(JWT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(JWT_DISABLE_PICOJSON ON CACHE BOOL "" FORCE)
-FetchContent_Declare(
+hardcharger_fetchcontent_declare(
   jwt-cpp
   URL https://github.com/Thalhammer/jwt-cpp/archive/refs/tags/v0.7.2.tar.gz
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
@@ -243,7 +263,7 @@ set(YAML_CPP_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(YAML_CPP_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
 set(YAML_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(YAML_MSVC_SHARED_RT OFF CACHE BOOL "" FORCE)  # MSVC: the static C runtime, as everything else
-FetchContent_Declare(
+hardcharger_fetchcontent_declare(
   yaml-cpp
   URL https://github.com/jbeder/yaml-cpp/archive/refs/tags/yaml-cpp-0.9.0.tar.gz
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
@@ -272,7 +292,7 @@ set(ZLIB_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(ZLIB_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(ZLIB_BUILD_STATIC ON CACHE BOOL "" FORCE)
 set(ZLIB_INSTALL OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
+hardcharger_fetchcontent_declare(
   zlib
   URL https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz
   URL_HASH SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
@@ -481,14 +501,10 @@ target_compile_options(hardcharger-server PRIVATE ${HARDCHARGER_WARNINGS})
 hardcharger_rpath(hardcharger-server)
 hardcharger_cpu_check(hardcharger-server ${HARDCHARGER_CPU_SERVER_LEVEL})
 
-# Unit tests of components that have no SQL surface of their own (googletest 1.18.0).
-# server/tests runs them through the per-file wrappers.
+# Unit tests of components that have no SQL surface of their own (googletest, at Chargewire's
+# pin: declared above, before Chargewire). server/tests runs them through the per-file wrappers.
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-  googletest
-  URL https://github.com/google/googletest/archive/refs/tags/v1.18.0.tar.gz
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(googletest)
 add_executable(hardcharger-unit-tests
   unit/account_privileges_test.cc

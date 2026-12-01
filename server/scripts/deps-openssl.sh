@@ -13,11 +13,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PREFIX="${HARDCHARGER_DEPS_DIR:-$HERE/.deps}/openssl-install"
 [ -f "$PREFIX/.openssl-$OPENSSL_VERSION.stamp" ] && exit 0
 src=$(mktemp -d)
-curl -fsSL -o "$src/openssl.tar.gz" \
-  "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz"
-if command -v sha256sum >/dev/null; then hash=(sha256sum); else hash=(shasum -a 256); fi
-sum=$("${hash[@]}" "$src/openssl.tar.gz" | cut -d' ' -f1)
-[ "$sum" = "$OPENSSL_SHA256" ] || { echo "openssl.tar.gz: checksum $sum, expected $OPENSSL_SHA256" >&2; exit 1; }
+source "$HERE/scripts/download.sh"
+hardcharger_download \
+  "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" \
+  "$src/openssl.tar.gz" "$OPENSSL_SHA256"
 tar -xzf "$src/openssl.tar.gz" -C "$src" --strip-components=1
 rm -rf "$PREFIX"
 configure=(./config)
