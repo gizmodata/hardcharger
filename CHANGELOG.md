@@ -7,6 +7,8 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2.14.1] - 2026-12-01
+
 ### Fixed
 
 - **A prepared statement on a DuckLake catalog could crash the server**
@@ -41,6 +43,12 @@ own changelog in `python/CHANGELOG.md`.
   statement either kept its prepared table or wrote to the other catalog, depending on those
   conditions. Other sessions are not refused: their prepared statements are planned and checked
   against their grants or rules on every run, and follow `USE` as before.
+
+### Known issues
+
+- An `INSERT ... PIVOT` without an `IN` list reports no affected-row count. The rows are written
+  correctly; the count is missing because the engine returns the statement group's final result
+  instead of the `INSERT`'s count. `INSERT ... PIVOT ... IN (...)` reports the count correctly.
 
 ## [2.14.0] - 2026-11-22
 
