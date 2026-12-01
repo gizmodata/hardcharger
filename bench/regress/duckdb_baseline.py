@@ -50,6 +50,17 @@ def samples(record, warm_passes, mp_runs):
     return metrics
 
 
+def overhead_budget(thresholds, version):
+    """The upstream overhead budget for a release: an entry for the exact version ("2.14.0"),
+    else one for its minor version ("2.14", which covers every 2.14.x patch), else the default."""
+    by_release = thresholds.get("duckdb_overhead_by_release", {})
+    minor = ".".join(version.split(".")[:2])
+    for key in (version, minor):
+        if key in by_release:
+            return by_release[key]
+    return thresholds["duckdb_overhead"]
+
+
 def compare_overhead(results, thresholds):
     config = results["config"]
     records = [r for r in results["repetitions"] if r["label"] == results["candidate"]]
@@ -60,7 +71,7 @@ def compare_overhead(results, thresholds):
                       config["warm_passes"], config["mp_runs"]) for r in records]
              for side in ("candidate", "upstream")]
     version = results["servers"][results["candidate"]]["version"].partition("-rc.")[0]
-    budget = thresholds.get("duckdb_overhead_by_release", {}).get(version, thresholds["duckdb_overhead"])
+    budget = overhead_budget(thresholds=thresholds, version=version)
     metrics = {}
     for name in sides[0][0]:
         candidate, baseline = [[rep[name] for rep in side] for side in sides]

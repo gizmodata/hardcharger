@@ -187,7 +187,8 @@ def test_one_repetition_is_never_judged():
 
 @pytest.mark.parametrize(("version", "factor", "blocked"), [
     ("2.14.0", 1.24, False), ("2.14.0", 1.26, True), ("2.14.0-rc.1", 1.24, False),
-    ("2.14.1", 1.04, False), ("2.14.1", 1.06, True),
+    ("2.14.1", 1.24, False), ("2.14.1", 1.26, True), ("2.14.12-rc.2", 1.24, False),
+    ("2.15.0", 1.04, False), ("2.15.0", 1.06, True), ("2.1.4", 1.06, True),
 ])
 def test_release_gate_upstream_budget_and_replay(tmp_path, version, factor, blocked):
     import subprocess
@@ -243,3 +244,14 @@ def test_upstream_pairs_preserve_overhead_under_drifting_runner_load():
     candidate = [[v * 1.08 for v in rep] for rep in baseline]
     point, low, high = stats.paired_ratio_interval(candidate, baseline, iterations=500, confidence=.95)
     assert (point, low, high) == pytest.approx((1.08, 1.08, 1.08))
+
+
+def test_overhead_budget_exact_version_then_minor_then_default():
+    import duckdb_baseline
+
+    thresholds = {"duckdb_overhead": 0.05, "duckdb_overhead_by_release": {"2.14": 0.25, "2.14.3": 0.1}}
+    assert duckdb_baseline.overhead_budget(thresholds=thresholds, version="2.14.3") == 0.1
+    assert duckdb_baseline.overhead_budget(thresholds=thresholds, version="2.14.1") == 0.25
+    assert duckdb_baseline.overhead_budget(thresholds=thresholds, version="2.15.0") == 0.05
+    assert duckdb_baseline.overhead_budget(thresholds=thresholds, version="2.140.0") == 0.05
+    assert duckdb_baseline.overhead_budget(thresholds={"duckdb_overhead": 0.05}, version="2.14.1") == 0.05
