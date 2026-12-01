@@ -273,7 +273,7 @@ jobs:
           python3 .github/scripts/test_versions_json.py
           python3 .github/scripts/test_codesign_retry.py
           python3 .github/scripts/test_already_tested.py
-          sudo apt-get install -y -q minisign > /dev/null
+          sudo apt-get -o Acquire::Retries=5 install -y -q minisign > /dev/null
           python3 .github/scripts/test_updater_feed.py
           python3 .github/scripts/check_python_version.py
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
@@ -1031,9 +1031,9 @@ jobs:
         env:
           PACKAGES: ${{ matrix.packages }}
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=5 update
           read -r -a packages <<< "$PACKAGES"
-          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${packages[@]}"
       - name: Lower ASLR entropy for TSan
         if: matrix.name == 'tsan'
         run: sudo sysctl -w vm.mmap_rnd_bits=28
@@ -1097,7 +1097,7 @@ jobs:
         if: matrix.qemu_cpu || matrix.cpu_gate
         run: |
           for attempt in 1 2 3; do
-            sudo apt-get update -q && sudo apt-get install -y -q qemu-user-static && break
+            sudo apt-get -o Acquire::Retries=5 update -q && sudo apt-get -o Acquire::Retries=5 install -y -q qemu-user-static && break
             [ "$attempt" -lt 3 ] && sleep 20
           done
           qemu=$(command -v qemu-x86_64-static)
@@ -1162,8 +1162,8 @@ jobs:
       # Build tools for the native server; optional extension libraries load at runtime.
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-18 libclang-rt-18-dev ninja-build libssl-dev flex bison
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang-18 libclang-rt-18-dev ninja-build libssl-dev flex bison
       # The dependencies, uninstrumented (only the server is built with the sanitizers), each
       # cached on its own (platform linux-arm64-ubuntu: the runner's compiler, not manylinux's).
       - name: Toolchain
@@ -1376,8 +1376,8 @@ jobs:
         run: git submodule update --init --depth 1
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang ninja-build libssl-dev flex bison
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang ninja-build libssl-dev flex bison
           clang --version | head -1
       # Recent kernels randomize mmap with more bits than TSan's shadow layout allows
       # ("unexpected memory mapping" at startup), and the dependency builds already run
@@ -2045,7 +2045,7 @@ jobs:
       # published. releases/latest/download/latest.json is what stable users' apps read.
       - name: Build the desktop update feed
         run: |
-          sudo apt-get install -y -q minisign > /dev/null
+          sudo apt-get -o Acquire::Retries=5 install -y -q minisign > /dev/null
           version="${GITHUB_REF_NAME#v}"
           python3 .github/scripts/updater_feed.py --version "$version" --notes release-notes.md --dist dist \
             --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \

@@ -2,19 +2,44 @@
 """Install a verified Hardcharger Engine release SDK into the dependency prefix."""
 
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 REPO = "https://github.com/gizmodata/hardcharger-engine"
 
 
+def retrying(what, command):
+    """Run a network command, retrying with exponential backoff (server/scripts/download.sh's
+    attempts, waits and limit: 5 attempts, 2, 4, 8, 16 s, 300 s in all). Returns its stdout."""
+    attempts = int(os.environ.get("HARDCHARGER_DOWNLOAD_ATTEMPTS", "5"))
+    wait = int(os.environ.get("HARDCHARGER_DOWNLOAD_FIRST_WAIT", "2"))
+    limit = int(os.environ.get("HARDCHARGER_DOWNLOAD_MAX_SECONDS", "300"))
+    start = time.monotonic()
+    for attempt in range(1, attempts + 1):
+        result = subprocess.run(args=command, stdout=subprocess.PIPE, text=True)
+        if result.returncode == 0:
+            return result.stdout
+        print(f"{what} failed (attempt {attempt} of {attempts}): exit status {result.returncode}",
+              file=sys.stderr)
+        if attempt == attempts or time.monotonic() - start + wait >= limit:
+            break
+        print(f"Retrying {what} in {wait} s", file=sys.stderr)
+        time.sleep(wait)
+        wait *= 2
+    raise subprocess.CalledProcessError(returncode=result.returncode, cmd=command)
+
+
 def download(url, dest):
-    subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3",
-                    "--output", str(dest), url], check=True)
+    retrying(what=f"Download of {url}",
+             command=["curl", "--fail", "--silent", "--show-error", "--location",
+                      "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30",
+                      "--output", str(dest), url])
 
 
 def install(archive, checksums, commit, platform, destination, stage):
@@ -49,7 +74,7 @@ def main(platform, deps):
     commit = re.search(r"^DUCKDB_COMMIT=([a-f0-9]{40})$", pin, re.MULTILINE).group(1)
     tag = re.search(r"^HARDCHARGER_ENGINE_TAG=(v[0-9.]+)$", pin, re.MULTILINE).group(1)
     ref = "refs/tags/" + tag
-    output = subprocess.check_output(["git", "ls-remote", REPO + ".git", ref, ref + "^{}"], text=True)
+    output = retrying(what=f"git ls-remote {REPO}.git", command=["git", "ls-remote", REPO + ".git", ref, ref + "^{}"])
     refs = {item: sha for sha, item in (line.split() for line in output.splitlines())}
     if refs.get(ref + "^{}", refs.get(ref)) != commit:
         raise ValueError(f"Published engine tag {tag} differs from the pinned commit {commit}")

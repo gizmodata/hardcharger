@@ -93,8 +93,8 @@ jobs:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
       - run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build cmake bison flex libperl-dev
+          sudo apt-get -o Acquire::Retries=5 update
+          sudo apt-get -o Acquire::Retries=5 install -y ninja-build cmake bison flex libperl-dev
           sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
@@ -220,7 +220,7 @@ jobs:
           java android/scripts/VerifyBundle.java android/build/app-play/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/upload-certificate.pem"
       - name: Validate the bundle and its release manifest
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o "$RUNNER_TEMP/bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c -
           java -jar "$RUNNER_TEMP/bundletool.jar" validate --bundle=android/build/app-play/outputs/bundle/release/app-release.aab
           java -jar "$RUNNER_TEMP/bundletool.jar" dump manifest --bundle=android/build/app-play/outputs/bundle/release/app-release.aab --module=base > android/build/bundle-manifest.xml

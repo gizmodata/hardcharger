@@ -144,7 +144,8 @@ jobs:
           EXTENSION: ${{ matrix.extension }}
         run: |
           version=$(.github/scripts/release.sh version)
-          gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern "hardcharger-$PLATFORM.$EXTENSION" --pattern SHA256SUMS --dir native
+          source server/scripts/download.sh  # hardcharger_retry: 5 attempts, backoff 2-16 s
+          hardcharger_retry gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern "hardcharger-$PLATFORM.$EXTENSION" --pattern SHA256SUMS --dir native --clobber
       - name: Install desktop dependencies
         working-directory: desktop
         run: npm ci

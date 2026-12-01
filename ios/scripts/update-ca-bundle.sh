@@ -10,7 +10,7 @@ DATE=2026-09-25
 SHA256=a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505
 OUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/Hardcharger/Resources/cacert.pem"
 tmp=$(mktemp)
-curl -fsSL -o "$tmp" "https://curl.se/ca/cacert-$DATE.pem"
+curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o "$tmp" "https://curl.se/ca/cacert-$DATE.pem"
 sum=$(shasum -a 256 "$tmp" | cut -d' ' -f1)
 [ "$sum" = "$SHA256" ] || { echo "cacert-$DATE.pem: checksum $sum, expected $SHA256" >&2; rm -f "$tmp"; exit 1; }
 mv "$tmp" "$OUT"

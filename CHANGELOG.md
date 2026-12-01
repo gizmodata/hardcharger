@@ -43,6 +43,19 @@ own changelog in `python/CHANGELOG.md`.
   statement either kept its prepared table or wrote to the other catalog, depending on those
   conditions. Other sessions are not refused: their prepared statements are planned and checked
   against their grants or rules on every run, and follow `USE` as before.
+- **Build and CI downloads retry with exponential backoff, up to a limit**
+  ([#97](https://github.com/gizmodata/hardcharger/issues/97)). A short failure of a download host
+  (GitHub release assets answering `618 jwt:expired`, a timeout) used to fail the build at once:
+  CMake's own download retries only connection errors, never an HTTP error status. The server's
+  CMake archives (Boost, googletest, jwt-cpp, yaml-cpp, zlib) now download through
+  `server/cmake/RetryDownload.cmake`, the dependency scripts (OpenSSL, CRoaring, libpq, libcurl,
+  replxx, the engine source and SDK, Arrow and the archives its bundled build uses: LZ4,
+  uriparser, xsimd, zstd) through `server/scripts/download.sh`, and the workflows' own `curl`
+  steps use `--retry 5 --retry-all-errors --retry-max-time 120`. `apt-get` in the workflows and
+  the Dockerfiles retries too (`Acquire::Retries=5`). Each tries 5 times, waiting
+  2, 4, 8 and 16 s between attempts within a total time limit, logs every failed attempt with its
+  URL and error, and keeps its hash check: a hash mismatch fails at once, without retrying. Pinned
+  versions and hashes are unchanged.
 
 ### Known issues
 
