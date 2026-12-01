@@ -189,6 +189,129 @@ def test_a_rebind_that_would_reach_another_catalog_is_refused(server):
     other.execute(sql="DETACH replan_other")
 
 
+REFUSED = "which it did not use when it was prepared"
+
+
+def refusal_text(session, response) -> str:
+    """The answer to a prepared execution that may have failed, as text."""
+    text = response.text
+    if response.status_code in (200, 201) and response.json().get("state") not in (None, "failed"):
+        text = str(session.wait_done(statement_id=response.json()["statement_id"]))
+    return text
+
+
+def two_catalogs(writer, table: str, column_type: str = "BIGINT") -> None:
+    for sql in ["ATTACH IF NOT EXISTS ':memory:' AS replan_other",
+                f"CREATE OR REPLACE TABLE {LAKE}.main.{table} (i {column_type})",
+                f"CREATE OR REPLACE TABLE replan_other.main.{table} (i {column_type})", f"USE {LAKE}"]:
+        writer.execute(sql=sql)
+
+
+def test_the_refusal_holds_when_duckdb_binds_again_after_a_schema_change(server):
+    """After any schema change in the catalog, DuckDB binds the statement again by itself: the
+    statement still may not move to another catalog."""
+    writer, other = server.admin(), server.admin()
+    two_catalogs(writer=writer, table="ddl_t")
+    writer.execute(sql="CREATE OR REPLACE TABLE memory.main.ddl_t (i BIGINT)")
+    prepared = writer.prepare(sql="INSERT INTO ddl_t VALUES (?)")
+    other.execute(sql=f"CREATE OR REPLACE TABLE {LAKE}.main.ddl_scratch (i BIGINT)")
+    for catalog in ["replan_other", "memory"]:
+        writer.execute(sql=f"USE {catalog}")
+        response = execute(session=writer, prepared_id=prepared["prepared_id"], parameters=[42])
+        assert REFUSED in refusal_text(session=writer, response=response), response.text
+    assert other.scalar(sql="SELECT count(*) FROM replan_other.main.ddl_t") == 0
+    assert writer.scalar(sql="SELECT count(*) FROM memory.main.ddl_t") == 0
+    writer.execute(sql=f"USE {LAKE}")
+    run_prepared(server=server, session=writer, prepared_id=prepared["prepared_id"], parameters=[43])
+    assert other.scalar(sql=f"SELECT count(*) FROM {LAKE}.main.ddl_t") == 1
+    other.execute(sql="DETACH replan_other")
+
+
+def test_the_refusal_holds_for_a_parameter_of_another_type(server):
+    """A JSON number binds as BIGINT; on an INTEGER column DuckDB binds the statement again for
+    the new type: the statement still may not move to another catalog."""
+    writer, other = server.admin(), server.admin()
+    two_catalogs(writer=writer, table="json_t", column_type="INTEGER")
+    prepared = writer.prepare(sql="INSERT INTO json_t VALUES (?)")
+    writer.execute(sql="USE replan_other")
+    response = writer.execute_prepared(prepared_id=prepared["prepared_id"], parameters=[42], arrow=False)
+    assert REFUSED in refusal_text(session=writer, response=response), response.text
+    assert other.scalar(sql="SELECT count(*) FROM replan_other.main.json_t") == 0
+    writer.execute(sql=f"USE {LAKE}")
+    response = writer.execute_prepared(prepared_id=prepared["prepared_id"], parameters=[43], arrow=False)
+    assert response.status_code in (200, 201), response.text
+    assert other.scalar(sql=f"SELECT count(*) FROM {LAKE}.main.json_t") == 1
+    other.execute(sql="DETACH replan_other")
+
+
+def test_the_refusal_holds_for_sql_execute_and_explain_analyze(server):
+    """PREPARE ... EXECUTE in SQL, with a literal of another type (DuckDB binds again) or of the
+    prepared type (the guard binds again), also under EXPLAIN ANALYZE, which runs the statement."""
+    writer, other = server.admin(), server.admin()
+    two_catalogs(writer=writer, table="sql_t")
+    writer.execute(sql="PREPARE replan_ins AS INSERT INTO sql_t VALUES (?)")
+    writer.execute(sql="USE replan_other")
+    for sql in ["EXECUTE replan_ins(2)", "EXECUTE replan_ins(2::BIGINT)",
+                "EXPLAIN ANALYZE EXECUTE replan_ins(7::BIGINT)", "EXPLAIN ANALYZE EXECUTE replan_ins(7)"]:
+        problem = writer.error(sql=sql)
+        assert REFUSED in str(problem), (sql, problem)
+    assert other.scalar(sql="SELECT count(*) FROM replan_other.main.sql_t") == 0
+    assert other.scalar(sql=f"SELECT count(*) FROM {LAKE}.main.sql_t") == 0
+    writer.execute(sql=f"USE {LAKE}")
+    writer.execute(sql="EXECUTE replan_ins(2)")
+    writer.execute(sql="EXPLAIN ANALYZE EXECUTE replan_ins(7::BIGINT)")
+    assert other.scalar(sql=f"SELECT count(*) FROM {LAKE}.main.sql_t") == 2
+    other.execute(sql="DETACH replan_other")
+
+
+def test_an_unqualified_name_follows_use_of_another_schema_in_the_catalog(server):
+    """Within the catalog it was prepared on, an unqualified name is resolved again at each run
+    outside the preparing transaction: after USE <catalog>.<schema> it writes that schema's table."""
+    writer, other = server.admin(), server.admin()
+    for sql in [f"CREATE SCHEMA IF NOT EXISTS {LAKE}.follow_s1", f"CREATE SCHEMA IF NOT EXISTS {LAKE}.follow_s2",
+                f"CREATE OR REPLACE TABLE {LAKE}.follow_s1.t (i BIGINT)",
+                f"CREATE OR REPLACE TABLE {LAKE}.follow_s2.t (i BIGINT)", f"USE {LAKE}.follow_s1"]:
+        writer.execute(sql=sql)
+    prepared = writer.prepare(sql="INSERT INTO t VALUES (?)")
+    writer.execute(sql=f"USE {LAKE}.follow_s2")
+    run_prepared(server=server, session=writer, prepared_id=prepared["prepared_id"], parameters=[42])
+    assert other.scalar(sql=f"SELECT count(*) FROM {LAKE}.follow_s1.t") == 0
+    assert other.scalar(sql=f"SELECT count(*) FROM {LAKE}.follow_s2.t") == 1
+
+
+def test_statements_on_other_catalogs_keep_their_plan(server):
+    """Only DuckLake statements are bound again: a prepared INSERT on a DuckDB catalog keeps the
+    table it was prepared for after USE of another catalog, as in 2.14.0."""
+    writer, other = server.admin(), server.admin()
+    for sql in ["CREATE OR REPLACE TABLE memory.main.native_t (i BIGINT)",
+                f"CREATE OR REPLACE TABLE {LAKE}.main.native_t (i BIGINT)", "USE memory"]:
+        writer.execute(sql=sql)
+    prepared = writer.prepare(sql="INSERT INTO native_t VALUES (?)")
+    writer.execute(sql=f"USE {LAKE}")
+    run_prepared(server=server, session=writer, prepared_id=prepared["prepared_id"], parameters=[42])
+    assert writer.scalar(sql="SELECT count(*) FROM memory.main.native_t") == 1
+    assert other.scalar(sql=f"SELECT count(*) FROM {LAKE}.main.native_t") == 0
+
+
+def test_the_refusal_covers_catalogs_a_statement_reads(server):
+    """A macro the statement calls belongs to a catalog it reads: after USE of a catalog with a
+    macro of the same name, the statement would call that one; it is refused instead."""
+    writer, other = server.admin(), server.admin()
+    for sql in ["ATTACH IF NOT EXISTS ':memory:' AS replan_macros",
+                "CREATE OR REPLACE MACRO memory.main.replan_m(x) AS x + 1",
+                "CREATE OR REPLACE MACRO replan_macros.main.replan_m(x) AS x + 100",
+                f"CREATE OR REPLACE TABLE {LAKE}.main.read_t (i BIGINT)", "USE memory"]:
+        writer.execute(sql=sql)
+    # The parameter is typed and the macro's argument a constant, so DuckDB would reuse the plan.
+    prepared = writer.prepare(sql=f"INSERT INTO {LAKE}.main.read_t VALUES (CAST(? AS BIGINT) + replan_m(1))")
+    run_prepared(server=server, session=writer, prepared_id=prepared["prepared_id"], parameters=[0])
+    writer.execute(sql="USE replan_macros")
+    response = execute(session=writer, prepared_id=prepared["prepared_id"], parameters=[0])
+    assert REFUSED in refusal_text(session=writer, response=response), response.text
+    assert other.scalar(sql=f"SELECT list(i ORDER BY i) FROM {LAKE}.main.read_t") == [2]
+    other.execute(sql="DETACH replan_macros")
+
+
 def test_concurrent_prepared_writes_and_schema_changes(server):
     """The shape that crashed: several sessions in autocommit create, alter, load (a prepared,
     parameterized INSERT run once per row) and drop their own tables in one DuckLake."""
@@ -276,3 +399,38 @@ def test_under_access_control_store_users_and_the_administrator(launcher, store,
             writer.run(sql="COMMIT")
             other.run(sql=f"DROP TABLE {LAKE}.main.governed_scratch")
     assert other.run(sql=f"SELECT count(*) AS n FROM {LAKE}.main.governed_t").column("n")[0].as_py() == 10
+
+
+def test_under_access_control_store_users_are_governed_by_their_grants(launcher, store, tmp_path):
+    """A store user's prepared statements are planned and checked against the user's grants
+    on every run, unchanged: one that moves to another DuckLake the user may write after USE
+    runs there, while the administrator's same statement is refused."""
+    rbac_server = start_rbac_server(launcher=launcher, store_uri=store.new_database())
+    admin = rbac_server.admin()
+    setup = ["INSTALL ducklake", "LOAD ducklake"]
+    for lake in (LAKE, f"{LAKE}_b"):
+        (tmp_path / lake / "data").mkdir(parents=True)
+        setup += [f"ATTACH 'ducklake:{tmp_path.as_posix()}/{lake}/meta.ducklake' AS {lake} "
+                  f"(DATA_PATH '{tmp_path.as_posix()}/{lake}/data/')",
+                  f"CREATE TABLE {lake}.main.moved_t (i BIGINT)"]
+    setup += ["CREATE ROLE replan_writer", "CREATE USER replan_user", "GRANT replan_writer TO replan_user",
+              f"GRANT ALL PRIVILEGES ON CATALOG {LAKE} TO replan_writer",
+              f"GRANT ALL PRIVILEGES ON CATALOG {LAKE}_b TO replan_writer"]
+    for sql in setup:
+        expect_allowed(client=admin, sql=sql)
+    user, administrator = rbac_server.user(name="replan_user"), rbac_server.admin()
+    outcomes = {}
+    for who, client in (("store user", user), ("administrator", administrator)):
+        client.run(sql=f"USE {LAKE}")
+        prepared = client.prepare(sql="INSERT INTO moved_t VALUES (?)")
+        client.run(sql=f"USE {LAKE}_b")
+        try:
+            client.execute_prepared(prepared_id=prepared, rows=typed(parameters=[1]))
+            outcomes[who] = "ran"
+        except Exception as error:  # noqa: BLE001
+            outcomes[who] = str(error)
+    assert outcomes["store user"] == "ran", outcomes
+    assert REFUSED in outcomes["administrator"], outcomes
+    count = admin.run(sql=f"SELECT (SELECT count(*) FROM {LAKE}.main.moved_t) AS a, "
+                          f"(SELECT count(*) FROM {LAKE}_b.main.moved_t) AS b").to_pylist()
+    assert count == [{"a": 0, "b": 1}], count

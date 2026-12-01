@@ -26,12 +26,17 @@
 // Statements on other catalogs keep their plan.
 //
 // A re-bind resolves unqualified names against the session's catalog and search path as
-// they are now. A statement this guard re-binds may only touch the catalogs it touched when
-// it was prepared; otherwise it is refused and has to be prepared again, so a USE between
-// prepare and run never sends it to another catalog.
+// they are now. A DuckLake statement whose plan DuckDB would otherwise reuse may, when it is
+// bound again (by this guard, or by DuckDB itself after a catalog or parameter-type change,
+// EXPLAIN ANALYZE included), only touch the catalogs it touched when it was prepared;
+// otherwise it is refused and has to be prepared again, so a USE of another catalog between
+// prepare and run never sends it there. Within the same catalog an unqualified name follows
+// the session's schema (USE <catalog>.<schema>) at each run. Statements DuckDB re-binds on
+// every run anyway (any that reads data) resolve their names at each run, as before.
 //
 // Sessions whose every prepared run is re-planned anyway (access-control store users, the
-// RbacSessionState) are left to that path, which re-checks each re-planned statement.
+// RbacSessionState) are left to that path, which checks each re-planned statement against
+// the session's grants; they are not refused here.
 #include <duckdb.hpp>
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/common/exception/binder_exception.hpp>
@@ -68,15 +73,16 @@ class DuckLakePlanGuard : public dd::ClientContextState {
   bool CanRequestRebind() override { return true; }
 
   // Called as DuckDB finishes planning a statement on the connection: a PREPARE (a client
-  // statement being prepared) or the EXECUTE that runs one, which carries the properties of
-  // the statement as it was bound again.
+  // statement being prepared), or the EXECUTE that runs one (also under EXPLAIN [ANALYZE]),
+  // which carries the properties of the statement as it was bound again.
   dd::RebindQueryInfo OnFinalizePrepare(dd::ClientContext&, dd::PreparedStatementData& planned,
                                         dd::PreparedStatementMode) override {
     std::lock_guard<std::mutex> guard(mutex_);
-    if (planned.statement_type == dd::StatementType::EXECUTE_STATEMENT) {
-      if (!forced_rebind_) return dd::RebindQueryInfo::DO_NOT_REBIND;
-      const auto checked = std::move(*forced_rebind_);
-      forced_rebind_.reset();
+    if (planned.statement_type == dd::StatementType::EXECUTE_STATEMENT ||
+        planned.statement_type == dd::StatementType::EXPLAIN_STATEMENT) {
+      if (!rebind_to_check_) return dd::RebindQueryInfo::DO_NOT_REBIND;
+      const auto checked = std::move(*rebind_to_check_);
+      rebind_to_check_.reset();
       for (const auto& entry : planned.properties.read_databases) {
         RequirePreparedCatalog(checked.read, Str(entry.first));
       }
@@ -98,14 +104,20 @@ class DuckLakePlanGuard : public dd::ClientContextState {
   dd::RebindQueryInfo OnRebindPreparedStatement(dd::ClientContext& context, dd::BindPreparedStatementCallbackInfo& info,
                                                 dd::RebindQueryInfo current_rebind) override {
     std::lock_guard<std::mutex> guard(mutex_);
-    forced_rebind_.reset();
-    // DuckDB re-binds by itself (a catalog version changed, parameter types changed): as before.
-    if (current_rebind == dd::RebindQueryInfo::ATTEMPT_TO_REBIND) return current_rebind;
+    rebind_to_check_.reset();
     auto& prepared = info.prepared_statement;
-    if (bound_in_transaction_.contains(&prepared)) return dd::RebindQueryInfo::DO_NOT_REBIND;
-    // Access control re-plans (and checks) every run of this session's statements.
+    const bool duckdb_rebinds = current_rebind == dd::RebindQueryInfo::ATTEMPT_TO_REBIND;
+    // A plan DuckDB never reuses (one that reads data, or whose parameter types stay open) is
+    // bound again on every run, as before: its names follow the session's catalog, as they
+    // always have. A reusable plan DuckDB re-binds by itself (a catalog version or a
+    // parameter's type changed) is checked below like one this guard re-binds.
+    const bool reusable = prepared.properties.bound_all_parameters && !prepared.properties.always_require_rebind;
+    if (duckdb_rebinds && !reusable) return current_rebind;
+    if (!duckdb_rebinds && bound_in_transaction_.contains(&prepared)) return dd::RebindQueryInfo::DO_NOT_REBIND;
+    // Access control re-plans (and checks against the session's grants) every run of this
+    // session's statements: left to it, unchanged.
     auto rbac = context.registered_state->Get<RbacSessionState>(kRbacSessionStateName);
-    if (rbac && rbac->RebindsEveryRun()) return dd::RebindQueryInfo::DO_NOT_REBIND;
+    if (rbac && rbac->RebindsEveryRun()) return current_rebind;
     bool touches_ducklake = false;
     PreparedCatalogs prepared_catalogs;
     for (const auto& entry : prepared.properties.read_databases) {
@@ -116,8 +128,8 @@ class DuckLakePlanGuard : public dd::ClientContextState {
       touches_ducklake = touches_ducklake || IsDuckLake(context, entry.first);
       prepared_catalogs.modified.insert(Str(entry.first));
     }
-    if (!touches_ducklake) return dd::RebindQueryInfo::DO_NOT_REBIND;
-    forced_rebind_ = std::move(prepared_catalogs);
+    if (!touches_ducklake) return current_rebind;
+    rebind_to_check_ = std::move(prepared_catalogs);
     return dd::RebindQueryInfo::ATTEMPT_TO_REBIND;
   }
 
@@ -125,7 +137,7 @@ class DuckLakePlanGuard : public dd::ClientContextState {
   // before the re-bind was checked.
   void QueryEnd(dd::ClientContext&) override {
     std::lock_guard<std::mutex> guard(mutex_);
-    forced_rebind_.reset();
+    rebind_to_check_.reset();
   }
 
   void TransactionBegin(dd::MetaTransaction&, dd::ClientContext&) override { ForgetTransaction(); }
@@ -167,8 +179,9 @@ class DuckLakePlanGuard : public dd::ClientContextState {
   // never dereferenced; cleared at every transaction boundary, so an address can only match
   // a statement prepared in the open transaction.
   std::unordered_set<const dd::PreparedStatementData*> bound_in_transaction_;
-  // Set while DuckDB re-binds a statement because this guard asked for it.
-  std::optional<PreparedCatalogs> forced_rebind_;
+  // Set while DuckDB re-binds a reusable DuckLake statement (because this guard asked, or by
+  // itself): the catalogs the re-bound statement may touch.
+  std::optional<PreparedCatalogs> rebind_to_check_;
 };
 
 }  // namespace
