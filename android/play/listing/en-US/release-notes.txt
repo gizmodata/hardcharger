@@ -1,1 +1,1 @@
-Hardcharger 2.14.0. SQL console result columns and borders stay aligned. The app includes the updated Hardcharger server and uses Android Gradle Plugin 9.
+Hardcharger 2.14.1: a fix for prepared statements on DuckLake catalogs, which could stop the server. The app includes the updated Hardcharger server.
