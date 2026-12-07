@@ -32,6 +32,8 @@ SERVICEDEF = json.loads(
 PLUGIN_USER, PLUGIN_PASSWORD = "plugin-user", "plugin-pass"
 AUDIT_USER, AUDIT_PASSWORD = "audit-user", "audit-pass"
 POLL_MS = 200
+# Metrics in SQL only: no /metrics port, so several servers can run at once.
+METRICS_IN_SQL = {"HARDCHARGER_ENABLE_METRICS": "true", "HARDCHARGER_METRICS_PORT": "0"}
 
 
 def basic(user: str, password: str) -> str:
@@ -198,7 +200,7 @@ class FakeSolr:
 def ranger_env(admin: FakeRangerAdmin, **extra: str) -> dict[str, str]:
     return {"HARDCHARGER_RBAC_RANGER_URL": admin.url, "HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE,
             "HARDCHARGER_RBAC_RANGER_USERNAME": PLUGIN_USER, "HARDCHARGER_RBAC_RANGER_PASSWORD": PLUGIN_PASSWORD,
-            "HARDCHARGER_RBAC_RANGER_POLL_INTERVAL_MS": str(POLL_MS), "HARDCHARGER_ENABLE_METRICS": "true", **extra}
+            "HARDCHARGER_RBAC_RANGER_POLL_INTERVAL_MS": str(POLL_MS), **METRICS_IN_SQL, **extra}
 
 
 def eventually(check, what: str, timeout: float = 10):
@@ -234,11 +236,18 @@ def metric(admin, name: str, result: str | None = None) -> float | None:
     return values[0] if values else None
 
 
-def setup_data(admin) -> None:
+def setup_tables(admin) -> None:
+    """The tables (the test servers' database is in memory: a restart loses them)."""
     for sql in ["CREATE TABLE orders AS SELECT * FROM (VALUES (1, 'EMEA', 'a@example.com', 10), "
                 "(2, 'APAC', 'b@example.com', 20)) t(id, region, email, amount)",
-                "CREATE TABLE payroll AS SELECT 1 AS id, 5000 AS salary", "CREATE TABLE secrets AS SELECT 1 AS id",
-                "CREATE USER alice", "CREATE USER bob", "CREATE USER carol", "CREATE USER dave"]:
+                "CREATE TABLE payroll AS SELECT 1 AS id, 5000 AS salary", "CREATE TABLE secrets AS SELECT 1 AS id"]:
+        expect_allowed(client=admin, sql=sql)
+
+
+def setup_data(admin) -> None:
+    """The tables, and the users (kept in the store)."""
+    setup_tables(admin=admin)
+    for sql in ["CREATE USER alice", "CREATE USER bob", "CREATE USER carol", "CREATE USER dave"]:
         expect_allowed(client=admin, sql=sql)
 
 
@@ -296,9 +305,10 @@ def baseline(request, ranger, solr):
 def test_the_native_store_is_the_default(launcher, store):
     """Without rbac_ranger_url nothing Ranger does applies: grants work, no Ranger metrics."""
     server = start_rbac_server(launcher=launcher, store_uri=store.new_database(),
-                               env={"HARDCHARGER_ENABLE_METRICS": "true"})
+                               env=METRICS_IN_SQL)
     admin = server.admin()
-    for sql in ["CREATE TABLE orders AS SELECT 1 AS id", "CREATE USER alice", "GRANT SELECT ON orders TO alice"]:
+    for sql in ["CREATE TABLE orders AS SELECT 1 AS id", "CREATE USER alice", "CREATE ROLE reader",
+                "GRANT SELECT ON orders TO reader", "GRANT reader TO alice"]:
         expect_allowed(client=admin, sql=sql)
     assert error(client=server.user(name="alice"), sql="SELECT id FROM orders") == ""
     assert admin.run(sql="SELECT count(*) AS n FROM hardcharger_metrics() WHERE name LIKE 'hardcharger_ranger_%'") \
@@ -387,10 +397,12 @@ def test_a_prepared_statement_is_checked_again_after_a_policy_change(server, ran
 def test_native_grants_and_policy_ddl_are_refused(server):
     admin = server.admin_client
     where = f"managed in Apache Ranger (service '{SERVICE}')"
-    assert where in error(client=admin, sql="GRANT SELECT ON orders TO alice")
-    assert where in error(client=admin, sql="REVOKE SELECT ON orders FROM alice")
-    # Users stay native.
+    # Roles and users stay native; object privileges don't.
+    expect_allowed(client=admin, sql="CREATE ROLE IF NOT EXISTS lockout_probe")
+    assert where in error(client=admin, sql="GRANT SELECT ON orders TO lockout_probe")
+    assert where in error(client=admin, sql="REVOKE SELECT ON orders FROM lockout_probe")
     expect_allowed(client=admin, sql="CREATE USER erin")
+    expect_allowed(client=admin, sql="GRANT lockout_probe TO erin")
     expect_allowed(client=admin, sql="DROP USER erin")
 
 
@@ -479,6 +491,7 @@ def test_a_restart_while_ranger_admin_is_down_uses_the_cache(launcher, store, tm
         first.running.stop()
         admin_fake.down = True
         second = start_rbac_server(launcher=launcher, store_uri=store_uri, env=env)
+        setup_tables(admin=second.admin())
         assert error(client=second.user(name="dave"), sql="SELECT id FROM orders") == ""
         assert "no SELECT" in error(client=second.user(name="bob"), sql="SELECT id FROM orders")
         assert metric(admin=second.admin(), name="hardcharger_ranger_policies_held") == 1

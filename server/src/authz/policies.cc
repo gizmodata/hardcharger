@@ -979,7 +979,12 @@ void ApplyPolicies(dd::ClientContext& context, const std::shared_ptr<const Snaps
     }
     return false;
   };
-  if (snapshot->row_policies().empty() && snapshot->mask_bindings().empty() &&
+  // In Ranger mode the row filters and masks come from Ranger's policies, not the store's
+  // (whose lists are then empty).
+  const ranger::PolicySet* ranger_set = snapshot->ranger() ? snapshot->ranger()->evaluator->set() : nullptr;
+  const bool ranger_shown =
+      ranger_set && (!ranger_set->row_filter_policies().empty() || !ranger_set->mask_policies().empty());
+  if (!ranger_shown && snapshot->row_policies().empty() && snapshot->mask_bindings().empty() &&
       snapshot->catalog_tenants().empty() && !snapshot->RestrictsCatalogs(principal) &&
       !lists(*plan) && !HasDefinerBody(trigger_bodies)) {
     return;
