@@ -157,6 +157,34 @@ struct Config {
   std::string rbac_store_uri;       // PostgreSQL connection string or URI of the grant store
   std::string rbac_opa_url;         // Open Policy Agent decision URL also asked; empty: none
   int64_t rbac_opa_timeout_ms = 2000;
+  // Apache Ranger decides data access when rbac_ranger_url and rbac_ranger_service_name are
+  // set (the native store keeps users, tenants and system privileges); unset: the native
+  // store decides everything, as before.
+  std::string rbac_ranger_url;               // Ranger Admin, e.g. https://ranger.example:6182
+  std::string rbac_ranger_service_name;      // the service instance holding the policies
+  std::string rbac_ranger_cluster_name;
+  std::string rbac_ranger_username;          // Basic auth to Ranger Admin
+  std::string rbac_ranger_password;
+  std::string rbac_ranger_ca_file;
+  std::string rbac_ranger_client_cert;       // mTLS to Ranger Admin
+  std::string rbac_ranger_client_key;
+  int64_t rbac_ranger_poll_interval_ms = 30000;
+  int64_t rbac_ranger_timeout_ms = 10000;
+  std::string rbac_ranger_cache_dir;         // the last good download, for a restart while Admin is down
+  int64_t rbac_ranger_max_policy_age_seconds = 0;  // 0 = no limit
+  bool rbac_ranger_native_roles_as_ranger_roles = false;
+  std::string rbac_ranger_audit_url;         // Solr collection or Elasticsearch index; empty: no audit to Ranger
+  std::string rbac_ranger_audit_type = "solr";
+  std::string rbac_ranger_audit_username;
+  std::string rbac_ranger_audit_password;
+  std::string rbac_ranger_audit_ca_file;
+  std::string rbac_ranger_audit_client_cert;
+  std::string rbac_ranger_audit_client_key;
+  int64_t rbac_ranger_audit_batch_size = 500;
+  int64_t rbac_ranger_audit_flush_ms = 1000;
+  int64_t rbac_ranger_audit_queue_capacity = 100000;
+  std::string rbac_ranger_audit_spool_dir;   // empty: events the store does not take are dropped
+  int64_t rbac_ranger_audit_spool_max_mb = 256;
   int64_t rbac_store_timeout_seconds = 10;     // longest one store round trip may take
   int64_t rbac_max_snapshot_age_seconds = 0;   // store down: refuse store users after this; 0 = never
   bool rbac_store_shared = false;              // several clusters may share the store

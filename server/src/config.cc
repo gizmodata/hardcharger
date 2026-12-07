@@ -365,6 +365,86 @@ const std::vector<Option>& Options() {
        "key that seals access-control audit records into a tamper-evident chain "
        "(HMAC-SHA256; unset: SHA-256); --verify-audit-log FILE checks a JSON log",
        TEXT(audit_chain_key)},
+      // Apache Ranger (opt-in): unset, the native store decides everything.
+      {"rbac_ranger_url", Kind::kString,
+       "let Apache Ranger decide data access: the Ranger Admin URL (https://host:6182) whose policies for "
+       "rbac_ranger_service_name (both required) grant and deny object and column access and supply row filters "
+       "and masks. The store keeps users, credentials, tenants, system privileges and SYSTEM ADMIN; object GRANT "
+       "and REVOKE, and row and masking policy DDL, are refused. Needs rbac_store_uri. Unset: the native store "
+       "decides everything",
+       TEXT(rbac_ranger_url)},
+      {"rbac_ranger_service_name", Kind::kString,
+       "the Ranger service (of the hardcharger service type) whose policies apply", TEXT(rbac_ranger_service_name)},
+      {"rbac_ranger_cluster_name", Kind::kString,
+       "the cluster name sent to Ranger Admin and put in audit events (Ranger's cluster_name)",
+       TEXT(rbac_ranger_cluster_name)},
+      {"rbac_ranger_username", Kind::kString,
+       "user for HTTP Basic authentication to Ranger Admin (with rbac_ranger_password)", TEXT(rbac_ranger_username)},
+      {"rbac_ranger_password", Kind::kString,
+       "password for rbac_ranger_username (prefer the environment variable)", TEXT(rbac_ranger_password)},
+      {"rbac_ranger_ca_file", Kind::kString,
+       "PEM CA bundle that verifies Ranger Admin's certificate (default: the system's)", TEXT(rbac_ranger_ca_file)},
+      {"rbac_ranger_client_cert", Kind::kString,
+       "PEM client certificate presented to Ranger Admin (mutual TLS, with rbac_ranger_client_key)",
+       TEXT(rbac_ranger_client_cert)},
+      {"rbac_ranger_client_key", Kind::kString,
+       "PEM private key of rbac_ranger_client_cert", TEXT(rbac_ranger_client_key)},
+      {"rbac_ranger_poll_interval_ms", Kind::kInt,
+       "how often to ask Ranger Admin for changed policies, roles and user groups, from 100 ms: a change takes "
+       "effect within one interval",
+       NUMBER(rbac_ranger_poll_interval_ms)},
+      {"rbac_ranger_timeout_ms", Kind::kInt,
+       "the longest one request to Ranger Admin or to the Ranger audit store may take (0: 10000)",
+       NUMBER(rbac_ranger_timeout_ms)},
+      {"rbac_ranger_cache_dir", Kind::kString,
+       "directory keeping the last policies Ranger Admin gave (owner-only), so a restart while it is down "
+       "still enforces them. Empty: no cache, and store users are refused until Ranger Admin answers",
+       TEXT(rbac_ranger_cache_dir)},
+      {"rbac_ranger_max_policy_age_seconds", Kind::kInt,
+       "while Ranger Admin does not answer, statements go on with the last policies it gave; past this many "
+       "seconds every principal but the administrator is refused until it answers again (fail closed). "
+       "0: no limit",
+       NUMBER(rbac_ranger_max_policy_age_seconds)},
+      {"rbac_ranger_native_roles_as_ranger_roles", Kind::kBool,
+       "also match a user's native roles (granted in the store) against the roles Ranger policies name, "
+       "as if they were Ranger roles; helps a migration from native grants",
+       FLAG(rbac_ranger_native_roles_as_ranger_roles)},
+      {"rbac_ranger_audit_url", Kind::kString,
+       "send every data-access decision Ranger made to Ranger's audit store, where Ranger Admin's Audit tab shows "
+       "it: a Solr collection URL (http://solr:8983/solr/ranger_audits) or an Elasticsearch index URL "
+       "(http://es:9200/ranger_audits), per rbac_ranger_audit_type. Empty: none (the native audit log is kept "
+       "either way)",
+       TEXT(rbac_ranger_audit_url)},
+      {"rbac_ranger_audit_type", Kind::kString,
+       "the audit store behind rbac_ranger_audit_url: solr or elasticsearch", TEXT(rbac_ranger_audit_type)},
+      {"rbac_ranger_audit_username", Kind::kString,
+       "user for HTTP Basic authentication to the audit store", TEXT(rbac_ranger_audit_username)},
+      {"rbac_ranger_audit_password", Kind::kString,
+       "password for rbac_ranger_audit_username (prefer the environment variable)",
+       TEXT(rbac_ranger_audit_password)},
+      {"rbac_ranger_audit_ca_file", Kind::kString,
+       "PEM CA bundle that verifies the audit store's certificate (default: the system's)",
+       TEXT(rbac_ranger_audit_ca_file)},
+      {"rbac_ranger_audit_client_cert", Kind::kString,
+       "PEM client certificate presented to the audit store (mutual TLS)", TEXT(rbac_ranger_audit_client_cert)},
+      {"rbac_ranger_audit_client_key", Kind::kString,
+       "PEM private key of rbac_ranger_audit_client_cert", TEXT(rbac_ranger_audit_client_key)},
+      {"rbac_ranger_audit_batch_size", Kind::kInt,
+       "most audit events sent in one request, from 1 to 10000", NUMBER(rbac_ranger_audit_batch_size)},
+      {"rbac_ranger_audit_flush_ms", Kind::kInt,
+       "how long audit events may wait to be sent, from 10 ms (a full batch goes at once)",
+       NUMBER(rbac_ranger_audit_flush_ms)},
+      {"rbac_ranger_audit_queue_capacity", Kind::kInt,
+       "most audit events held in memory waiting to be sent; past it new events are dropped (counted in "
+       "hardcharger_ranger_audit_events_total{result=\"dropped\"}), never waited for",
+       NUMBER(rbac_ranger_audit_queue_capacity)},
+      {"rbac_ranger_audit_spool_dir", Kind::kString,
+       "directory where audit events wait (owner-only) while the audit store is down, sent oldest first once it "
+       "answers, across restarts too. Empty: events it does not take are dropped",
+       TEXT(rbac_ranger_audit_spool_dir)},
+      {"rbac_ranger_audit_spool_max_mb", Kind::kInt,
+       "the largest the audit spool may grow, in MiB (at least 1); events past it are dropped",
+       NUMBER(rbac_ranger_audit_spool_max_mb)},
       {"max_concurrent_statements", Kind::kInt,
        "statements that run at once; more wait in a queue (0: no queue)",
        NUMBER(max_concurrent_statements)},
@@ -476,6 +556,7 @@ const std::vector<std::pair<std::string, std::string>>& Groups() {
       {"max_sessions", "Sessions"},
       {"query_timeout_seconds", "Statements"},
       {"rbac_store_uri", "Access control"},
+      {"rbac_ranger_url", "Apache Ranger"},
       {"max_concurrent_statements", "Statement queue"},
       {"block_sensitive_paths", "Guards"},
       {"cluster_id", "Cluster"},
@@ -546,6 +627,95 @@ bool IsUuid(const std::string& text) {
 bool IsLevel(const std::string& level) {
   const std::string v = Lower(level);
   return v == "debug" || v == "info" || v == "warning" || v == "warn" || v == "error";
+}
+
+bool IsHttpUrl(const std::string& url) {
+  const std::string v = Lower(url);
+  return (v.starts_with("http://") && v.size() > 7) || (v.starts_with("https://") && v.size() > 8);
+}
+
+// The rbac_ranger_* options. Ranger is opt-in: with none set, nothing here applies.
+void ValidateRanger(Config& c) {
+  const Config defaults;
+  // Every other rbac_ranger_* option set away from its default needs rbac_ranger_url.
+  std::vector<std::string> set_without_url;
+  for (const auto& option : Options()) {
+    if (!option.name.starts_with("rbac_ranger_") || option.name == "rbac_ranger_url") continue;
+    if (option.get(c) != option.get(defaults)) set_without_url.push_back(option.name);
+  }
+  if (c.rbac_ranger_url.empty()) {
+    if (!set_without_url.empty()) {
+      throw std::invalid_argument(set_without_url.front() + " needs rbac_ranger_url (Apache Ranger is off)");
+    }
+    return;
+  }
+  if (c.rbac_store_uri.empty()) {
+    throw std::invalid_argument(
+        "rbac_ranger_url needs rbac_store_uri: the store keeps users, tenants and system privileges");
+  }
+  if (!IsHttpUrl(c.rbac_ranger_url)) {
+    throw std::invalid_argument("rbac_ranger_url must be an http:// or https:// URL");
+  }
+  if (c.rbac_ranger_service_name.empty()) {
+    throw std::invalid_argument("rbac_ranger_url needs rbac_ranger_service_name: the Ranger service whose policies apply");
+  }
+  if (c.rbac_ranger_service_name.size() > 255) {
+    throw std::invalid_argument("rbac_ranger_service_name is longer than 255 characters");
+  }
+  const auto credentials = [](const std::string& prefix, const std::string& user, const std::string& password,
+                              const std::string& cert, const std::string& key) {
+    if (user.find(':') != std::string::npos) throw std::invalid_argument(prefix + "username cannot hold ':'");
+    if (user.empty() != password.empty()) {
+      throw std::invalid_argument(prefix + "username and " + prefix + "password go together");
+    }
+    if (cert.empty() != key.empty()) {
+      throw std::invalid_argument(prefix + "client_cert and " + prefix + "client_key go together");
+    }
+  };
+  credentials("rbac_ranger_", c.rbac_ranger_username, c.rbac_ranger_password, c.rbac_ranger_client_cert,
+              c.rbac_ranger_client_key);
+  if (c.rbac_ranger_poll_interval_ms < 100) {
+    throw std::invalid_argument("rbac_ranger_poll_interval_ms must be at least 100");
+  }
+  if (c.rbac_ranger_timeout_ms < 0 || c.rbac_ranger_timeout_ms > 300000) {
+    throw std::invalid_argument("rbac_ranger_timeout_ms must be from 0 to 300000");
+  }
+  if (c.rbac_ranger_timeout_ms == 0) c.rbac_ranger_timeout_ms = 10000;  // 0: the default
+  if (c.rbac_ranger_max_policy_age_seconds < 0) {
+    throw std::invalid_argument("rbac_ranger_max_policy_age_seconds must not be negative");
+  }
+
+  // Audit to Ranger: every rbac_ranger_audit_* option needs rbac_ranger_audit_url.
+  if (c.rbac_ranger_audit_url.empty()) {
+    for (const auto& name : set_without_url) {
+      if (name.starts_with("rbac_ranger_audit_")) {
+        throw std::invalid_argument(name + " needs rbac_ranger_audit_url (audit to Ranger is off)");
+      }
+    }
+    return;
+  }
+  if (!IsHttpUrl(c.rbac_ranger_audit_url)) {
+    throw std::invalid_argument("rbac_ranger_audit_url must be an http:// or https:// URL");
+  }
+  c.rbac_ranger_audit_type = Lower(c.rbac_ranger_audit_type);
+  if (c.rbac_ranger_audit_type != "solr" && c.rbac_ranger_audit_type != "elasticsearch") {
+    throw std::invalid_argument("rbac_ranger_audit_type must be solr or elasticsearch, not '" +
+                                c.rbac_ranger_audit_type + "'");
+  }
+  credentials("rbac_ranger_audit_", c.rbac_ranger_audit_username, c.rbac_ranger_audit_password,
+              c.rbac_ranger_audit_client_cert, c.rbac_ranger_audit_client_key);
+  if (c.rbac_ranger_audit_batch_size < 1 || c.rbac_ranger_audit_batch_size > 10000) {
+    throw std::invalid_argument("rbac_ranger_audit_batch_size must be from 1 to 10000");
+  }
+  if (c.rbac_ranger_audit_flush_ms < 10) {
+    throw std::invalid_argument("rbac_ranger_audit_flush_ms must be at least 10");
+  }
+  if (c.rbac_ranger_audit_queue_capacity < 1) {
+    throw std::invalid_argument("rbac_ranger_audit_queue_capacity must be at least 1");
+  }
+  if (c.rbac_ranger_audit_spool_max_mb < 1 || c.rbac_ranger_audit_spool_max_mb > 1024 * 1024) {
+    throw std::invalid_argument("rbac_ranger_audit_spool_max_mb must be from 1 to 1048576");
+  }
 }
 
 // Two names of one file: the same file when both exist, else the same absolute path
@@ -722,6 +892,7 @@ void Validate(Loaded& loaded) {
   if (c.rbac_opa_timeout_ms == 0) {
     c.rbac_opa_timeout_ms = 2000;  // 0: the default
   }
+  ValidateRanger(c);
   for (const auto& [name, level] : {std::pair{"log_level", c.log_level},
                                     {"query_log_level", c.query_log_level},
                                     {"auth_log_level", c.auth_log_level},
@@ -871,6 +1042,10 @@ Loaded LoadConfig(int argc, char** argv) {
       if (option.name == "trusted_proxy_secret") {
         loaded.notes.push_back(
             "--trusted-proxy-secret is visible in process listings; prefer HARDCHARGER_TRUSTED_PROXY_SECRET");
+      }
+      if (option.name == "rbac_ranger_password" || option.name == "rbac_ranger_audit_password") {
+        loaded.notes.push_back(Flag(option.name) + " is visible in process listings; prefer " +
+                               EnvName(option.name));
       }
     } else if (auto env = Env(EnvName(option.name))) {
       value = env;

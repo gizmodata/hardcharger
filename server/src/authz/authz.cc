@@ -39,6 +39,7 @@
 #include "authz/storage_access.hpp"
 #include "duckdb_sql.hpp"
 #include "logging.hpp"
+#include "platform.hpp"
 
 namespace hardcharger::authz {
 
@@ -343,6 +344,51 @@ AccessControl::AccessControl(const Options& options)
     engine_options.store_shared = options.store_shared;
     engine_options.max_snapshot_age = options.max_snapshot_age;
   }
+  if (options.ranger && !catalog_rules_only_) {
+    const auto& in = *options.ranger;
+    RbacEngine::Options::Ranger ranger;
+    ranger.client.url = in.url;
+    ranger.client.service_name = in.service_name;
+    ranger.client.cluster_name = in.cluster_name;
+    ranger.client.host_name = HostName();
+    ranger.client.username = in.username;
+    ranger.client.password = in.password;
+    ranger.client.tls = {in.ca_file, in.client_cert_file, in.client_key_file};
+    ranger.client.poll_interval = in.poll_interval;
+    ranger.client.timeout = in.timeout;
+    ranger.client.cache_dir = in.cache_dir;
+    ranger.max_policy_age = in.max_policy_age;
+    ranger.native_roles_as_ranger_roles = in.native_roles_as_ranger_roles;
+    engine_options.ranger = std::move(ranger);
+    if (!in.audit_url.empty()) {
+      ranger::AuditSinkOptions audit;
+      audit.url = in.audit_url;
+      if (in.audit_type == "solr") {
+        audit.destination = ranger::AuditDestination::kSolr;
+      } else if (in.audit_type == "elasticsearch") {
+        audit.destination = ranger::AuditDestination::kElasticsearch;
+      } else {
+        throw std::runtime_error("rbac_ranger_audit_type must be solr or elasticsearch, not '" + in.audit_type + "'");
+      }
+      audit.username = in.audit_username;
+      audit.password = in.audit_password;
+      audit.tls = {in.audit_ca_file, in.audit_client_cert_file, in.audit_client_key_file};
+      audit.timeout = in.timeout;
+      audit.batch_size = in.audit_batch_size;
+      audit.flush_interval = in.audit_flush_interval;
+      audit.queue_capacity = in.audit_queue_capacity;
+      audit.spool_dir = in.audit_spool_dir;
+      audit.spool_max_bytes = in.audit_spool_max_bytes;
+      audit.service_name = in.service_name;
+      audit.cluster_name = in.cluster_name;
+      audit.agent_host = HostName();
+      try {
+        ranger_audit_ = ranger::RangerAuditSink::Start(std::move(audit));
+      } catch (const std::invalid_argument& e) {
+        throw std::runtime_error(std::string("audit to Ranger: ") + e.what());
+      }
+    }
+  }
   auto engine = RbacEngine::Create(engine_options);
   if (!engine.ok()) throw std::runtime_error(engine.status().message());
   engine_ = *engine;
@@ -357,6 +403,23 @@ AccessControl::~AccessControl() {
 
 void AccessControl::Shutdown() {
   if (engine_) engine_->Stop();
+  if (ranger_audit_) ranger_audit_->Stop();  // sends what is queued (or spools it)
+}
+
+std::optional<AccessControl::RangerHealth> AccessControl::ranger_health() const {
+  const auto* client = engine_ ? engine_->ranger_client() : nullptr;
+  if (!client) return std::nullopt;
+  RangerHealth health;
+  const auto set = client->current();
+  health.policies_held = set != nullptr;
+  health.policy_age_seconds = client->SecondsSinceAnswer();
+  if (set) health.policy_version = set->policy_version();
+  return health;
+}
+
+std::optional<ranger::AuditStats> AccessControl::ranger_audit_stats() const {
+  if (!ranger_audit_) return std::nullopt;
+  return ranger_audit_->stats();
 }
 
 const std::string& AccessControl::store_description() const { return engine_->store_description(); }
@@ -1082,10 +1145,35 @@ std::shared_ptr<arrow::RecordBatchReader> SessionGuard::Track(
   return std::make_shared<TrackedReader>(std::move(rows), std::move(busy));
 }
 
-void SessionGuard::AuditAllowed() {
+void SessionGuard::SendToRanger(std::vector<ranger::AuditEvent> events, std::string_view sql) const {
+  auto* sink = owner_.ranger_audit_.get();
+  if (sink == nullptr || events.empty()) return;
+  int64_t repo_type = -1;
+  const auto snapshot = owner_.engine_->snapshot();
+  if (const RangerMode* mode = snapshot->ranger(); mode && mode->evaluator->set()) {
+    repo_type = mode->evaluator->set()->service_def_id();
+  }
+  const std::string request = LoggableSql(sql);
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  for (auto& event : events) {
+    event.event_time_ms = now;
+    event.user = identity_.user_name;
+    event.session_id = identity_.session_id;
+    event.request_data = request;
+    event.repo_type = repo_type;
+    sink->Submit(std::move(event));
+  }
+}
+
+void SessionGuard::AuditAllowed(std::string_view sql, bool to_ranger) {
   if (unrestricted_) return;
   auto state = StateOf(connection_);
   if (!state) return;
+  auto ranger_events = state->TakeRangerEvents();
+  state->TakeRangerDenials();  // left from a check whose error was handled: nothing was refused
+  if (to_ranger) SendToRanger(std::move(ranger_events), sql);
   const auto accesses = state->TakeAccesses();
   if (accesses.empty()) return;
   std::string objects;
@@ -1097,8 +1185,13 @@ void SessionGuard::AuditAllowed() {
 }
 
 void SessionGuard::AuditDenied(const Error& error, std::string_view sql) {
-  if (std::string_view(error.what()).find("Hardcharger blocked") == std::string_view::npos) return;
   auto state = StateOf(connection_);
+  if (state) {
+    // Ranger's refusal, whatever the error says by the time it gets here.
+    SendToRanger(state->TakeRangerDenials(), sql);
+    state->TakeRangerEvents();
+  }
+  if (std::string_view(error.what()).find("Hardcharger blocked") == std::string_view::npos) return;
   LogFields fields = AuditWho(false);
   fields.insert(fields.end(), {{"status", "denied"},
                                {"error", LoggableError(sql, error.what())},
@@ -1757,7 +1850,7 @@ chargewire::StatementOutcome SessionGuard::Execute(
   try {
     if (!unrestricted_ && !acting) CheckBeforeBind(sql, parameters);
     auto outcome = run();
-    AuditAllowed();
+    AuditAllowed(sql);
     if (acting) AuditSystemAdminStatement(sql, commands, nullptr);
     if (outcome.rows) outcome.rows = Track(std::move(outcome.rows), std::move(busy));
     return outcome;
@@ -1787,7 +1880,7 @@ std::unique_ptr<chargewire::PreparedStatement> SessionGuard::Prepare(
     auto state = StateOf(connection_);
     std::vector<PendingOwnership> ownership;
     if (state) ownership = state->TakePreparedOwnership();
-    AuditAllowed();
+    AuditAllowed(sql, /*to_ranger=*/false);
     return std::make_unique<GuardedPrepared>(std::move(inner), std::move(ownership), std::string(sql));
   } catch (const Error& error) {
     AuditDenied(error, sql);
@@ -1856,7 +1949,7 @@ chargewire::StatementOutcome SessionGuard::ExecutePrepared(
       throw;
     }
     if (state) state->CompleteOwnership(ContextOf(connection_), ownership, recorded);
-    AuditAllowed();
+    AuditAllowed(guarded->sql());
     if (acting) AuditSystemAdminStatement(guarded->sql(), commands, nullptr);
     if (outcome.rows) outcome.rows = Track(std::move(outcome.rows), std::move(busy));
     return outcome;
@@ -1881,7 +1974,7 @@ int64_t SessionGuard::Ingest(const chargewire::IngestTarget& target,
       throw Error(ErrorCode::kPermissionDenied, state->SystemAdminRefusal(), "42501");
     }
     const int64_t rows = run();
-    AuditAllowed();
+    AuditAllowed(what);
     if (acting) AuditSystemAdminStatement(what, {}, nullptr);
     return rows;
   } catch (const Error& error) {

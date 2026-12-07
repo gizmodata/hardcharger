@@ -329,6 +329,10 @@ add_library(hardcharger_authz OBJECT
   src/authz/macros.cc
   src/authz/name_scope.cc
   src/authz/policies.cc
+  src/authz/ranger/audit_sink.cc
+  src/authz/ranger/client.cc
+  src/authz/ranger/evaluator.cc
+  src/authz/ranger/policy_set.cc
   src/authz/read_only.cc
   src/authz/resolver.cc
   src/authz/storage_access.cc
@@ -527,6 +531,12 @@ add_executable(hardcharger-unit-tests
   unit/patterns_test.cc
   unit/platform_test.cc
   unit/policy_exemption_test.cc
+  unit/ranger_audit_sink_test.cc
+  unit/ranger_client_test.cc
+  unit/ranger_evaluator_test.cc
+  unit/ranger_policy_set_test.cc
+  unit/ranger_servicedef_test.cc
+  unit/ranger_snapshot_test.cc
   unit/redaction_test.cc
   unit/store_test.cc
   unit/system_admin_test.cc
@@ -537,6 +547,8 @@ add_executable(hardcharger-unit-tests
   unit/startup_banner_test.cc
   unit/web_ui_test.cc)
 target_link_libraries(hardcharger-unit-tests PRIVATE hardcharger_core GTest::gtest_main ZLIB::ZLIBSTATIC)
+target_compile_definitions(hardcharger-unit-tests PRIVATE
+                           HARDCHARGER_RANGER_SERVICEDEF="${CMAKE_CURRENT_SOURCE_DIR}/src/authz/ranger/servicedef-hardcharger.json")
 hardcharger_rpath(hardcharger-unit-tests)
 if(MSVC)
   # A PDB with public symbols, so a crash dump of the unit tests names its functions; a

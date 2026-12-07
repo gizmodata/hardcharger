@@ -7,6 +7,49 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+### Added
+
+- **Apache Ranger can decide data access (opt-in).** With `rbac_ranger_url` and
+  `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies
+  of a Ranger service of the new `hardcharger` type from Ranger Admin and enforces them in its
+  plan check.
+  - **Access policies** decide object and column privileges, with allow and deny items and
+    their exceptions, override priority, validity schedules, groups, Ranger roles, `{USER}` and
+    `{OWNER}`. Access is denied when no policy decides.
+  - **Row-filter and masking policies** filter rows and mask columns. The mask types' SQL comes
+    from the service definition Ranger Admin serves with the policies.
+  - **Fail closed:** a policy that can't be enforced, such as a bad expression or an unknown
+    mask type, blocks access to everything it names.
+  - **What stays in the store:** users, credentials, tenants, system privileges and SYSTEM
+    ADMIN. Object `GRANT`/`REVOKE` and row and masking policy DDL are refused while Ranger
+    decides.
+  - **Ranger Admin unavailable:** policies are polled every `rbac_ranger_poll_interval_ms` and
+    can be cached on disk (`rbac_ranger_cache_dir`), so a restart while Ranger Admin is down
+    still enforces them. `rbac_ranger_max_policy_age_seconds` refuses store users once the
+    policies are older than that limit.
+  - **No JVM:** the evaluator is built into the server.
+  - **Setting it up:** `server/scripts/ranger-register-servicedef.py` registers the service
+    definition (`server/src/authz/ranger/servicedef-hardcharger.json`) and creates the service.
+  - **Default:** without these options the server's own grants decide everything, as before.
+- **Audit to Ranger.** With `rbac_ranger_audit_url`, each decision Ranger made goes to Ranger's
+  audit store, Solr or Elasticsearch (`rbac_ranger_audit_type`), where Ranger Admin's Audit tab
+  shows it with the deciding policy.
+  - Events are batched and never hold up a statement.
+  - While the store is down, events wait in an owner-only spool (`rbac_ranger_audit_spool_dir`)
+    and are sent after a restart too. Each event has a unique id, so a resend is stored once.
+  - The native audit log is kept either way.
+- **Metrics:**
+  - `hardcharger_ranger_policies_held`
+  - `hardcharger_ranger_policy_age_seconds`
+  - `hardcharger_ranger_policy_version`
+  - `hardcharger_ranger_audit_events_total{result}`
+  - `hardcharger_ranger_audit_post_failures_total`
+  - `hardcharger_ranger_audit_queued`
+  - `hardcharger_ranger_audit_spool_bytes`
+- **HTTP client:** custom headers, client certificates (mutual TLS), a custom CA bundle,
+  conditional requests (`304 Not Modified`), millisecond timeouts and POST with a body. The Ranger
+  client and the audit sink use them.
+
 ## [2.14.1] - 2026-12-01
 
 ### Fixed

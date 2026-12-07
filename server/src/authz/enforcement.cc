@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/parser/constraints/check_constraint.hpp>
 #include <duckdb/catalog/catalog_entry_retriever.hpp>
@@ -939,6 +940,13 @@ class PlanChecker {
   std::vector<PendingOwnership> TakeOwnership() { return std::move(ownership_); }
   // What the statement touches, for the policy service.
   boost::json::array TakeObjects() { return std::move(objects_); }
+  // Ranger mode: what the plan was allowed, one audit event per access.
+  std::vector<ranger::AuditEvent> TakeRangerEvents() {
+    std::vector<ranger::AuditEvent> events;
+    for (auto& [key, event] : ranger_events_) events.push_back(std::move(event));
+    ranger_events_.clear();
+    return events;
+  }
   std::vector<std::string> TakeAccesses() {
     return std::vector<std::string>(accesses_.begin(), accesses_.end());
   }
@@ -986,6 +994,17 @@ class PlanChecker {
       // arguments, as the grant declared them, go through the storage privileges.
       if (!AllowedTableFunctions().count(name)) {
         const auto declared = snapshot_.TableFunctionPathArguments(principal_, name);
+        if (snapshot_.ranger()) {
+          ObjectPath function;
+          function.object_name = name;
+          const AccessRequest request{function, ObjectType::kTableFunction, Privilege::kExecute, {}};
+          AccessDecision decision = snapshot_.Check(principal_, request);
+          if (decision.allowed && !declared) {
+            decision.allowed = false;  // no grant here declares its path arguments
+            decision.reason = "no GRANT EXECUTE ON TABLE FUNCTION declares its path arguments";
+          }
+          NoteRangerDecision(request, decision, "");
+        }
         if (!declared) {
           Deny(principal_, "the table function " + name +
                                " is not available under access control (an administrator can GRANT EXECUTE ON "
@@ -1289,8 +1308,11 @@ class PlanChecker {
                                              {"columns", std::move(columns)},
                                              {"through_view", owned_view_}});
     }
-    for (const auto& rights : rights_) {
+    for (size_t i = 0; i < rights_.size(); ++i) {
+      const auto& rights = rights_[i];
       auto decision = snapshot_.Check(rights.principal, request);
+      // The Ranger audit records the decision that settled it: the refusal, or the last allow.
+      if (!decision.allowed || i + 1 == rights_.size()) NoteRangerDecision(request, decision, rights.owner_of_view);
       if (decision.allowed) continue;
       if (!rights.owner_of_view.empty()) {
         // Never name what the view reads: the caller may not know it.
@@ -1315,6 +1337,41 @@ class PlanChecker {
       what += carried_note_;
       Deny(principal_, what);
     }
+  }
+
+  // Ranger mode: one access decision, for the Ranger audit. A refusal goes to the session at
+  // once (the check throws next); what is allowed is kept, once per access, until the plan
+  // passes (TakeRangerEvents). Allowed without Ranger deciding (the server's system catalog):
+  // not Ranger's decision, not recorded.
+  void NoteRangerDecision(const AccessRequest& request, const AccessDecision& decision,
+                          const std::string& owner_of_view) {
+    if (!snapshot_.ranger()) return;
+    if (decision.allowed && decision.ranger_policy_id < 0) return;
+    auto mapped = ranger::MapRequest(request.object, request.type, request.privilege);
+    ranger::AuditEvent event;
+    event.resource = std::move(mapped.resource);
+    if (!request.columns.empty()) {
+      std::string columns;
+      for (const auto& column : request.columns) columns += (columns.empty() ? "" : ",") + column;
+      event.resource.parts.emplace_back("column", std::move(columns));
+    }
+    event.access_type = std::move(mapped.access_type);
+    event.action = PrivilegeName(request.privilege);
+    event.allowed = decision.allowed;
+    event.policy_id = decision.ranger_policy_id;
+    event.policy_version = decision.ranger_policy_version;
+    if (decision.ranger_policy_id < 0) event.reason = decision.reason;
+    if (!owner_of_view.empty()) {
+      event.reason += (event.reason.empty() ? "" : "; ") + std::string("as the owner of view ") + owner_of_view;
+    }
+    if (!decision.allowed) {
+      if (auto state = context_.registered_state->Get<RbacSessionState>(kRbacSessionStateName)) {
+        state->NoteRangerDenial(std::move(event));
+      }
+      return;
+    }
+    const std::string key = event.resource.ToString() + '\x1f' + event.access_type + '\x1f' + event.reason;
+    ranger_events_.emplace(key, std::move(event));
   }
 
   // For the audit record; written before the check, which throws on a refusal.
@@ -1441,7 +1498,10 @@ class PlanChecker {
           // the filtered or masked rows, for everyone: refused, as any write into a
           // table with policies is.
           const ObjectPath path = PathOf(*table);
-          if (!snapshot_.RowPoliciesOn(path).empty() || !snapshot_.ApplicableMasks(principal_, path).empty()) {
+          std::vector<std::string> columns;
+          for (auto& col : table->GetColumns().Logical()) columns.push_back(compat::Str(col.Name()));
+          if (!snapshot_.GoverningRowPolicies(principal_, path).empty() ||
+              !snapshot_.ApplicableMasks(principal_, path, columns).empty()) {
             Deny(principal_, "DuckLake's rewrite of the files of " + path.ToString() +
                                  ", which has row or masking policies, is not available under access control yet");
           }
@@ -1836,6 +1896,7 @@ class PlanChecker {
     checker.carried_rows_ = carried_rows_;
     checker.Visit(plan);
     for (auto& access : checker.accesses_) accesses_.insert(access);
+    for (auto& [key, event] : checker.ranger_events_) ranger_events_.emplace(key, std::move(event));
     for (auto& object : checker.objects_) objects_.push_back(std::move(object));
   }
 
@@ -1923,8 +1984,11 @@ class PlanChecker {
     RequireVisible(sequence.catalog);
     AccessRequest request{sequence, ObjectType::kSequence, Privilege::kUsage, {}};
     NoteAccess("USAGE on sequence " + sequence.ToString(), {});
-    for (const auto& rights : rights_) {
-      if (snapshot_.Check(rights.principal, request).allowed) continue;
+    for (size_t i = 0; i < rights_.size(); ++i) {
+      const auto& rights = rights_[i];
+      const auto decision = snapshot_.Check(rights.principal, request);
+      if (!decision.allowed || i + 1 == rights_.size()) NoteRangerDecision(request, decision, rights.owner_of_view);
+      if (decision.allowed) continue;
       if (!rights.owner_of_view.empty()) {
         Deny(principal_, "the view " + rights.owner_of_view +
                              " cannot be read, because its owner lacks a privilege on an object the view reads");
@@ -2010,6 +2074,7 @@ class PlanChecker {
     body.creating_view_ = view.ToString();
     body.Visit(*bound.plan);
     for (auto& access : body.accesses_) accesses_.insert(access);
+    for (auto& [key, event] : body.ranger_events_) ranger_events_.emplace(key, std::move(event));
     for (auto& object : body.objects_) objects_.push_back(std::move(object));
   }
 
@@ -2682,6 +2747,7 @@ class PlanChecker {
   std::string carried_note_;   // added to a refusal of RequireCarriedRows
   std::vector<PendingOwnership> ownership_;
   std::set<std::string> accesses_;
+  std::map<std::string, ranger::AuditEvent> ranger_events_;  // Ranger mode: allowed accesses, once each
   boost::json::array objects_;
   std::optional<StorageAccess> storage_;  // made at the first path the statement reaches
 };
@@ -3044,7 +3110,7 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
   auto accesses = checker.TakeAccesses();
   accesses.insert(accesses.end(), exemptions.begin(), exemptions.end());
   state->NoteChecked(snapshot->version(), std::move(ownership),
-                     plan->type == OpType::LOGICAL_PREPARE, std::move(accesses));
+                     plan->type == OpType::LOGICAL_PREPARE, std::move(accesses), checker.TakeRangerEvents());
 }
 
 // Check every statement as soon as it is bound. DuckDB prepares a statement with
@@ -3142,9 +3208,16 @@ RbacSessionState::BypassScope::~BypassScope() {
 
 void RbacSessionState::NoteChecked(int64_t snapshot_version,
                                    std::vector<PendingOwnership> ownership, bool prepare_only,
-                                   std::vector<std::string> accesses) {
+                                   std::vector<std::string> accesses,
+                                   std::vector<ranger::AuditEvent> ranger_events) {
   MutexLock lock(mutex_);
   last_accesses_ = std::move(accesses);
+  // Appended: one request may run several statements, each checked here before it runs.
+  for (auto& event : ranger_events) {
+    if (last_ranger_events_.size() >= 10000) break;
+    last_ranger_events_.push_back(std::move(event));
+  }
+  ranger_denials_.clear();
   ++checked_pending_;
   last_checked_version_ = snapshot_version;
   last_checked_persona_ = persona_version_.load();
@@ -3156,6 +3229,27 @@ std::vector<std::string> RbacSessionState::TakeAccesses() {
   MutexLock lock(mutex_);
   std::vector<std::string> taken;
   taken.swap(last_accesses_);
+  return taken;
+}
+
+void RbacSessionState::NoteRangerDenial(ranger::AuditEvent event) {
+  MutexLock lock(mutex_);
+  // One statement is refused at its first refusal; a few are kept against checks whose error
+  // was handled without a statement failing.
+  if (ranger_denials_.size() < 16) ranger_denials_.push_back(std::move(event));
+}
+
+std::vector<ranger::AuditEvent> RbacSessionState::TakeRangerEvents() {
+  MutexLock lock(mutex_);
+  std::vector<ranger::AuditEvent> taken;
+  taken.swap(last_ranger_events_);
+  return taken;
+}
+
+std::vector<ranger::AuditEvent> RbacSessionState::TakeRangerDenials() {
+  MutexLock lock(mutex_);
+  std::vector<ranger::AuditEvent> taken;
+  taken.swap(ranger_denials_);
   return taken;
 }
 

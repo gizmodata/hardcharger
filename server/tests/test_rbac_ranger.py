@@ -1,0 +1,506 @@
+"""Apache Ranger as the authority for data access (rbac_ranger_*): the policies Hardcharger
+downloads from Ranger Admin grant and deny object and column access and supply row filters
+and masks, and every decision Ranger made is audited to Ranger's audit store. The native
+store keeps users, tenants and system privileges.
+
+Ranger is opt-in: without rbac_ranger_url the native store decides everything, as before
+(test_the_native_store_is_the_default).
+
+Ranger Admin and Solr are faked here (FakeRangerAdmin, FakeSolr). The fake Admin serves the
+repository's own service definition, so mask types use the transformers that ship."""
+
+import base64
+import hashlib
+import http.server
+import json
+import pathlib
+import threading
+import time
+import urllib.parse
+
+import pytest
+
+from conftest import TIMEOUT_SCALE, free_port
+from rbac import ChargewireError, expect_allowed, start_rbac_server
+
+SERVICE = "hc_test"
+SERVICEDEF_ID = 207  # what Ranger Admin assigned at registration; audit events carry it
+SERVICEDEF = json.loads(
+    (pathlib.Path(__file__).resolve().parent.parent / "src" / "authz" / "ranger" / "servicedef-hardcharger.json")
+    .read_text())
+# Obviously fake credentials: the fake Admin and Solr check that they arrive, nothing more.
+PLUGIN_USER, PLUGIN_PASSWORD = "plugin-user", "plugin-pass"
+AUDIT_USER, AUDIT_PASSWORD = "audit-user", "audit-pass"
+POLL_MS = 200
+
+
+def basic(user: str, password: str) -> str:
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+def table_resources(*tables: str, columns: tuple[str, ...] = ("*",)) -> dict:
+    return {"catalog": {"values": ["*"]}, "schema": {"values": ["main"]}, "table": {"values": list(tables)},
+            "column": {"values": list(columns)}}
+
+
+def item(accesses=("select",), users=(), groups=(), roles=(), **extra) -> dict:
+    return {"accesses": [{"type": a, "isAllowed": True} for a in accesses], "users": list(users),
+            "groups": list(groups), "roles": list(roles), "conditions": [], "delegateAdmin": False, **extra}
+
+
+def access_policy(policy_id: int, name: str, resources: dict, allow=(), deny=()) -> dict:
+    return {"id": policy_id, "name": name, "service": SERVICE, "policyType": 0, "isEnabled": True, "version": 1,
+            "resources": resources, "policyItems": list(allow), "denyPolicyItems": list(deny),
+            "allowExceptions": [], "denyExceptions": []}
+
+
+def row_filter_policy(policy_id: int, name: str, table: str, items) -> dict:
+    return {"id": policy_id, "name": name, "service": SERVICE, "policyType": 2, "isEnabled": True, "version": 1,
+            "resources": {"catalog": {"values": ["*"]}, "schema": {"values": ["main"]},
+                          "table": {"values": [table]}},
+            "rowFilterPolicyItems": list(items)}
+
+
+def mask_policy(policy_id: int, name: str, table: str, column: str, items) -> dict:
+    return {"id": policy_id, "name": name, "service": SERVICE, "policyType": 1, "isEnabled": True, "version": 1,
+            "resources": table_resources(table, columns=(column,)), "dataMaskPolicyItems": list(items)}
+
+
+def baseline_policies() -> list[dict]:
+    """analysts read orders and payroll (EMEA rows of orders, emails hashed); alice is denied
+    payroll; the auditors role reads payroll."""
+    return [
+        access_policy(1, "analysts read", table_resources("orders", "payroll"), allow=[item(groups=["analysts"])]),
+        row_filter_policy(2, "emea only", "orders",
+                          [item(groups=["analysts"], rowFilterInfo={"filterExpr": "region = 'EMEA'"})]),
+        mask_policy(3, "hash email", "orders", "email",
+                    [item(groups=["analysts"], dataMaskInfo={"dataMaskType": "MASK_HASH"})]),
+        access_policy(4, "not alice", table_resources("payroll"), deny=[item(users=["alice"])]),
+        access_policy(5, "auditors read payroll", table_resources("payroll"), allow=[item(roles=["auditors"])]),
+    ]
+
+
+class FakeRangerAdmin:
+    """Plays Ranger Admin's plugin download API for one service: policies, roles and the
+    user store, each with its version (304 when the plugin already holds it)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.down = False  # answers 503 to everything
+        self.policies = baseline_policies()
+        self.version = 1
+        self.roles = [{"name": "auditors", "users": [{"name": "carol", "isAdmin": False}], "groups": []}]
+        self.role_version = 1
+        self.user_groups = {"alice": ["analysts"], "dave": ["analysts"]}
+        self.user_store_version = 1
+        self.requests: list[dict] = []
+        admin = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                status, body = admin.answer(path=self.path, authorization=self.headers.get("Authorization", ""))
+                self.send_response(status)
+                payload = json.dumps(body).encode() if body is not None else b""
+                if payload:
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.port = free_port()
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.port}"
+
+    def answer(self, path: str, authorization: str):
+        parts = urllib.parse.urlsplit(path)
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()}
+        with self.lock:
+            self.requests = [*self.requests[-199:], {"path": parts.path, "query": query, "auth": authorization}]
+            if self.down:
+                return 503, None
+            if authorization != basic(user=PLUGIN_USER, password=PLUGIN_PASSWORD):
+                return 401, None
+            service = urllib.parse.quote(SERVICE)
+            if parts.path == f"/service/plugins/secure/policies/download/{service}":
+                if query.get("lastKnownVersion") == str(self.version):
+                    return 304, None
+                return 200, {"serviceName": SERVICE, "serviceId": 1, "policyVersion": self.version,
+                             "policyUpdateTime": int(time.time() * 1000), "policies": self.policies,
+                             "serviceDef": {**SERVICEDEF, "id": SERVICEDEF_ID}}
+            if parts.path == f"/service/roles/secure/download/{service}":
+                if query.get("lastKnownRoleVersion") == str(self.role_version):
+                    return 304, None
+                return 200, {"serviceName": SERVICE, "roleVersion": self.role_version, "rangerRoles": self.roles}
+            if parts.path == f"/service/xusers/secure/download/{service}":
+                if query.get("lastKnownUserStoreVersion") == str(self.user_store_version):
+                    return 304, None
+                return 200, {"userStoreVersion": self.user_store_version, "userGroupMapping": self.user_groups}
+            return 404, None
+
+    def set_policies(self, policies: list[dict]) -> None:
+        with self.lock:
+            self.policies = policies
+            self.version += 1
+
+    def stop(self):
+        self.server.shutdown()
+
+
+class FakeSolr:
+    """Plays the ranger_audits Solr collection: POST <url>/update with a JSON array."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.down = False
+        self.documents: dict[str, dict] = {}  # by id: a resend is stored once, as in Solr
+        self.posts = 0
+        self.auth: set[str] = set()
+        solr = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                with solr.lock:
+                    solr.posts += 1
+                    solr.auth.add(self.headers.get("Authorization", ""))
+                    ok = not solr.down and urllib.parse.urlsplit(self.path).path == "/solr/ranger_audits/update"
+                    if ok:
+                        for document in json.loads(body):
+                            solr.documents[document["id"]] = document
+                self.send_response(200 if ok else 503)
+                payload = b'{"responseHeader":{"status":0}}' if ok else b""
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        self.port = free_port()
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.url = f"http://127.0.0.1:{self.port}/solr/ranger_audits"
+
+    def find(self, **fields) -> list[dict]:
+        with self.lock:
+            return [d for d in self.documents.values() if all(d.get(k) == v for k, v in fields.items())]
+
+    def stop(self):
+        self.server.shutdown()
+
+
+def ranger_env(admin: FakeRangerAdmin, **extra: str) -> dict[str, str]:
+    return {"HARDCHARGER_RBAC_RANGER_URL": admin.url, "HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE,
+            "HARDCHARGER_RBAC_RANGER_USERNAME": PLUGIN_USER, "HARDCHARGER_RBAC_RANGER_PASSWORD": PLUGIN_PASSWORD,
+            "HARDCHARGER_RBAC_RANGER_POLL_INTERVAL_MS": str(POLL_MS), "HARDCHARGER_ENABLE_METRICS": "true", **extra}
+
+
+def eventually(check, what: str, timeout: float = 10):
+    deadline = time.monotonic() + timeout * TIMEOUT_SCALE
+    while True:
+        result = check()
+        if result:
+            return result
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def error(client, sql: str) -> str:
+    try:
+        client.run(sql=sql)
+        return ""
+    except ChargewireError as raised:
+        return raised.detail
+
+
+def as_user(server, name: str, sql: str) -> str:
+    """error() for a fresh session of `name`: a refused session counts as a refusal too."""
+    try:
+        return error(client=server.user(name=name), sql=sql)
+    except ChargewireError as raised:
+        return raised.detail
+
+
+def metric(admin, name: str, result: str | None = None) -> float | None:
+    where = f"name = '{name}'" + (f" AND labels['result'] = '{result}'" if result else "")
+    values = admin.run(sql=f"SELECT value FROM hardcharger_metrics() WHERE {where}").column("value").to_pylist()
+    return values[0] if values else None
+
+
+def setup_data(admin) -> None:
+    for sql in ["CREATE TABLE orders AS SELECT * FROM (VALUES (1, 'EMEA', 'a@example.com', 10), "
+                "(2, 'APAC', 'b@example.com', 20)) t(id, region, email, amount)",
+                "CREATE TABLE payroll AS SELECT 1 AS id, 5000 AS salary", "CREATE TABLE secrets AS SELECT 1 AS id",
+                "CREATE USER alice", "CREATE USER bob", "CREATE USER carol", "CREATE USER dave"]:
+        expect_allowed(client=admin, sql=sql)
+
+
+@pytest.fixture(scope="module")
+def ranger():
+    admin = FakeRangerAdmin()
+    yield admin
+    admin.stop()
+
+
+@pytest.fixture(scope="module")
+def solr():
+    service = FakeSolr()
+    yield service
+    service.stop()
+
+
+@pytest.fixture(scope="module")
+def server(module_launcher, store, ranger, solr, tmp_path_factory):
+    spool = tmp_path_factory.mktemp("ranger-spool")
+    server = start_rbac_server(launcher=module_launcher, store_uri=store.new_database(),
+                               env=ranger_env(admin=ranger,
+                                              HARDCHARGER_RBAC_RANGER_AUDIT_URL=solr.url,
+                                              HARDCHARGER_RBAC_RANGER_AUDIT_USERNAME=AUDIT_USER,
+                                              HARDCHARGER_RBAC_RANGER_AUDIT_PASSWORD=AUDIT_PASSWORD,
+                                              HARDCHARGER_RBAC_RANGER_AUDIT_FLUSH_MS="100",
+                                              HARDCHARGER_RBAC_RANGER_AUDIT_SPOOL_DIR=str(spool)))
+    server.admin_client = server.admin()
+    setup_data(admin=server.admin_client)
+    return server
+
+
+def wait_adopted(server, ranger) -> None:
+    """Until the server holds the fake Admin's current policy version."""
+    eventually(lambda: metric(admin=server.admin_client, name="hardcharger_ranger_policy_version") == ranger.version,
+               what=f"policy version {ranger.version}")
+
+
+@pytest.fixture(autouse=True)
+def baseline(request, ranger, solr):
+    """Each test starts from the baseline policies, with Admin and Solr up."""
+    ranger.down = False
+    solr.down = False
+    if ranger.policies != baseline_policies():
+        ranger.set_policies(policies=baseline_policies())
+    if "server" in request.fixturenames:
+        wait_adopted(server=request.getfixturevalue("server"), ranger=ranger)
+    yield
+    ranger.down = False
+    solr.down = False
+
+
+# ---- Opt-in ----
+
+def test_the_native_store_is_the_default(launcher, store):
+    """Without rbac_ranger_url nothing Ranger does applies: grants work, no Ranger metrics."""
+    server = start_rbac_server(launcher=launcher, store_uri=store.new_database(),
+                               env={"HARDCHARGER_ENABLE_METRICS": "true"})
+    admin = server.admin()
+    for sql in ["CREATE TABLE orders AS SELECT 1 AS id", "CREATE USER alice", "GRANT SELECT ON orders TO alice"]:
+        expect_allowed(client=admin, sql=sql)
+    assert error(client=server.user(name="alice"), sql="SELECT id FROM orders") == ""
+    assert admin.run(sql="SELECT count(*) AS n FROM hardcharger_metrics() WHERE name LIKE 'hardcharger_ranger_%'") \
+        .column("n").to_pylist() == [0]
+    assert "Apache Ranger" not in server.log()
+
+
+@pytest.mark.parametrize("env, store_needed, message", [
+    ({"HARDCHARGER_RBAC_RANGER_URL": "http://127.0.0.1:1", "HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE}, False,
+     "rbac_ranger_url needs rbac_store_uri"),
+    ({"HARDCHARGER_RBAC_RANGER_URL": "http://127.0.0.1:1"}, True, "rbac_ranger_url needs rbac_ranger_service_name"),
+    ({"HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE}, True, "rbac_ranger_service_name needs rbac_ranger_url"),
+    ({"HARDCHARGER_RBAC_RANGER_URL": "ftp://ranger", "HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE}, True,
+     "rbac_ranger_url must be an http:// or https:// URL"),
+    ({"HARDCHARGER_RBAC_RANGER_URL": "http://127.0.0.1:1", "HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE,
+      "HARDCHARGER_RBAC_RANGER_USERNAME": PLUGIN_USER}, True,
+     "rbac_ranger_username and rbac_ranger_password go together"),
+    ({"HARDCHARGER_RBAC_RANGER_URL": "http://127.0.0.1:1", "HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE,
+      "HARDCHARGER_RBAC_RANGER_AUDIT_TYPE": "elasticsearch"}, True,
+     "rbac_ranger_audit_type needs rbac_ranger_audit_url"),
+    ({"HARDCHARGER_RBAC_RANGER_URL": "http://127.0.0.1:1", "HARDCHARGER_RBAC_RANGER_SERVICE_NAME": SERVICE,
+      "HARDCHARGER_RBAC_RANGER_AUDIT_URL": "http://127.0.0.1:1/solr/ranger_audits",
+      "HARDCHARGER_RBAC_RANGER_AUDIT_TYPE": "kafka"}, True,
+     "rbac_ranger_audit_type must be solr or elasticsearch"),
+])
+def test_ranger_options_are_checked_at_startup(launcher, store, env, store_needed, message):
+    if store_needed:
+        env = {"HARDCHARGER_RBAC_STORE_URI": store.new_database(), **env}
+    running = launcher.start(env=env, expect_up=False)
+    assert running.process.wait(timeout=20) == 2
+    assert message in running.log()
+
+
+# ---- Access policies ----
+
+def test_policies_grant_and_deny(server, ranger):
+    # alice is an analyst (Ranger's user store); bob has no policy.
+    assert error(client=server.user(name="alice"), sql="SELECT id FROM orders") == ""
+    assert "no SELECT" in error(client=server.user(name="bob"), sql="SELECT id FROM orders")
+    # A deny item beats an allow: alice is denied payroll, dave (an analyst too) is not.
+    assert "no SELECT" in error(client=server.user(name="alice"), sql="SELECT * FROM payroll")
+    assert error(client=server.user(name="dave"), sql="SELECT * FROM payroll") == ""
+    # A Ranger role: carol is in auditors.
+    assert error(client=server.user(name="carol"), sql="SELECT * FROM payroll") == ""
+    assert "no SELECT" in error(client=server.user(name="carol"), sql="SELECT id FROM orders")
+    # Nothing names secrets: default deny, for analysts too.
+    assert "no SELECT" in error(client=server.user(name="dave"), sql="SELECT * FROM secrets")
+    # The administrator is not held to Ranger.
+    assert error(client=server.admin_client, sql="SELECT * FROM secrets") == ""
+    # Every request to Ranger Admin carried the plugin's credentials and its plugin id.
+    with ranger.lock:
+        requests = list(ranger.requests)
+    assert requests and all(r["auth"] == basic(user=PLUGIN_USER, password=PLUGIN_PASSWORD) for r in requests)
+    assert all(r["query"].get("pluginId", "").startswith("hardcharger@") for r in requests), requests[-1]
+
+
+def test_a_policy_change_takes_effect_within_a_poll(server, ranger):
+    bob = server.user(name="bob")
+    assert "no SELECT" in error(client=bob, sql="SELECT id FROM orders")
+    ranger.set_policies(policies=[*baseline_policies(),
+                                  access_policy(6, "bob reads orders", table_resources("orders"),
+                                                allow=[item(users=["bob"])])])
+    eventually(lambda: error(client=bob, sql="SELECT id FROM orders") == "", what="bob's new policy")
+
+
+def test_listings_follow_the_policies(server):
+    def tables(name: str) -> set[str]:
+        client = server.user(name=name)
+        return set(client.run(sql="SELECT table_name FROM duckdb_tables()").column("table_name").to_pylist())
+
+    assert "orders" in tables("dave") and "secrets" not in tables("dave")
+    assert not {"orders", "payroll", "secrets"} & tables("bob")
+
+
+def test_a_prepared_statement_is_checked_again_after_a_policy_change(server, ranger):
+    alice = server.user(name="alice")
+    prepared = alice.prepare(sql="SELECT id FROM orders")
+    alice.execute_prepared(prepared_id=prepared)
+    ranger.set_policies(policies=[p for p in baseline_policies() if p["id"] != 1])
+    wait_adopted(server=server, ranger=ranger)
+    with pytest.raises(ChargewireError) as raised:
+        alice.execute_prepared(prepared_id=prepared)
+    assert "no SELECT" in raised.value.detail
+
+
+def test_native_grants_and_policy_ddl_are_refused(server):
+    admin = server.admin_client
+    where = f"managed in Apache Ranger (service '{SERVICE}')"
+    assert where in error(client=admin, sql="GRANT SELECT ON orders TO alice")
+    assert where in error(client=admin, sql="REVOKE SELECT ON orders FROM alice")
+    # Users stay native.
+    expect_allowed(client=admin, sql="CREATE USER erin")
+    expect_allowed(client=admin, sql="DROP USER erin")
+
+
+# ---- Row filters and masks ----
+
+def test_row_filters_and_masks_apply(server):
+    rows = server.user(name="dave").run(sql="SELECT id, region, email FROM orders ORDER BY id").to_pylist()
+    assert rows == [{"id": 1, "region": "EMEA", "email": hashlib.sha256(b"a@example.com").hexdigest()}]
+    # The filter decides which rows an aggregate sees too.
+    assert server.user(name="dave").run(sql="SELECT sum(amount) AS total FROM orders").to_pylist() == [{"total": 10}]
+    # A view no policy names is refused, not read unfiltered.
+    expect_allowed(client=server.admin_client, sql="CREATE OR REPLACE VIEW orders_v AS SELECT * FROM orders")
+    assert "no SELECT" in error(client=server.user(name="dave"), sql="SELECT * FROM orders_v")
+
+
+# ---- Audit to Ranger ----
+
+def test_decisions_are_audited_to_ranger(server, solr):
+    assert error(client=server.user(name="dave"), sql="SELECT id AS audit_marker_allowed FROM orders") == ""
+    assert "no SELECT" in error(client=server.user(name="bob"), sql="SELECT id AS audit_marker_denied FROM orders")
+
+    def documents(user: str, marker: str) -> list[dict]:
+        return [d for d in solr.find(reqUser=user) if marker in d.get("reqData", "")]
+
+    allowed = eventually(lambda: documents(user="dave", marker="audit_marker_allowed"), what="dave's audit event")
+    assert any(d["result"] == 1 and d["policy"] == 1 and "orders" in d["resource"] for d in allowed), allowed
+    denied = eventually(lambda: documents(user="bob", marker="audit_marker_denied"), what="bob's audit event")
+    assert any(d["result"] == 0 and d["policy"] == -1 for d in denied), denied
+    for document in allowed + denied:
+        assert document["repo"] == SERVICE and document["repoType"] == SERVICEDEF_ID
+        assert document["agent"] == "hardcharger" and document["logType"] == "RangerAudit"
+        assert document["access"] == "select"
+    assert solr.auth == {basic(user=AUDIT_USER, password=AUDIT_PASSWORD)}
+    assert metric(admin=server.admin_client, name="hardcharger_ranger_audit_events_total", result="sent") > 0
+
+
+def test_audit_events_wait_in_the_spool_while_solr_is_down(server, solr):
+    admin = server.admin_client
+    failures = metric(admin=admin, name="hardcharger_ranger_audit_post_failures_total")
+    solr.down = True
+    assert error(client=server.user(name="dave"), sql="SELECT id AS spool_marker FROM orders") == ""
+    eventually(lambda: metric(admin=admin, name="hardcharger_ranger_audit_post_failures_total") > failures,
+               what="a failed post")
+    eventually(lambda: metric(admin=admin, name="hardcharger_ranger_audit_spool_bytes") > 0, what="spooled events")
+    assert not [d for d in solr.find(reqUser="dave") if "spool_marker" in d.get("reqData", "")]
+    solr.down = False
+    eventually(lambda: [d for d in solr.find(reqUser="dave") if "spool_marker" in d.get("reqData", "")],
+               what="the spooled event, sent once Solr answers")
+    eventually(lambda: metric(admin=admin, name="hardcharger_ranger_audit_spool_bytes") == 0, what="an empty spool")
+
+
+def test_metrics_say_how_the_download_is_doing(server, ranger):
+    admin = server.admin_client
+    assert metric(admin=admin, name="hardcharger_ranger_policies_held") == 1
+    assert metric(admin=admin, name="hardcharger_ranger_policy_version") == ranger.version
+    assert metric(admin=admin, name="hardcharger_ranger_policy_age_seconds") < 30
+
+
+# ---- Ranger Admin down ----
+
+def test_no_policies_and_no_answer_refuse_store_users(launcher, store):
+    admin_fake = FakeRangerAdmin()
+    try:
+        admin_fake.down = True
+        server = start_rbac_server(launcher=launcher, store_uri=store.new_database(), env=ranger_env(admin=admin_fake))
+        admin = server.admin()
+        setup_data(admin=admin)  # the administrator is not held to Ranger
+        assert "no policies of service 'hc_test' are held yet" in as_user(server=server, name="dave",
+                                                                           sql="SELECT id FROM orders")
+        assert "store users are refused until it answers" in server.log()
+        admin_fake.down = False
+        eventually(lambda: as_user(server=server, name="dave", sql="SELECT id FROM orders") == "",
+                   what="the policies, once Ranger Admin answers")
+    finally:
+        admin_fake.stop()
+
+
+def test_a_restart_while_ranger_admin_is_down_uses_the_cache(launcher, store, tmp_path):
+    admin_fake = FakeRangerAdmin()
+    try:
+        store_uri = store.new_database()
+        env = ranger_env(admin=admin_fake, HARDCHARGER_RBAC_RANGER_CACHE_DIR=str(tmp_path / "ranger-cache"))
+        first = start_rbac_server(launcher=launcher, store_uri=store_uri, env=env)
+        setup_data(admin=first.admin())
+        assert error(client=first.user(name="dave"), sql="SELECT id FROM orders") == ""
+        first.running.stop()
+        admin_fake.down = True
+        second = start_rbac_server(launcher=launcher, store_uri=store_uri, env=env)
+        assert error(client=second.user(name="dave"), sql="SELECT id FROM orders") == ""
+        assert "no SELECT" in error(client=second.user(name="bob"), sql="SELECT id FROM orders")
+        assert metric(admin=second.admin(), name="hardcharger_ranger_policies_held") == 1
+    finally:
+        admin_fake.stop()
+
+
+def test_policies_older_than_the_limit_refuse_store_users(launcher, store):
+    admin_fake = FakeRangerAdmin()
+    try:
+        server = start_rbac_server(launcher=launcher, store_uri=store.new_database(),
+                                   env=ranger_env(admin=admin_fake,
+                                                  HARDCHARGER_RBAC_RANGER_MAX_POLICY_AGE_SECONDS="1"))
+        setup_data(admin=server.admin())
+        assert as_user(server=server, name="dave", sql="SELECT id FROM orders") == ""
+        admin_fake.down = True
+        eventually(lambda: "Ranger Admin has not answered for" in as_user(server=server, name="dave",
+                                                                          sql="SELECT id FROM orders"),
+                   what="the refusal past rbac_ranger_max_policy_age_seconds")
+        assert error(client=server.admin(), sql="SELECT id FROM orders") == ""
+        admin_fake.down = False
+        eventually(lambda: as_user(server=server, name="dave", sql="SELECT id FROM orders") == "",
+                   what="Ranger Admin answering again")
+    finally:
+        admin_fake.stop()

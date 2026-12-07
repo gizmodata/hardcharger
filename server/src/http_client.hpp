@@ -1,5 +1,6 @@
-// The server's own outbound HTTP(S) calls: OpenID Connect discovery, JWKS, and the
-// OAuth code exchange. HTTPS servers are verified against the system's CA bundle.
+// The server's own outbound HTTP(S) calls: OpenID Connect discovery, JWKS, the OAuth code
+// exchange, and Apache Ranger's policy download and audit. HTTPS servers are verified
+// against the system's CA bundle, or a CA file the caller names.
 #pragma once
 
 #include <chrono>
@@ -21,6 +22,27 @@ struct HttpResponse {
   int status = 0;
   std::string body;
   std::string location;  // a redirect's Location
+  std::string etag;      // the response's ETag, when it sent one (for If-None-Match)
+};
+
+// How an HTTPS server is trusted, and how this server proves who it is to it.
+struct HttpTlsOptions {
+  // PEM file of the CAs to trust instead of the system's bundle; empty: the system's.
+  std::string ca_file;
+  // PEM client certificate (chain) and its private key, for servers that require mutual TLS.
+  // Both or neither.
+  std::string client_cert_file;
+  std::string client_key_file;
+};
+
+struct HttpRequestOptions {
+  // Extra request headers (Authorization, If-None-Match, ...). A name or value holding CR or
+  // LF is refused. Authorization and Cookie are not sent on to a redirect's other origin.
+  std::vector<std::pair<std::string, std::string>> headers;
+  HttpTlsOptions tls;
+  // Covers each request of the exchange (name lookup included), redirects counted apart.
+  std::chrono::milliseconds timeout = std::chrono::seconds(10);
+  bool follow_redirects = true;
 };
 
 // GET `url`, or POST `form` (application/x-www-form-urlencoded) to it; follows up to five
@@ -29,6 +51,19 @@ struct HttpResponse {
 HttpResponse HttpGet(const std::string& url, std::chrono::seconds timeout = std::chrono::seconds(10));
 HttpResponse HttpPostForm(const std::string& url, const std::vector<std::pair<std::string, std::string>>& form,
                           std::chrono::seconds timeout = std::chrono::seconds(10));
+
+// GET `url` with `options`. A 304 Not Modified (after If-None-Match) comes back as the
+// response, with an empty body. Throws as HttpGet does, and std::invalid_argument for a
+// header that holds CR or LF, or TLS files that can't be loaded.
+HttpResponse HttpGet(const std::string& url, const HttpRequestOptions& options);
+// POST `body` as `content_type` (application/json, application/x-ndjson, ...) with `options`.
+HttpResponse HttpPost(const std::string& url, const std::string& body, const std::string& content_type,
+                      const HttpRequestOptions& options);
+
+// The value of an HTTP Basic Authorization header for `user` and `password` (RFC 7617):
+// "Basic " and the base64 of "user:password". A user holding ':' is refused
+// (std::invalid_argument): the server could not tell where it ends.
+std::string BasicAuthorization(std::string_view user, std::string_view password);
 
 // Percent-encodes `text` for a query string or form value (RFC 3986 unreserved kept).
 std::string UrlEncode(std::string_view text);

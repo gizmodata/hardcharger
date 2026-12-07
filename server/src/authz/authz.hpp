@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "authz/login_events.hpp"
+#include "authz/ranger/audit_sink.hpp"
 #include "authz/types.hpp"
 #include "chargewire/backend.hpp"
 #include "thread_annotations.hpp"
@@ -89,6 +90,38 @@ struct Options {
   int64_t password_min_character_classes = 0;
   int64_t password_max_age_days = 0;
   int64_t password_temporary_max_age_hours = 72;
+  // Apache Ranger decides data access (rbac_ranger_*): object and column privileges, row
+  // filters and masks come from its policies; the store keeps users, credentials, tenants,
+  // system privileges and SYSTEM ADMIN. Unset: the store decides everything.
+  struct Ranger {
+    std::string url;           // rbac_ranger_url
+    std::string service_name;  // rbac_ranger_service_name
+    std::string cluster_name;  // rbac_ranger_cluster_name
+    std::string username;      // rbac_ranger_username
+    std::string password;      // rbac_ranger_password
+    std::string ca_file;       // rbac_ranger_ca_file
+    std::string client_cert_file;  // rbac_ranger_client_cert
+    std::string client_key_file;   // rbac_ranger_client_key
+    std::chrono::milliseconds poll_interval{30000};  // rbac_ranger_poll_interval_ms
+    std::chrono::milliseconds timeout{10000};        // rbac_ranger_timeout_ms
+    std::string cache_dir;                           // rbac_ranger_cache_dir
+    std::chrono::seconds max_policy_age{0};          // rbac_ranger_max_policy_age_seconds
+    bool native_roles_as_ranger_roles = false;       // rbac_ranger_native_roles_as_ranger_roles
+    // Audit to Ranger's audit store: off when audit_url is empty.
+    std::string audit_url;                           // rbac_ranger_audit_url
+    std::string audit_type = "solr";                 // rbac_ranger_audit_type: solr | elasticsearch
+    std::string audit_username;                      // rbac_ranger_audit_username
+    std::string audit_password;                      // rbac_ranger_audit_password
+    std::string audit_ca_file;                       // rbac_ranger_audit_ca_file
+    std::string audit_client_cert_file;              // rbac_ranger_audit_client_cert
+    std::string audit_client_key_file;               // rbac_ranger_audit_client_key
+    size_t audit_batch_size = 500;                   // rbac_ranger_audit_batch_size
+    std::chrono::milliseconds audit_flush_interval{1000};  // rbac_ranger_audit_flush_ms
+    size_t audit_queue_capacity = 100000;            // rbac_ranger_audit_queue_capacity
+    std::string audit_spool_dir;                     // rbac_ranger_audit_spool_dir
+    uint64_t audit_spool_max_bytes = 256ull * 1024 * 1024;  // rbac_ranger_audit_spool_max_mb
+  };
+  std::optional<Ranger> ranger;
 };
 
 // What hardcharger_users() shows of a user's sign-ins (from the login guard).
@@ -374,6 +407,15 @@ class AccessControl {
     double snapshot_age_seconds = 0;
   };
   StoreHealth store_health() const;
+  // How Apache Ranger's policy download is doing; nullopt when Ranger is off.
+  struct RangerHealth {
+    bool policies_held = false;       // from Ranger Admin or the disk cache
+    double policy_age_seconds = 0;    // since Ranger Admin last answered (infinity: never)
+    int64_t policy_version = -1;      // of the policies held; -1: none
+  };
+  std::optional<RangerHealth> ranger_health() const;
+  // The Ranger audit's counters; nullopt when audit to Ranger is off.
+  std::optional<ranger::AuditStats> ranger_audit_stats() const;
 
   // The login guard's sign-in records in the store (login_events.hpp); see RbacStore.
   arrow::Status AppendLoginEvents(const std::vector<LoginEventRecord>& events);
@@ -395,6 +437,7 @@ class AccessControl {
   friend class SessionGuard;
 
   std::shared_ptr<RbacEngine> engine_;
+  std::unique_ptr<ranger::RangerAuditSink> ranger_audit_;  // audit to Ranger; null: off
   bool catalog_rules_only_ = false;
   bool read_only_ = false;
   std::atomic<bool> would_provision_{false};
@@ -547,8 +590,12 @@ class SessionGuard : public std::enable_shared_from_this<SessionGuard> {
   void CheckReadOnlyCommand(const ParsedCommand& command) const;
   std::shared_ptr<arrow::RecordBatchReader> Track(std::shared_ptr<arrow::RecordBatchReader> rows,
                                                   std::shared_ptr<void> busy);
-  void AuditAllowed();
+  // `to_ranger`: the Ranger audit records the statement's accesses (not at PREPARE: each run
+  // is checked, and recorded, again).
+  void AuditAllowed(std::string_view sql, bool to_ranger = true);
   void AuditDenied(const chargewire::Error& error, std::string_view sql);
+  // Completes Ranger audit events with who and what statement, and queues them.
+  void SendToRanger(std::vector<ranger::AuditEvent> events, std::string_view sql) const;
   // Who every audit record of this session names: the user (its name and store id), the
   // session, and that it acts as System Admin when it does.
   std::vector<std::pair<std::string, std::string>> AuditWho(bool as_system_admin) const;

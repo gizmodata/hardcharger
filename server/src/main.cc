@@ -561,6 +561,36 @@ int main(int argc, char** argv) {
       options.password_min_character_classes = config.password_min_character_classes;
       options.password_max_age_days = config.password_max_age_days;
       options.password_temporary_max_age_hours = config.password_temporary_max_age_hours;
+      if (!config.rbac_ranger_url.empty()) {
+        // Apache Ranger decides data access (opt-in; Validate checked the options).
+        hc::authz::Options::Ranger ranger;
+        ranger.url = config.rbac_ranger_url;
+        ranger.service_name = config.rbac_ranger_service_name;
+        ranger.cluster_name = config.rbac_ranger_cluster_name;
+        ranger.username = config.rbac_ranger_username;
+        ranger.password = config.rbac_ranger_password;
+        ranger.ca_file = config.rbac_ranger_ca_file;
+        ranger.client_cert_file = config.rbac_ranger_client_cert;
+        ranger.client_key_file = config.rbac_ranger_client_key;
+        ranger.poll_interval = std::chrono::milliseconds(config.rbac_ranger_poll_interval_ms);
+        ranger.timeout = std::chrono::milliseconds(config.rbac_ranger_timeout_ms);
+        ranger.cache_dir = config.rbac_ranger_cache_dir;
+        ranger.max_policy_age = std::chrono::seconds(config.rbac_ranger_max_policy_age_seconds);
+        ranger.native_roles_as_ranger_roles = config.rbac_ranger_native_roles_as_ranger_roles;
+        ranger.audit_url = config.rbac_ranger_audit_url;
+        ranger.audit_type = config.rbac_ranger_audit_type;
+        ranger.audit_username = config.rbac_ranger_audit_username;
+        ranger.audit_password = config.rbac_ranger_audit_password;
+        ranger.audit_ca_file = config.rbac_ranger_audit_ca_file;
+        ranger.audit_client_cert_file = config.rbac_ranger_audit_client_cert;
+        ranger.audit_client_key_file = config.rbac_ranger_audit_client_key;
+        ranger.audit_batch_size = static_cast<size_t>(config.rbac_ranger_audit_batch_size);
+        ranger.audit_flush_interval = std::chrono::milliseconds(config.rbac_ranger_audit_flush_ms);
+        ranger.audit_queue_capacity = static_cast<size_t>(config.rbac_ranger_audit_queue_capacity);
+        ranger.audit_spool_dir = config.rbac_ranger_audit_spool_dir;
+        ranger.audit_spool_max_bytes = static_cast<uint64_t>(config.rbac_ranger_audit_spool_max_mb) * 1024 * 1024;
+        options.ranger = std::move(ranger);
+      }
       // Access-control audit records form a hash chain from here on.
       hc::StartAuditChain(config.audit_chain_key);
       access = std::make_shared<hc::authz::AccessControl>(options);
@@ -585,6 +615,29 @@ int main(int argc, char** argv) {
                 "access control also asks the policy service (statements are refused when it "
                 "does not answer)",
                 {{"url", RedactUrl(config.rbac_opa_url)}});
+      }
+      if (!config.rbac_ranger_url.empty()) {
+        const auto health = access->ranger_health();
+        hc::Log(hc::LogLevel::kInfo,
+                "Apache Ranger decides data access: object and column privileges, row filters and masks "
+                "come from its policies; object GRANT/REVOKE and row and masking policy DDL are refused",
+                {{"url", RedactUrl(config.rbac_ranger_url)},
+                 {"service", config.rbac_ranger_service_name},
+                 {"policies_held", health && health->policies_held ? "true" : "false"},
+                 {"audit", config.rbac_ranger_audit_url.empty()
+                               ? std::string("off")
+                               : config.rbac_ranger_audit_type + " " + RedactUrl(config.rbac_ranger_audit_url)}});
+        if (health && !health->policies_held) {
+          hc::Log(hc::LogLevel::kWarning,
+                  "no Ranger policies are held yet (Ranger Admin did not answer, and there is no policy cache): "
+                  "store users are refused until it answers",
+                  {{"service", config.rbac_ranger_service_name}});
+        }
+        if (config.rbac_ranger_cache_dir.empty()) {
+          hc::Log(hc::LogLevel::kWarning,
+                  "rbac_ranger_cache_dir is not set: a restart while Ranger Admin is down refuses store users "
+                  "until it answers");
+        }
       }
     } else {
       // Without a store, the same plan check holds every principal but the
@@ -615,6 +668,23 @@ int main(int argc, char** argv) {
         const auto health = store_access->store_health();
         out.push_back({"hardcharger_rbac_store_up", {}, health.up ? 1.0 : 0.0});
         out.push_back({"hardcharger_rbac_snapshot_age_seconds", {}, health.snapshot_age_seconds});
+        // Apache Ranger, when it decides data access: its policy download and its audit.
+        if (const auto ranger = store_access->ranger_health()) {
+          out.push_back({"hardcharger_ranger_policies_held", {}, ranger->policies_held ? 1.0 : 0.0});
+          out.push_back({"hardcharger_ranger_policy_age_seconds", {}, ranger->policy_age_seconds});
+          out.push_back({"hardcharger_ranger_policy_version", {}, static_cast<double>(ranger->policy_version)});
+        }
+        if (const auto audit = store_access->ranger_audit_stats()) {
+          out.push_back({"hardcharger_ranger_audit_events_total", {{"result", "sent"}}, static_cast<double>(audit->sent)});
+          out.push_back(
+              {"hardcharger_ranger_audit_events_total", {{"result", "spooled"}}, static_cast<double>(audit->spooled)});
+          out.push_back(
+              {"hardcharger_ranger_audit_events_total", {{"result", "dropped"}}, static_cast<double>(audit->dropped)});
+          out.push_back(
+              {"hardcharger_ranger_audit_post_failures_total", {}, static_cast<double>(audit->post_failures)});
+          out.push_back({"hardcharger_ranger_audit_queued", {}, static_cast<double>(audit->queued)});
+          out.push_back({"hardcharger_ranger_audit_spool_bytes", {}, static_cast<double>(audit->spool_bytes)});
+        }
       });
     }
     auto tokens = std::make_shared<hc::JwtTokenService>(
