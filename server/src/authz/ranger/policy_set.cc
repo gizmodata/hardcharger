@@ -91,6 +91,63 @@ json::object ParseObject(const std::string& text, const char* what) {
   return std::move(value.as_object());
 }
 
+// One resource set as Ranger names it outside a policy: {"catalog": ["*"], ...} in a security
+// zone, {"catalog": {"values": ["*"], "isExcludes": false}, ...} in a tagged service resource.
+// nullopt when this server cannot read it as one place in its hierarchies.
+std::optional<ResourceSet> ReadResourceSet(const json::value& entry) {
+  if (!entry.is_object() || entry.as_object().empty()) return std::nullopt;
+  ResourceSet resource_set;
+  for (const auto& [key, element] : entry.as_object()) {
+    const std::string name(key);
+    const json::array* values = nullptr;
+    if (element.is_array()) {
+      values = &element.as_array();
+    } else if (element.is_object()) {
+      // Everything but some values: refusing all of it would be broader than the refusal
+      // means; refusing none of it, narrower. Neither is right, so it is unreadable.
+      if (Bool(element.as_object(), "isExcludes", false)) return std::nullopt;
+      values = Array(element.as_object(), "values");
+    }
+    if (!KnownResources().contains(name) || values == nullptr) return std::nullopt;
+    std::vector<std::string> list;
+    for (const auto& v : *values) {
+      if (v.is_string()) list.emplace_back(v.as_string());
+    }
+    resource_set.emplace(name, ResourceMatcher(std::move(list), false));
+  }
+  // Top down without a gap (catalog, then schema, ...): otherwise it would match nothing.
+  static const std::map<std::string, std::string> kParent = {
+      {"schema", "catalog"}, {"table", "schema"}, {"column", "table"}, {"sequence", "schema"}};
+  for (const auto& resource : resource_set) {
+    const auto parent = kParent.find(resource.first);
+    if (parent != kParent.end() && !resource_set.contains(parent->second)) return std::nullopt;
+  }
+  // One hierarchy: catalog-rooted, or a table function on its own.
+  if (resource_set.contains("catalog") == resource_set.contains("table_function")) return std::nullopt;
+  return resource_set;
+}
+
+// Does an enabled tag-based policy take access away (a deny, isDenyAllElse, a mask or a row
+// filter)? One that only allows does not.
+bool TakesAccessAway(const json::object& tag_policy) {
+  if (!Bool(tag_policy, "isEnabled", true)) return false;
+  const json::array* deny = Array(tag_policy, "denyPolicyItems");
+  return Int(tag_policy, "policyType", 0) != 0 || (deny && !deny->empty()) || Bool(tag_policy, "isDenyAllElse", false);
+}
+
+std::string TagPolicyLabel(const json::object& tag_policy) {
+  const std::string name = String(tag_policy, "name");
+  return std::to_string(Int(tag_policy, "id", 0)) + (name.empty() ? "" : " (" + name + ")");
+}
+
+// A tag or resource id, which Ranger writes as a number in one place and a string in another.
+std::string IdText(const json::value& id) {
+  if (id.is_string()) return std::string(id.as_string());
+  if (id.is_int64()) return std::to_string(id.as_int64());
+  if (id.is_uint64()) return std::to_string(id.as_uint64());
+  return {};
+}
+
 std::string Lower(std::string text) {
   for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   return text;
@@ -452,26 +509,37 @@ std::shared_ptr<const PolicySet> PolicySet::Build(const Downloads& downloads, co
                                     {{"table_function", ResourceMatcher({"*"}, false)}}};
   };
 
-  // Tag-based policies. Which resources carry which tags is not downloaded, so a tag policy
-  // that only allows is left out (less access, never more), and one that would take access
-  // away (a deny, isDenyAllElse, a mask or a row filter) could apply anywhere: every resource
-  // is refused until it is removed or the tag service is unlinked.
+  // Tag-based policies (from a tag service linked to this one). One that only allows is left
+  // out: less access, never more. One that takes access away (a deny, isDenyAllElse, a mask or
+  // a row filter) is not evaluated, so what it could reach is refused: each resource carrying a
+  // tag it names, from the tag download, and everything under it. Ranger links a tag service
+  // with an EXPIRES_ON deny policy to every new service, so with no tagged resources nothing is
+  // refused. Without the tag download (none, or an older Ranger Admin), every resource is.
   if (const json::object* tags = Object(policies, "tagPolicies")) {
     if (const json::array* list = Array(*tags, "policies"); list && !list->empty()) {
       size_t allowing = 0;
-      std::vector<std::string> restricting;
+      std::vector<std::pair<std::string, ResourceMatcher>> restricting;  // label, the tag types it names
       for (const auto& value : *list) {
         if (!value.is_object()) continue;
         const auto& tag_policy = value.as_object();
         if (!Bool(tag_policy, "isEnabled", true)) continue;
-        const json::array* deny = Array(tag_policy, "denyPolicyItems");
-        if (Int(tag_policy, "policyType", 0) != 0 || (deny && !deny->empty()) ||
-            Bool(tag_policy, "isDenyAllElse", false)) {
-          restricting.push_back(std::to_string(Int(tag_policy, "id", 0)) +
-                                (String(tag_policy, "name").empty() ? "" : " (" + String(tag_policy, "name") + ")"));
-        } else {
+        if (!TakesAccessAway(tag_policy)) {
           allowing++;
+          continue;
         }
+        std::vector<std::string> types;
+        bool excludes = false;
+        const json::object* resources = Object(tag_policy, "resources");
+        if (const json::object* tag = resources ? Object(*resources, "tag") : nullptr) {
+          excludes = Bool(*tag, "isExcludes", false);
+          if (const json::array* values = Array(*tag, "values")) {
+            for (const auto& v : *values) {
+              if (v.is_string()) types.emplace_back(v.as_string());
+            }
+          }
+        }
+        if (types.empty() && !excludes) types.emplace_back("*");  // names no tag: read as any
+        restricting.emplace_back(TagPolicyLabel(tag_policy), ResourceMatcher(std::move(types), excludes));
       }
       if (allowing > 0) {
         set->warnings_.push_back(
@@ -479,12 +547,70 @@ std::shared_ptr<const PolicySet> PolicySet::Build(const Downloads& downloads, co
             " that only allow are ignored (what they allow is not allowed here)");
       }
       if (!restricting.empty()) {
-        std::string ids;
-        for (const auto& id : restricting) ids += (ids.empty() ? "" : ", ") + id;
-        const std::string why = "the service has tag-based policies that deny, mask or filter (tag policy " + ids +
-                                "), which this server does not evaluate: remove them or unlink the tag service";
-        refuse(everything(), why);
-        set->warnings_.push_back("every resource is refused: " + why);
+        std::string labels;
+        for (const auto& entry : restricting) labels += (labels.empty() ? "" : ", ") + entry.first;
+        const std::string unevaluated = "which this server does not evaluate";
+        if (downloads.tags.empty()) {
+          const std::string why = "the service has tag-based policies that deny, mask or filter (tag policy " + labels +
+                                  "), " + unevaluated + ", and which resources carry tags was not downloaded";
+          refuse(everything(), why);
+          set->warnings_.push_back("every resource is refused: " + why);
+        } else {
+          const json::object service_tags = ParseObject(downloads.tags, "the tag download");
+          set->tag_version_ = Int(service_tags, "tagVersion", -1);
+          std::map<std::string, std::string> tag_types;  // tag id -> type
+          if (const json::object* by_id = Object(service_tags, "tags")) {
+            for (const auto& [id, tag] : *by_id) {
+              if (tag.is_object()) tag_types[std::string(id)] = String(tag.as_object(), "type");
+            }
+          }
+          std::map<std::string, std::vector<std::string>> resource_tags;  // resource id -> tag ids
+          if (const json::object* mapping = Object(service_tags, "resourceToTagIds")) {
+            for (const auto& [resource, ids] : *mapping) {
+              if (!ids.is_array()) continue;
+              for (const auto& id : ids.as_array()) resource_tags[std::string(resource)].push_back(IdText(id));
+            }
+          }
+          size_t tagged = 0;
+          if (const json::array* resources = Array(service_tags, "serviceResources")) {
+            for (const auto& value : *resources) {
+              if (!value.is_object()) continue;
+              const auto& resource = value.as_object();
+              const json::value* id = Field(resource, "id");
+              const auto carried = resource_tags.find(id ? IdText(*id) : std::string());
+              if (carried == resource_tags.end()) continue;
+              // The first restricting policy naming one of the resource's tags says why.
+              std::string why;
+              for (const auto& tag_id : carried->second) {
+                const auto type = tag_types.find(tag_id);
+                if (type == tag_types.end()) continue;
+                for (const auto& [label, matcher] : restricting) {
+                  if (!matcher.Matches(type->second, {})) continue;
+                  why = "it carries Ranger tag '" + type->second + "', which tag policy " + label + " restricts, " +
+                        unevaluated;
+                  break;
+                }
+                if (!why.empty()) break;
+              }
+              if (why.empty()) continue;
+              const json::value* elements = Field(resource, "resourceElements");
+              auto resource_set = elements ? ReadResourceSet(*elements) : std::nullopt;
+              if (!resource_set) {
+                refuse(everything(), why + " (a tagged resource this server cannot read)");
+                set->warnings_.push_back("every resource is refused: a tagged resource cannot be read (" + why + ")");
+                continue;
+              }
+              refuse({std::move(*resource_set)}, why);
+              tagged++;
+            }
+          }
+          if (tagged > 0) {
+            set->warnings_.push_back(std::to_string(tagged) +
+                                     " tagged resources are refused: tag-based policies that deny, mask or filter "
+                                     "(tag policy " +
+                                     labels + ") name their tags, " + unevaluated);
+          }
+        }
       }
     }
   }
@@ -502,38 +628,14 @@ std::shared_ptr<const PolicySet> PolicySet::Build(const Downloads& downloads, co
         continue;
       }
       for (const auto& entry : *resources) {
-        ResourceSet resource_set;
-        bool readable = entry.is_object() && !entry.as_object().empty();
-        if (readable) {
-          for (const auto& [key, values] : entry.as_object()) {
-            const std::string name(key);
-            if (!KnownResources().contains(name) || !values.is_array()) {
-              readable = false;
-              break;
-            }
-            std::vector<std::string> list;
-            for (const auto& v : values.as_array()) {
-              if (v.is_string()) list.emplace_back(v.as_string());
-            }
-            resource_set.emplace(name, ResourceMatcher(std::move(list), false));
-          }
-          // Top down without a gap (catalog, then schema, ...): otherwise it would match nothing.
-          static const std::map<std::string, std::string> kParent = {
-              {"schema", "catalog"}, {"table", "schema"}, {"column", "table"}, {"sequence", "schema"}};
-          for (const auto& entry : resource_set) {
-            const auto parent = kParent.find(entry.first);
-            if (parent != kParent.end() && !resource_set.contains(parent->second)) readable = false;
-          }
-          // One hierarchy: catalog-rooted, or a table function on its own.
-          readable = readable && (resource_set.contains("catalog") != resource_set.contains("table_function"));
-        }
-        if (!readable) {
+        auto resource_set = ReadResourceSet(entry);
+        if (!resource_set) {
           refuse(everything(), why + " (a zone resource this server cannot read)");
           set->warnings_.push_back("every resource is refused: security zone '" + zone +
                                    "' has a resource this server cannot read");
           continue;
         }
-        refuse({std::move(resource_set)}, why);
+        refuse({std::move(*resource_set)}, why);
       }
       set->warnings_.push_back("Ranger security zone '" + zone +
                                "' is not supported by this server: its resources are refused");
@@ -588,6 +690,19 @@ std::shared_ptr<const PolicySet> PolicySet::Build(const Downloads& downloads, co
     }
   }
   return set;
+}
+
+bool PolicySet::NeedsTags(const std::string& policies) {
+  boost::system::error_code error;
+  const json::value value = json::parse(policies, error);
+  if (error || !value.is_object()) return false;  // Build says what is wrong with it
+  const json::object* tags = Object(value.as_object(), "tagPolicies");
+  const json::array* list = tags ? Array(*tags, "policies") : nullptr;
+  if (list == nullptr) return false;
+  for (const auto& policy : *list) {
+    if (policy.is_object() && TakesAccessAway(policy.as_object())) return true;
+  }
+  return false;
 }
 
 std::set<std::string> PolicySet::GroupsOf(const std::string& user) const {

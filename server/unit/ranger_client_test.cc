@@ -32,6 +32,18 @@ std::string PolicyDocument(int version) {
             "policyItems": [{"accesses": [{"type": "select"}], "users": ["alice"]}]}]})";
 }
 
+// A policy document whose tag policies deny (so the tags are downloaded), and the tags: the
+// table lake.hr.payroll carries PII.
+std::string TaggedPolicyDocument(int version) {
+  return R"({"serviceName": "hc", "policyVersion": )" + std::to_string(version) +
+         R"(, "policies": [], "tagPolicies": {"serviceName": "hc_tag", "policies": [
+            {"id": 7, "name": "no pii", "policyType": 0, "resources": {"tag": {"values": ["PII"]}},
+             "denyPolicyItems": [{"accesses": [{"type": "hardcharger:select"}], "groups": ["public"]}]}]}})";
+}
+const char* kTags = R"({"serviceName": "hc", "tagVersion": 3, "tags": {"1": {"type": "PII"}},
+  "serviceResources": [{"id": 4, "resourceElements": {"catalog": {"values": ["lake"]},
+    "schema": {"values": ["hr"]}, "table": {"values": ["payroll"]}}}], "resourceToTagIds": {"4": [1]}})";
+
 // Ranger Admin, faked: answers each endpoint from what the test set, and records the calls.
 struct FakeAdmin {
   std::mutex mutex;
@@ -39,6 +51,7 @@ struct FakeAdmin {
   int policy_status = 200;  // 0: the request fails (Ranger Admin unreachable)
   int roles_status = 200;
   int users_status = 200;
+  int tags_status = 200;
   std::string policy_body_override;  // not empty: sent instead of a policy document
   std::vector<std::string> urls;
   std::vector<HttpRequestOptions> options;
@@ -64,6 +77,11 @@ struct FakeAdmin {
                                       {"name": "analyst", "users": [{"name": "alice"}]}]})",
                             {},
                             {}};
+      }
+      if (url.find("/tags/") != std::string::npos) {
+        if (tags_status != 200) return HttpResponse{tags_status, {}, {}, {}};
+        if (url.find("lastKnownVersion=3&") != std::string::npos) return HttpResponse{304, {}, {}, {}};
+        return HttpResponse{200, kTags, {}, {}};
       }
       if (users_status != 200) return HttpResponse{users_status, {}, {}, {}};
       if (url.find("lastKnownUserStoreVersion=5&") != std::string::npos) return HttpResponse{304, {}, {}, {}};
@@ -334,4 +352,68 @@ TEST(RangerClient, RefusesOptionsItCannotUse) {
   options = Options();
   options.username = "a:b";
   EXPECT_THROW(RangerPolicyClient::Start(options, nullptr, admin.fetcher()), std::invalid_argument);
+}
+
+TEST(RangerClient, DownloadsWhichResourcesCarryTagsOnlyWhenTagPoliciesNeedThem) {
+  TempDir cache;
+  FakeAdmin admin;
+  auto client = RangerPolicyClient::Start(Options(cache.path()), nullptr, admin.fetcher());
+  ASSERT_EQ(admin.calls(), 3u);  // no tag policies: no tag download
+  EXPECT_EQ(client->current()->tag_version(), -1);
+
+  {
+    std::lock_guard lock(admin.mutex);
+    admin.policy_version = 8;
+    admin.policy_body_override = TaggedPolicyDocument(8);
+  }
+  ASSERT_TRUE(client->PollOnce());
+  ASSERT_EQ(admin.calls(), 7u);
+  EXPECT_EQ(admin.url(6).rfind("https://ranger.test:6182/service/tags/secure/download/hc?"
+                               "lastKnownVersion=-1&supportsTagDeltas=false&",
+                               0),
+            0u)
+      << admin.url(6);
+  auto set = client->current();
+  EXPECT_EQ(set->tag_version(), 3);
+  ASSERT_EQ(set->refused().size(), 1u);
+  EXPECT_TRUE(set->refused()[0].resources[0].at("table").Matches("payroll", "u"));
+
+  // Unchanged: asked from the version held, 304, the same set.
+  ASSERT_TRUE(client->PollOnce());
+  EXPECT_NE(admin.url(10).find("/tags/secure/download/hc?lastKnownVersion=3&"), std::string::npos) << admin.url(10);
+  EXPECT_EQ(client->current(), set);
+
+  // A tag download Ranger Admin refuses is an outage, not an empty set of tags.
+  {
+    std::lock_guard lock(admin.mutex);
+    admin.policy_version = 9;
+    admin.policy_body_override = TaggedPolicyDocument(9);
+    admin.tags_status = 403;
+  }
+  EXPECT_FALSE(client->PollOnce());
+  EXPECT_EQ(client->current(), set);
+
+  // A restart while Ranger Admin is down has the tags from the cache.
+  client.reset();
+  {
+    std::lock_guard lock(admin.mutex);
+    admin.policy_status = 0;
+  }
+  auto restarted = RangerPolicyClient::Start(Options(cache.path()), nullptr, admin.fetcher());
+  ASSERT_TRUE(restarted->has_policies());
+  EXPECT_EQ(restarted->current()->tag_version(), 3);
+  EXPECT_EQ(restarted->current()->refused().size(), 1u);
+
+  // Tag policies gone: the tags are dropped, and nothing is refused.
+  {
+    std::lock_guard lock(admin.mutex);
+    admin.policy_status = 200;
+    admin.tags_status = 200;
+    admin.policy_version = 10;
+    admin.policy_body_override.clear();
+  }
+  ASSERT_TRUE(restarted->PollOnce());
+  EXPECT_EQ(restarted->current()->tag_version(), -1);
+  EXPECT_TRUE(restarted->current()->refused().empty());
+  EXPECT_TRUE(restarted->current()->downloads().tags.empty());
 }

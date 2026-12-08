@@ -113,7 +113,7 @@ std::filesystem::path RangerPolicyClient::CacheFile(const std::filesystem::path&
 }
 
 std::optional<std::string> RangerPolicyClient::Download(const std::string& path, const std::string& query,
-                                                        bool optional, std::string& error) {
+                                                        bool optional, std::string& error, bool* missing) {
   const std::string url = TrimSlash(options_.url) + path + UrlEncode(options_.service_name) + "?" + query +
                           "&lastActivationTime=" + std::to_string(answered_ms_.load()) +
                           "&pluginId=" + UrlEncode(plugin_id()) + "&clusterName=" + UrlEncode(options_.cluster_name);
@@ -126,12 +126,16 @@ std::optional<std::string> RangerPolicyClient::Download(const std::string& path,
   }
   if (response.status == 200) return response.body;  // an empty body: nothing new
   if (response.status == 304) return std::string();
-  if (response.status == 404 && optional) return std::string();  // an older Ranger Admin without it
+  if (response.status == 404 && optional) {  // an older Ranger Admin without it
+    if (missing) *missing = true;
+    return std::string();
+  }
   error = "Ranger Admin answered HTTP " + std::to_string(response.status) + " for " + path;
   if (response.status == 401 || response.status == 403) {
-    error +=
-        ": check rbac_ranger_username/password (or the client certificate), and that the service's "
-        "policy.download.auth.users names that account";
+    error += ": check rbac_ranger_username/password (or the client certificate), and that the service's " +
+             std::string(path.find("/tags/") != std::string::npos ? "tag.download.auth.users"
+                                                                  : "policy.download.auth.users") +
+             " names that account";
   } else if (response.status == 404) {
     error += ": is there a Ranger service named '" + options_.service_name + "'?";
   }
@@ -155,14 +159,32 @@ bool RangerPolicyClient::PollOnce() {
     user_store = Download(secure_ ? "/service/xusers/secure/download/" : "/service/xusers/download/",
                           "lastKnownUserStoreVersion=" + version(held ? held->user_store_version() : -1), true, error);
   }
-  if (!policies || !roles || !user_store) {
+  // Which resources carry tags, only when tag-based policies that take access away need it
+  // (PolicySet refuses those resources). A 404 (an older Ranger Admin) means it is not known,
+  // and then every resource is refused.
+  std::optional<std::string> tags = std::string();
+  bool needs_tags = false;
+  bool tags_missing = false;
+  if (user_store) {
+    needs_tags = PolicySet::NeedsTags(policies->empty() ? next.policies : *policies);
+    if (needs_tags) {
+      const bool held_tags = held && !held->downloads().tags.empty();
+      tags = Download(secure_ ? "/service/tags/secure/download/" : "/service/tags/download/",
+                      "lastKnownVersion=" + version(held_tags ? held->tag_version() : -1) + "&supportsTagDeltas=false",
+                      true, error, &tags_missing);
+    }
+  }
+  if (!policies || !roles || !user_store || !tags) {
     NoteAnswer(false, error);
     return false;
   }
-  const bool changed = !policies->empty() || !roles->empty() || !user_store->empty();
+  const bool dropped_tags = (!needs_tags || tags_missing) && !next.tags.empty();
+  const bool changed = !policies->empty() || !roles->empty() || !user_store->empty() || !tags->empty() || dropped_tags;
   if (!policies->empty()) next.policies = *policies;
   if (!roles->empty()) next.roles = *roles;
   if (!user_store->empty()) next.user_store = *user_store;
+  if (!tags->empty()) next.tags = *tags;
+  if (!needs_tags || tags_missing) next.tags.clear();
   if (next.policies.empty()) {
     NoteAnswer(false, "Ranger Admin sent no policies for service '" + options_.service_name + "'");
     return false;
@@ -181,6 +203,7 @@ bool RangerPolicyClient::PollOnce() {
          {"policy_version", std::to_string(set->policy_version())},
          {"role_version", std::to_string(set->role_version())},
          {"user_store_version", std::to_string(set->user_store_version())},
+         {"tag_version", std::to_string(set->tag_version())},
          {"access_policies", std::to_string(set->access_policies().size())},
          {"row_filter_policies", std::to_string(set->row_filter_policies().size())},
          {"mask_policies", std::to_string(set->mask_policies().size())},
@@ -248,8 +271,10 @@ void RangerPolicyClient::LoadCache() {
     if (object.at("service").as_string() != options_.service_name) {
       throw std::invalid_argument("it holds service " + json::serialize(object.at("service")));
     }
+    const auto* tags = object.if_contains("tags");  // older cache files have none
     Downloads downloads{std::string(object.at("policies").as_string()), std::string(object.at("roles").as_string()),
-                        std::string(object.at("user_store").as_string())};
+                        std::string(object.at("user_store").as_string()),
+                        tags ? std::string(tags->as_string()) : std::string()};
     auto set = PolicySet::Build(downloads, options_.service_name, options_.validator);
     const int64_t saved = object.at("saved_at_ms").to_number<int64_t>();
     Log(LogLevel::kInfo, "Ranger policies read from the cache until Ranger Admin answers",
@@ -272,7 +297,8 @@ void RangerPolicyClient::SaveCache(const PolicySet& set) const {
     std::filesystem::create_directories(options_.cache_dir);
     json::object object{{"format", kCacheFormat},         {"service", set.service()},
                         {"saved_at_ms", NowMs()},         {"policies", set.downloads().policies},
-                        {"roles", set.downloads().roles}, {"user_store", set.downloads().user_store}};
+                        {"roles", set.downloads().roles}, {"user_store", set.downloads().user_store},
+                        {"tags", set.downloads().tags}};
     {
       // Created empty and made owner-only before the policies go in: they name users,
       // groups and the data they may see.

@@ -154,4 +154,14 @@ docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger -e POSTGRE
 cd server/tests && .venv/bin/python -m pytest -q   # binaries default to ../build
 ```
 
+The Apache Ranger end-to-end tests (`test_rbac_ranger_admin.py`) need a real Ranger Admin
+and Solr, which the compose file starts only under its `ranger` profile (about 1.5 GB of
+images; Ranger Admin takes a few minutes to set up the first time). They're deselected
+unless `-m` names them:
+
+```bash
+docker compose -f server/tests/docker-compose.yml --profile ranger up -d --wait
+cd server/tests && .venv/bin/python -m pytest -q -m ranger_admin test_rbac_ranger_admin.py
+```
+
 There is no license and one build: the suite runs on the build that ships.

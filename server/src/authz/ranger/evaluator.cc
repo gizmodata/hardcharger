@@ -363,7 +363,16 @@ std::string Evaluator::Fingerprint(const Subject& subject) const {
     }
     return false;
   };
-  for (const auto& policy : set_->refused()) out << "|r:" << policy.name;
+  // A refusal by why and where: a tag moving to another table changes the fingerprint.
+  for (const auto& policy : set_->refused()) {
+    out << "|x:" << policy.name;
+    for (const auto& resources : policy.resources) {
+      for (const auto& [name, matcher] : resources) {
+        out << ";" << name << (matcher.excludes() ? "!=" : "=");
+        for (const auto& value : matcher.values()) out << value << ",";
+      }
+    }
+  }
   for (const auto* list : {&set_->access_policies(), &set_->row_filter_policies(), &set_->mask_policies()}) {
     for (const auto& policy : *list) {
       bool relevant = !policy.unusable.empty();

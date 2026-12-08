@@ -21,8 +21,9 @@ own changelog in `python/CHANGELOG.md`.
   - **Fail closed:** a policy that can't be enforced, such as a bad expression or an unknown
     mask type, blocks access to everything it names. Security zones aren't evaluated, so
     their resources are refused. Tag-based policies aren't evaluated either. One that only
-    allows is ignored, and one that denies, masks or filters refuses every resource until
-    it is removed.
+    allows is ignored. One that denies, masks or filters refuses the resources carrying a tag
+    it names, so Ranger's default `EXPIRES_ON` policy refuses nothing until something is
+    tagged.
   - **What stays in the store:** users, credentials, tenants, system privileges and SYSTEM
     ADMIN. Object `GRANT`/`REVOKE` and row and masking policy DDL are refused while Ranger
     decides.

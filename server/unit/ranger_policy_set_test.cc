@@ -31,8 +31,8 @@ std::string Policies(const std::string& policies, const std::string& extra = "")
 }
 
 std::shared_ptr<const PolicySet> Build(const std::string& policies, const std::string& roles = "",
-                                       const std::string& users = "") {
-  return PolicySet::Build({policies, roles, users}, "hc", Validator);
+                                       const std::string& users = "", const std::string& tags = "") {
+  return PolicySet::Build({policies, roles, users, tags}, "hc", Validator);
 }
 
 const char* kAccess = R"({"id": 1, "name": "sales read", "version": 2, "isEnabled": true, "policyType": 0,
@@ -255,7 +255,7 @@ TEST(RangerPolicySet, ResolvesRolesAndGroups) {
 TEST(RangerPolicySet, RefusesDocumentsThatAreNotForThisService) {
   EXPECT_THROW(Build("not json"), std::invalid_argument);
   EXPECT_THROW(Build("[1, 2]"), std::invalid_argument);
-  EXPECT_THROW(PolicySet::Build({Policies(""), "", ""}, "other", Validator), std::invalid_argument);
+  EXPECT_THROW(PolicySet::Build({Policies(""), "", "", ""}, "other", Validator), std::invalid_argument);
   EXPECT_THROW(Build(Policies(""), "{broken"), std::invalid_argument);
   EXPECT_THROW(Build(Policies(""), "", "[]"), std::invalid_argument);
 }
@@ -271,9 +271,9 @@ TEST(RangerPolicySet, TagPoliciesThatOnlyAllowAreIgnored) {
   EXPECT_NE(set->warnings()[0].find("1 that only allow are ignored"), std::string::npos) << set->warnings()[0];
 }
 
-TEST(RangerPolicySet, TagPoliciesThatTakeAccessAwayRefuseEveryResource) {
-  // A deny, isDenyAllElse, a mask or a row filter on a tag could reach any resource (the tag
-  // mappings are not downloaded): every resource is refused, both hierarchies.
+TEST(RangerPolicySet, WithoutTheTagDownloadTagPoliciesThatTakeAccessAwayRefuseEveryResource) {
+  // A deny, isDenyAllElse, a mask or a row filter on a tag could reach any resource when which
+  // resources carry tags is not known: every resource is refused, both hierarchies.
   for (const char* tag_policy :
        {R"({"id": 9, "name": "EXPIRES_ON", "policyType": 0, "denyPolicyItems": [{"groups": ["public"]}]})",
         R"({"id": 9, "policyType": 0, "isDenyAllElse": true, "policyItems": [{"groups": ["a"]}]})",
@@ -290,6 +290,79 @@ TEST(RangerPolicySet, TagPoliciesThatTakeAccessAwayRefuseEveryResource) {
     EXPECT_TRUE(refused.resources[0].at("catalog").MatchesAll());
     EXPECT_TRUE(refused.resources[1].at("table_function").MatchesAll());
   }
+}
+
+// The tag policies Ranger Admin links to a new service: EXPIRES_ON (a deny for everyone, on
+// resources tagged EXPIRES_ON, with a condition) and one denying PII to analysts.
+const char* kRestrictingTagPolicies = R"(, "tagPolicies": {"serviceName": "hc_tag", "policies": [
+  {"id": 7, "name": "EXPIRES_ON", "policyType": 0, "resources": {"tag": {"values": ["EXPIRES_ON"]}},
+   "denyPolicyItems": [{"accesses": [{"type": "hardcharger:select"}], "groups": ["public"],
+                        "conditions": [{"type": "accessed-after-expiry", "values": ["yes"]}]}]},
+  {"id": 8, "name": "no pii", "policyType": 0, "resources": {"tag": {"values": ["PII*"]}},
+   "denyPolicyItems": [{"accesses": [{"type": "hardcharger:select"}], "groups": ["analysts"]}]}]})";
+
+TEST(RangerPolicySet, TagPoliciesThatTakeAccessAwayRefuseOnlyTaggedResources) {
+  // What a stock Ranger Admin sends for a service no one has tagged anything in: nothing is
+  // refused.
+  const auto untagged = Build(Policies(kAccess, kRestrictingTagPolicies), "", "",
+                              R"({"op": "add_or_update", "serviceName": "hc", "tagVersion": 1, "isDelta": false})");
+  EXPECT_TRUE(untagged->refused().empty());
+  EXPECT_EQ(untagged->tag_version(), 1);
+
+  // payroll carries PII_SALARY (named by "no pii"), orders.email EXPIRES_ON, and a public
+  // table a tag no restricting policy names: the first two are refused, the third is not.
+  const auto tagged = Build(Policies(kAccess, kRestrictingTagPolicies), "", "", R"({
+    "serviceName": "hc", "tagVersion": 4,
+    "tags": {"10": {"type": "PII_SALARY"}, "11": {"type": "EXPIRES_ON", "attributes": {"expiry_date": "2026/01/01"}},
+             "12": {"type": "PUBLIC"}},
+    "serviceResources": [
+      {"id": 100, "resourceElements": {"catalog": {"values": ["lake"]}, "schema": {"values": ["hr"]},
+                                       "table": {"values": ["payroll"]}}},
+      {"id": 101, "resourceElements": {"catalog": {"values": ["lake"]}, "schema": {"values": ["sales"]},
+                                       "table": {"values": ["orders"]}, "column": {"values": ["email"]}}},
+      {"id": 102, "resourceElements": {"catalog": {"values": ["lake"]}, "schema": {"values": ["web"]},
+                                       "table": {"values": ["pages"]}}},
+      {"id": 103, "resourceElements": {"catalog": {"values": ["lake"]}}}],
+    "resourceToTagIds": {"100": [10], "101": [11], "102": [12]}})");
+  EXPECT_EQ(tagged->tag_version(), 4);
+  ASSERT_EQ(tagged->refused().size(), 2u);
+  const Policy& payroll = tagged->refused()[0];
+  EXPECT_EQ(payroll.id, 0);
+  EXPECT_TRUE(payroll.override_priority);
+  EXPECT_EQ(payroll.unusable,
+            "it carries Ranger tag 'PII_SALARY', which tag policy 8 (no pii) restricts, which this server does not "
+            "evaluate");
+  ASSERT_EQ(payroll.resources.size(), 1u);
+  EXPECT_TRUE(payroll.resources[0].at("table").Matches("payroll", "u"));
+  EXPECT_FALSE(payroll.resources[0].contains("column"));
+  const Policy& email = tagged->refused()[1];
+  EXPECT_NE(email.unusable.find("tag 'EXPIRES_ON', which tag policy 7 (EXPIRES_ON)"), std::string::npos);
+  EXPECT_TRUE(email.resources[0].at("column").Matches("email", "u"));
+  // The service's own policies are still compiled.
+  EXPECT_EQ(tagged->access_policies().size(), 1u);
+}
+
+TEST(RangerPolicySet, ATaggedResourceItCannotReadRefusesEveryResource) {
+  for (const char* elements :
+       {R"({"database": {"values": ["lake"]}})", R"({"catalog": {"values": ["lake"]}, "table": {"values": ["t"]}})",
+        R"({"catalog": {"values": ["lake"], "isExcludes": true}})"}) {
+    const auto set = Build(Policies("", kRestrictingTagPolicies), "", "",
+                           std::string(R"({"tagVersion": 2, "tags": {"1": {"type": "PII"}},
+                              "serviceResources": [{"id": 5, "resourceElements": )") +
+                               elements + R"(}], "resourceToTagIds": {"5": [1]}})");
+    ASSERT_EQ(set->refused().size(), 1u) << elements;
+    ASSERT_EQ(set->refused()[0].resources.size(), 2u) << elements;
+    EXPECT_TRUE(set->refused()[0].resources[0].at("catalog").MatchesAll()) << elements;
+  }
+}
+
+TEST(RangerPolicySet, NeedsTagsOnlyForTagPoliciesThatTakeAccessAway) {
+  EXPECT_TRUE(PolicySet::NeedsTags(Policies("", kRestrictingTagPolicies)));
+  EXPECT_FALSE(PolicySet::NeedsTags(Policies(kAccess)));
+  EXPECT_FALSE(PolicySet::NeedsTags(Policies("", R"(, "tagPolicies": {"policies": [
+    {"id": 1, "policyType": 0, "policyItems": [{"groups": ["privacy"]}]},
+    {"id": 2, "isEnabled": false, "policyType": 0, "denyPolicyItems": [{"groups": ["public"]}]}]})")));
+  EXPECT_FALSE(PolicySet::NeedsTags("not json"));
 }
 
 TEST(RangerPolicySet, SecurityZonesRefuseTheirResources) {

@@ -21,7 +21,8 @@ std::optional<std::string> AcceptAll(const std::string& sql, const std::string&)
 std::shared_ptr<const PolicySet> Set(const std::string& policies, const std::string& roles = "",
                                      const std::string& users = "") {
   return PolicySet::Build(
-      {R"({"serviceName": "hc", "policyVersion": 1, "policies": [)" + policies + "]}", roles, users}, "hc", AcceptAll);
+      {R"({"serviceName": "hc", "policyVersion": 1, "policies": [)" + policies + "]}", roles, users, ""}, "hc",
+      AcceptAll);
 }
 
 Resource Table(const std::string& catalog, const std::string& schema, const std::string& table) {
@@ -55,10 +56,12 @@ const char* kSalesRead = R"({"id": 1, "name": "sales read", "version": 3, "polic
                 "table": {"values": ["*"]}, "column": {"values": ["*"]}},
   "policyItems": [{"accesses": [{"type": "select"}], "groups": ["analysts"]}]})";
 
-// A Set whose ServicePolicies document carries `extra` (tagPolicies, securityZones).
-std::shared_ptr<const PolicySet> SetWith(const std::string& policies, const std::string& extra) {
+// A Set whose ServicePolicies document carries `extra` (tagPolicies, securityZones), with the
+// tag download `tags`.
+std::shared_ptr<const PolicySet> SetWith(const std::string& policies, const std::string& extra,
+                                         const std::string& tags = "") {
   return PolicySet::Build(
-      {R"({"serviceName": "hc", "policyVersion": 1, "policies": [)" + policies + "]" + extra + "}", "", ""}, "hc",
+      {R"({"serviceName": "hc", "policyVersion": 1, "policies": [)" + policies + "]" + extra + "}", "", "", tags}, "hc",
       AcceptAll);
 }
 
@@ -442,7 +445,7 @@ TEST(RangerEvaluator, ASecurityZoneRefusesItsResourcesAndWhatIsUnderThem) {
                   .allowed);
 }
 
-TEST(RangerEvaluator, ATagPolicyThatDeniesRefusesEveryResource) {
+TEST(RangerEvaluator, WithoutTheTagDownloadATagPolicyThatDeniesRefusesEveryResource) {
   Evaluator evaluator(SetWith(kSalesRead, R"(, "tagPolicies": {"serviceName": "tags", "policies": [
     {"id": 5, "name": "EXPIRES_ON", "policyType": 0, "denyPolicyItems": [{"groups": ["public"]}]}]})"));
   const auto read =
@@ -452,4 +455,40 @@ TEST(RangerEvaluator, ATagPolicyThatDeniesRefusesEveryResource) {
   EXPECT_FALSE(
       evaluator.Access(Resource{{{"catalog", "lake"}}}, kAnyAccess, User("bob", {"analysts"}), "", kNow).allowed);
   EXPECT_FALSE(evaluator.Access(Resource{{{"table_function", "read_csv"}}}, "execute", User("bob"), "", kNow).allowed);
+}
+
+TEST(RangerEvaluator, ATagPolicyThatDeniesRefusesWhatCarriesItsTag) {
+  Evaluator evaluator(SetWith(kSalesRead, R"(, "tagPolicies": {"serviceName": "tags", "policies": [
+    {"id": 5, "name": "no pii", "policyType": 0, "resources": {"tag": {"values": ["PII"]}},
+     "denyPolicyItems": [{"groups": ["public"]}]}]})",
+                              R"({"tagVersion": 3, "tags": {"1": {"type": "PII"}},
+    "serviceResources": [{"id": 9, "resourceElements": {"catalog": {"values": ["lake"]},
+      "schema": {"values": ["sales"]}, "table": {"values": ["customers"]}}}], "resourceToTagIds": {"9": [1]}})"));
+  const Subject analyst = User("bob", {"analysts"});
+  const auto tagged = evaluator.Access(Column("lake", "sales", "customers", "name"), "select", analyst, "", kNow);
+  EXPECT_FALSE(tagged.allowed);
+  EXPECT_EQ(tagged.reason,
+            "refused: it carries Ranger tag 'PII', which tag policy 5 (no pii) restricts, which this server does not "
+            "evaluate");
+  EXPECT_FALSE(evaluator.Access(Table("lake", "sales", "customers"), kAnyAccess, analyst, "", kNow).allowed);
+  // Untagged neighbors, and the schema above, are the service's policies' to decide.
+  EXPECT_TRUE(evaluator.Access(Column("lake", "sales", "orders", "id"), "select", analyst, "", kNow).allowed);
+  EXPECT_TRUE(
+      evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "sales"}}}, kAnyAccess, analyst, "", kNow).allowed);
+}
+
+TEST(RangerEvaluator, FingerprintFollowsWhereATagIs) {
+  const auto with_tag_on = [](const std::string& table) {
+    return SetWith(kSalesRead, R"(, "tagPolicies": {"policies": [{"id": 5, "policyType": 0,
+      "resources": {"tag": {"values": ["PII"]}}, "denyPolicyItems": [{"groups": ["public"]}]}]})",
+                   R"({"tagVersion": 3, "tags": {"1": {"type": "PII"}}, "serviceResources": [{"id": 9,
+      "resourceElements": {"catalog": {"values": ["lake"]}, "schema": {"values": ["sales"]},
+      "table": {"values": [")" +
+                       table + R"("]}}}], "resourceToTagIds": {"9": [1]}})");
+  };
+  const Subject analyst = User("bob", {"analysts"});
+  EXPECT_NE(Evaluator(with_tag_on("orders")).Fingerprint(analyst),
+            Evaluator(with_tag_on("customers")).Fingerprint(analyst));
+  EXPECT_EQ(Evaluator(with_tag_on("orders")).Fingerprint(analyst),
+            Evaluator(with_tag_on("orders")).Fingerprint(analyst));
 }

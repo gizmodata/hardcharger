@@ -555,6 +555,13 @@ def pytest_runtest_makereport(item, call):
 
 
 def pytest_collection_modifyitems(config, items):
+    # Real Ranger Admin tests need the compose file's "ranger" profile, which nothing starts
+    # by default: run them only when the -m expression asks for them by name.
+    if "ranger_admin" not in (config.option.markexpr or ""):
+        kept = [item for item in items if item.get_closest_marker("ranger_admin") is None]
+        if len(kept) != len(items):
+            config.hook.pytest_deselected(items=[item for item in items if item not in kept])
+            items[:] = kept
     # The tests that run on whichever store `store` hands out: CI runs them once more on
     # the DuckDB store (-m rbac_store, HARDCHARGER_TEST_RBAC_STORE=duckdb).
     for item in items:

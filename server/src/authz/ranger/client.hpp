@@ -1,7 +1,7 @@
-// Downloads a service's policies, roles and user groups from Apache Ranger Admin, the way a
-// Ranger plugin does, and keeps the last good set: in memory for the evaluator, and on disk
-// (when a cache directory is configured) so a restart while Ranger Admin is down still enforces
-// the policies it last gave.
+// Downloads a service's policies, roles and user groups (and, when its tag-based policies need
+// them, which resources carry tags) from Apache Ranger Admin, the way a Ranger plugin does, and keeps the last good
+// set: in memory for the evaluator, and on disk (when a cache directory is configured) so a restart while Ranger Admin
+// is down still enforces the policies it last gave.
 //
 // A background thread polls every poll_interval. Each round asks for what changed since the
 // versions it holds (Ranger answers 304 when nothing did). A new set is built only from
@@ -81,10 +81,11 @@ class RangerPolicyClient {
   RangerPolicyClient(ClientOptions options, Listener listener, Fetcher fetcher);
 
   void PollLoop();
-  // GETs one download. The body when it changed, "" when it did not (304, or 404 for a roles or
-  // user store endpoint this Ranger Admin lacks); nullopt (with `error` set) when it failed.
+  // GETs one download. The body when it changed, "" when it did not (304, or 404 for an
+  // `optional` endpoint this Ranger Admin lacks, which sets `missing` when given); nullopt (with
+  // `error` set) when it failed.
   std::optional<std::string> Download(const std::string& path, const std::string& query, bool optional,
-                                      std::string& error);
+                                      std::string& error, bool* missing = nullptr);
   void LoadCache();
   void SaveCache(const PolicySet& set) const;
   void Adopt(std::shared_ptr<const PolicySet> set, int64_t answered_ms);

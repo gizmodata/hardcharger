@@ -48,11 +48,14 @@ substitution are reused unchanged.
 - **No policies yet:** with no policies held (no cache, no answer), store users are refused
   (`RequireFreshSnapshot`). `rbac_ranger_max_policy_age_seconds` does the same for stale
   policies.
-- **Tag-based policies:** which resources carry which tags is not downloaded. A tag policy
-  that only allows is left out, which gives less access, and a warning is logged. One that
-  would take access away (a deny item, `isDenyAllElse`, a mask or a row filter) could reach any
-  resource, so every resource is refused until it is removed or the tag service is unlinked
-  (`PolicySet::refused`). Ranger's default `EXPIRES_ON` tag policy is one of these.
+- **Tag-based policies:** these aren't evaluated. A tag policy that only allows is left out,
+  which gives less access, and a warning is logged. One that would take access away (a deny
+  item, `isDenyAllElse`, a mask or a row filter) makes the client download which resources
+  carry tags (`/service/tags/.../download`). Each resource carrying a tag such a policy names,
+  and everything under it, is refused (`PolicySet::refused`). Ranger Admin links a tag service
+  with an `EXPIRES_ON` deny policy to every new service, so with nothing tagged nothing is
+  refused. Without the tag download (a 404 from an older Ranger Admin), every resource is
+  refused. A 401 or 403 is an outage, like any other download.
 - **Security zones:** Ranger decides a zone's resources by the zone's policies alone. Those
   aren't evaluated, so each zone resource, and everything under it, is refused. Applying the
   service's own policies there instead could allow what the zone doesn't. A zone resource the
@@ -91,6 +94,12 @@ substitution are reused unchanged.
   the shipped service definition.
 - **Integration tests:** `server/tests/test_rbac_ranger.py` runs a real server against
   `FakeRangerAdmin` and `FakeSolr`. The fake Admin serves the shipped service definition.
+- **End to end:** `server/tests/test_rbac_ranger_admin.py` runs a real server against Apache
+  Ranger Admin 2.8.0 and its Solr, from the test compose file's `ranger` profile (opt-in: `-m
+  ranger_admin`). It registers the service definition with the shipped script, writes users,
+  groups, roles, policies and tags through Ranger's REST API, and checks the decisions, the
+  row filter and mask, a policy change, the audit events in Solr and in Ranger Admin's audit
+  view, Plugin Status, and a tagged table's refusal.
 
 ## How this answers the spike (issue #92)
 
@@ -127,7 +136,7 @@ and decisions are audited with the existing tooling.
 | Masking policies | masks on the column, with the service definition's transformers |
 | A bad filter or mask expression, an unknown mask type, resource or policy type | **refused**: its resources are refused |
 | Tag-based policies that only allow | ignored, with a warning (less access) |
-| Tag-based policies that deny, mask or filter | **refused**: every resource is refused |
+| Tag-based policies that deny, mask or filter | **refused**: each resource carrying a tag they name |
 | Security zones | **refused**: each zone resource and what is under it |
 | Policy deltas | not used: whole policy sets are downloaded |
 | Audit | Solr `update` or Elasticsearch `_bulk`, with spooling |

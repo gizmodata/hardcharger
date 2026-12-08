@@ -20,12 +20,14 @@
 
 namespace hardcharger::authz::ranger {
 
-// The three documents Ranger Admin serves a plugin, as JSON text. `roles` and `user_store`
-// may be empty (an older Ranger Admin that has no such endpoint).
+// The documents Ranger Admin serves a plugin, as JSON text. `roles` and `user_store` may be
+// empty (an older Ranger Admin that has no such endpoint); `tags` is downloaded only when
+// PolicySet::NeedsTags says the policies need it, and is empty otherwise.
 struct Downloads {
   std::string policies;    // ServicePolicies: /service/plugins/.../policies/download/{service}
   std::string roles;       // RangerRoles: /service/roles/.../download/{service}
   std::string user_store;  // RangerUserStore: /service/xusers/.../download/{service}
+  std::string tags;        // ServiceTags: /service/tags/.../download/{service}
 };
 
 // Checks one SQL expression a policy carries: a row filter (mask_parameter empty), or a mask
@@ -140,6 +142,7 @@ class PolicySet {
   int64_t policy_version() const { return policy_version_; }
   int64_t role_version() const { return role_version_; }
   int64_t user_store_version() const { return user_store_version_; }
+  int64_t tag_version() const { return tag_version_; }  // -1: no tag download
   // The service definition's id in Ranger Admin (serviceDef.id; -1 when not served): audit
   // events carry it as repoType.
   int64_t service_def_id() const { return service_def_id_; }
@@ -150,14 +153,19 @@ class PolicySet {
   const std::vector<Policy>& mask_policies() const { return masks_; }
   const std::vector<Policy>& row_filter_policies() const { return row_filters_; }
   // What this server cannot evaluate as Ranger would, so it refuses every access to it and to
-  // everything under it: each resource of a security zone, and every resource when the service
-  // has tag-based policies that deny, mask or filter (which tagged resources they reach is not
-  // downloaded). Each is an unusable, override-priority Policy whose id is 0 and whose name
-  // says why.
+  // everything under it: each resource of a security zone, and each resource carrying a tag
+  // that a tag-based policy which denies, masks or filters names (every resource, when which
+  // resources carry tags was not downloaded). Each is an unusable, override-priority Policy
+  // whose id is 0 and whose name says why.
   const std::vector<Policy>& refused() const { return refused_; }
   const std::map<std::string, Role>& roles() const { return roles_; }
   // What could not be compiled as written, one line each, for the log.
   const std::vector<std::string>& warnings() const { return warnings_; }
+
+  // Does this policy download (ServicePolicies JSON) have tag-based policies that take access
+  // away, so that which resources carry tags must be downloaded too? False for text that is
+  // not a policy download (Build reports that).
+  static bool NeedsTags(const std::string& policies);
 
   // The user's groups in Ranger's user store (none when it is not known there).
   std::set<std::string> GroupsOf(const std::string& user) const;
@@ -172,6 +180,7 @@ class PolicySet {
   int64_t policy_version_ = -1;
   int64_t role_version_ = -1;
   int64_t user_store_version_ = -1;
+  int64_t tag_version_ = -1;
   int64_t service_def_id_ = -1;
   Downloads downloads_;
   std::vector<Policy> access_;

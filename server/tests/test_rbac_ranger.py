@@ -91,6 +91,7 @@ class FakeRangerAdmin:
         self.down = False  # answers 503 to everything
         self.policies = baseline_policies()
         self.extra: dict = {}  # more of the ServicePolicies document: tagPolicies, securityZones
+        self.tags: dict | None = None  # the ServiceTags document; None: no tag endpoint (404)
         self.version = 1
         self.roles = [{"name": "auditors", "users": [{"name": "carol", "isAdmin": False}], "groups": []}]
         self.role_version = 1
@@ -135,6 +136,12 @@ class FakeRangerAdmin:
                 return 200, {"serviceName": SERVICE, "serviceId": 1, "policyVersion": self.version,
                              "policyUpdateTime": int(time.time() * 1000), "policies": self.policies,
                              "serviceDef": {**SERVICEDEF, "id": SERVICEDEF_ID}, **self.extra}
+            if parts.path == f"/service/tags/secure/download/{service}":
+                if self.tags is None:
+                    return 404, None
+                if query.get("lastKnownVersion") == str(self.tags["tagVersion"]):
+                    return 304, None
+                return 200, self.tags
             if parts.path == f"/service/roles/secure/download/{service}":
                 if query.get("lastKnownRoleVersion") == str(self.role_version):
                     return 304, None
@@ -145,10 +152,11 @@ class FakeRangerAdmin:
                 return 200, {"userStoreVersion": self.user_store_version, "userGroupMapping": self.user_groups}
             return 404, None
 
-    def set_policies(self, policies: list[dict], extra: dict | None = None) -> None:
+    def set_policies(self, policies: list[dict], extra: dict | None = None, tags: dict | None = None) -> None:
         with self.lock:
             self.policies = policies
             self.extra = extra or {}
+            self.tags = tags
             self.version += 1
 
     def stop(self):
@@ -293,7 +301,7 @@ def baseline(request, ranger, solr):
     """Each test starts from the baseline policies, with Admin and Solr up."""
     ranger.down = False
     solr.down = False
-    if ranger.policies != baseline_policies() or ranger.extra:
+    if ranger.policies != baseline_policies() or ranger.extra or ranger.tags is not None:
         ranger.set_policies(policies=baseline_policies())
     if "server" in request.fixturenames:
         wait_adopted(server=request.getfixturevalue("server"), ranger=ranger)
@@ -392,17 +400,36 @@ def test_a_security_zone_refuses_its_resources(server, ranger):
     assert "orders" in listed and "payroll" not in listed
 
 
-def test_a_tag_policy_that_denies_refuses_every_resource(server, ranger):
+def test_a_tag_policy_that_denies_refuses_what_carries_its_tag(server, ranger):
     alice = server.user(name="alice")
-    assert error(client=alice, sql="SELECT id FROM orders") == ""
+    # What Ranger Admin links to every new service: a tag service with an EXPIRES_ON deny.
     tag_policies = {"serviceName": "tags", "policyVersion": 1, "policies": [
         {"id": 3, "name": "EXPIRES_ON", "policyType": 0, "isEnabled": True,
-         "resources": {"tag": {"values": ["EXPIRES_ON"]}},
-         "policyItems": [], "denyPolicyItems": [item(accesses=("hardcharger:select",), groups=["public"])]}]}
+         "resources": {"tag": {"values": ["EXPIRES_ON"]}}, "policyItems": [],
+         "denyPolicyItems": [item(accesses=("hardcharger:select",), groups=["public"],
+                                  conditions=[{"type": "accessed-after-expiry", "values": ["yes"]}])]}]}
+    # Nothing tagged (a stock Ranger Admin): nothing refused.
+    ranger.set_policies(policies=baseline_policies(), extra={"tagPolicies": tag_policies},
+                        tags={"serviceName": SERVICE, "tagVersion": 1, "isDelta": False})
+    wait_adopted(server=server, ranger=ranger)
+    assert error(client=alice, sql="SELECT id FROM orders") == ""
+    # orders tagged EXPIRES_ON: refused, whatever the service's policies allow; payroll's own
+    # policies still decide it.
+    ranger.set_policies(policies=baseline_policies(), extra={"tagPolicies": tag_policies}, tags={
+        "serviceName": SERVICE, "tagVersion": 2, "tags": {"1": {"type": "EXPIRES_ON"}},
+        "serviceResources": [{"id": 5, "resourceElements": {
+            "catalog": {"values": ["*"]}, "schema": {"values": ["main"]}, "table": {"values": ["orders"]}}}],
+        "resourceToTagIds": {"5": [1]}})
+    eventually(check=lambda: error(client=alice, sql="SELECT id FROM orders") != "", what="the tag's refusal")
+    assert "Ranger tag 'EXPIRES_ON', which tag policy 3 (EXPIRES_ON) restricts" in \
+        error(client=alice, sql="SELECT id FROM orders")
+    assert error(client=server.user(name="dave"), sql="SELECT * FROM payroll") == ""
+    # Without the tag download (an older Ranger Admin), every resource is refused.
     ranger.set_policies(policies=baseline_policies(), extra={"tagPolicies": tag_policies})
-    eventually(check=lambda: error(client=alice, sql="SELECT id FROM orders") != "", what="the tag policy's refusal")
-    assert "tag policy 3 (EXPIRES_ON)" in error(client=alice, sql="SELECT id FROM orders")
-    # A tag policy that only allows takes nothing away.
+    eventually(check=lambda: error(client=server.user(name="dave"), sql="SELECT * FROM payroll") != "",
+               what="the refusal without tags")
+    assert "which resources carry tags was not downloaded" in error(client=alice, sql="SELECT id FROM orders")
+    # A tag policy that only allows takes nothing away, and needs no tags.
     tag_policies["policies"] = [{**tag_policies["policies"][0], "denyPolicyItems": [],
                                  "policyItems": [item(accesses=("hardcharger:select",), groups=["public"])]}]
     ranger.set_policies(policies=baseline_policies(), extra={"tagPolicies": tag_policies})
