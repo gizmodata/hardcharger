@@ -32,9 +32,9 @@ std::string TrimSlash(std::string url) {
 // 2026-12-07T09:30:00.123Z, as Ranger's audit schema stores evtTime.
 std::string IsoTime(int64_t ms) {
   const std::time_t seconds = static_cast<std::time_t>(ms / 1000);
-  std::tm utc{};
-  gmtime_r(&seconds, &utc);
-  char text[40];
+  const std::tm utc = UtcTime(seconds);
+  // Room for every int the fields could hold (GCC's -Wformat-truncation counts that, not real dates).
+  char text[80];
   std::snprintf(text, sizeof(text), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", utc.tm_year + 1900, utc.tm_mon + 1,
                 utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec, static_cast<int>(ms % 1000));
   return text;
