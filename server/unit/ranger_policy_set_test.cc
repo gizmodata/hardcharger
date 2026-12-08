@@ -260,12 +260,61 @@ TEST(RangerPolicySet, RefusesDocumentsThatAreNotForThisService) {
   EXPECT_THROW(Build(Policies(""), "", "[]"), std::invalid_argument);
 }
 
-TEST(RangerPolicySet, WarnsAboutTagPoliciesAndZones) {
-  const auto set = Build(Policies("", R"(, "tagPolicies": {"serviceName": "tags", "policies": [{"id": 1}]},
-                                         "securityZones": {"finance": {"policies": []}})"));
-  ASSERT_EQ(set->warnings().size(), 2u);
-  EXPECT_NE(set->warnings()[0].find("tag-based"), std::string::npos);
-  EXPECT_NE(set->warnings()[1].find("security zones"), std::string::npos);
+TEST(RangerPolicySet, TagPoliciesThatOnlyAllowAreIgnored) {
+  // Leaving out what a tag policy allows gives less access, never more: a warning, no refusal.
+  const auto set = Build(Policies("", R"(, "tagPolicies": {"serviceName": "tags", "policies": [
+    {"id": 1, "name": "pii readers", "policyType": 0, "resources": {"tag": {"values": ["PII"]}},
+     "policyItems": [{"accesses": [{"type": "hardcharger:select"}], "groups": ["privacy"]}]},
+    {"id": 2, "isEnabled": false, "policyType": 0, "denyPolicyItems": [{"groups": ["public"]}]}]})"));
+  EXPECT_TRUE(set->refused().empty());
+  ASSERT_EQ(set->warnings().size(), 1u);
+  EXPECT_NE(set->warnings()[0].find("1 that only allow are ignored"), std::string::npos) << set->warnings()[0];
+}
+
+TEST(RangerPolicySet, TagPoliciesThatTakeAccessAwayRefuseEveryResource) {
+  // A deny, isDenyAllElse, a mask or a row filter on a tag could reach any resource (the tag
+  // mappings are not downloaded): every resource is refused, both hierarchies.
+  for (const char* tag_policy :
+       {R"({"id": 9, "name": "EXPIRES_ON", "policyType": 0, "denyPolicyItems": [{"groups": ["public"]}]})",
+        R"({"id": 9, "policyType": 0, "isDenyAllElse": true, "policyItems": [{"groups": ["a"]}]})",
+        R"({"id": 9, "policyType": 1, "dataMaskPolicyItems": [{"groups": ["public"]}]})",
+        R"({"id": 9, "policyType": 2, "rowFilterPolicyItems": [{"groups": ["public"]}]})"}) {
+    const auto set = Build(
+        Policies("", std::string(R"(, "tagPolicies": {"serviceName": "tags", "policies": [)") + tag_policy + "]}"));
+    ASSERT_EQ(set->refused().size(), 1u) << tag_policy;
+    const Policy& refused = set->refused()[0];
+    EXPECT_EQ(refused.id, 0);
+    EXPECT_TRUE(refused.override_priority);
+    EXPECT_NE(refused.unusable.find("tag policy 9"), std::string::npos) << refused.unusable;
+    ASSERT_EQ(refused.resources.size(), 2u);
+    EXPECT_TRUE(refused.resources[0].at("catalog").MatchesAll());
+    EXPECT_TRUE(refused.resources[1].at("table_function").MatchesAll());
+  }
+}
+
+TEST(RangerPolicySet, SecurityZonesRefuseTheirResources) {
+  const auto set = Build(Policies(kAccess, R"(, "securityZones": {
+    "finance": {"resources": [{"catalog": ["lake"], "schema": ["finance*"]}, {"table_function": ["read_ledger"]}],
+                "policies": [{"id": 40, "policyType": 0}]}})"));
+  ASSERT_EQ(set->refused().size(), 2u);
+  EXPECT_NE(set->refused()[0].unusable.find("security zone 'finance'"), std::string::npos);
+  EXPECT_TRUE(set->refused()[0].resources[0].at("schema").Matches("finance_eu", "u"));
+  EXPECT_TRUE(set->refused()[1].resources[0].at("table_function").Matches("read_ledger", "u"));
+  // The service's own policies are still compiled.
+  EXPECT_EQ(set->access_policies().size(), 1u);
+}
+
+TEST(RangerPolicySet, ZoneResourcesItCannotReadRefuseEveryResource) {
+  // An unknown resource, a gap in the hierarchy (a table with no catalog or schema) or no
+  // resources at all: what the zone covers is not known, so everything is refused.
+  for (const char* zone :
+       {R"({"resources": [{"database": ["lake"]}]})", R"({"resources": [{"catalog": ["lake"], "table": ["orders"]}]})",
+        R"({"resources": [{"table": ["orders"]}]})", R"({"resources": []})", R"({})"}) {
+    const auto set = Build(Policies("", std::string(R"(, "securityZones": {"z": )") + zone + "}"));
+    ASSERT_EQ(set->refused().size(), 1u) << zone;
+    ASSERT_EQ(set->refused()[0].resources.size(), 2u) << zone;
+    EXPECT_TRUE(set->refused()[0].resources[0].at("catalog").MatchesAll()) << zone;
+  }
 }
 
 TEST(RangerPolicySet, KeepsTheServiceDefinitionId) {

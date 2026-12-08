@@ -48,6 +48,16 @@ substitution are reused unchanged.
 - **No policies yet:** with no policies held (no cache, no answer), store users are refused
   (`RequireFreshSnapshot`). `rbac_ranger_max_policy_age_seconds` does the same for stale
   policies.
+- **Tag-based policies:** which resources carry which tags is not downloaded. A tag policy
+  that only allows is left out, which gives less access, and a warning is logged. One that
+  would take access away (a deny item, `isDenyAllElse`, a mask or a row filter) could reach any
+  resource, so every resource is refused until it is removed or the tag service is unlinked
+  (`PolicySet::refused`). Ranger's default `EXPIRES_ON` tag policy is one of these.
+- **Security zones:** Ranger decides a zone's resources by the zone's policies alone. Those
+  aren't evaluated, so each zone resource, and everything under it, is refused. Applying the
+  service's own policies there instead could allow what the zone doesn't. A zone resource the
+  server can't read (an unknown resource, a gap in the hierarchy, none at all) refuses every
+  resource.
 - **Version changes:** the composite version (store `data_version` plus Ranger's policy, role
   and user-store versions) is what prepared statements compare. So a Ranger change makes them
   check again.
@@ -82,10 +92,62 @@ substitution are reused unchanged.
 - **Integration tests:** `server/tests/test_rbac_ranger.py` runs a real server against
   `FakeRangerAdmin` and `FakeSolr`. The fake Admin serves the shipped service definition.
 
+## How this answers the spike (issue #92)
+
+**Approach.** The spike listed three options: sync Ranger's policies into native grants (1),
+evaluate Ranger's policy cache at query time (2), and audit export (3). This is option 2,
+in C++ inside the server (no JVM plugin), plus option 3 for Solr and Elasticsearch.
+
+Option 1 can't translate Ranger exactly, and the spike requires anything untranslatable to
+be refused. Deny items and their exceptions, override priority, `isDenyAllElse`, excludes,
+wildcards over names that don't exist yet, `{USER}`, and groups from Ranger's user sync have
+no exact equivalent in grants. Most real policy sets would be refused. Evaluating Ranger's
+semantics directly keeps them exact, and it still runs inside Hardcharger's plan check. So
+tenants, `catalog_access`, scoped tokens and the guards keep narrowing what Ranger allows,
+and decisions are audited with the existing tooling.
+
+**Mapping.** Each Ranger construct and what Hardcharger does with it:
+
+| Ranger | Hardcharger |
+| --- | --- |
+| Service of type `hardcharger` | one server's (or cluster's) data access, `rbac_ranger_service_name` |
+| `catalog` > `schema` > `table` > `column` | attached database, schema (nested: dotted), table or view, column |
+| `sequence`, `table_function` | sequence, table function |
+| `*`, `?`, exclude | evaluated as Ranger does, folding case |
+| Access types | Hardcharger privileges, 1:1; `all` is every one but `execute` |
+| Allow and deny items, their exceptions | evaluated as Ranger does |
+| Override priority, `isDenyAllElse` | evaluated as Ranger does |
+| Users | the Hardcharger user name |
+| Groups | groups from the sign-in token or SSO identity, plus Ranger's user store |
+| Roles | Ranger roles (nested), optionally Hardcharger roles of the same name |
+| `{USER}`, `{OWNER}` | the user asking, the object's owner |
+| Validity schedules | evaluated; recurring ones never allow and always deny |
+| Policy and item conditions | not evaluated: never allow, always deny |
+| Row-filter policies | row policies on the table, through the same rewrite as native ones |
+| Masking policies | masks on the column, with the service definition's transformers |
+| A bad filter or mask expression, an unknown mask type, resource or policy type | **refused**: its resources are refused |
+| Tag-based policies that only allow | ignored, with a warning (less access) |
+| Tag-based policies that deny, mask or filter | **refused**: every resource is refused |
+| Security zones | **refused**: each zone resource and what is under it |
+| Policy deltas | not used: whole policy sets are downloaded |
+| Audit | Solr `update` or Elasticsearch `_bulk`, with spooling |
+
+**The spike's other questions:**
+
+- **Users and groups:** Ranger is asked about the Hardcharger user name, so the identity
+  source that signs users in (OIDC, SSO, and Kerberos once #91 lands) must produce the names
+  Ranger's user sync knows.
+- **Ranger unreachable:** the last downloaded policies stay in force, cached on disk
+  across restarts. `hardcharger_ranger_policy_age_seconds` is the alert signal, and
+  `rbac_ranger_max_policy_age_seconds` refuses store users past a limit. It never fails
+  open.
+- **Conflicts with native rules:** none. While Ranger decides, it owns all data access, and
+  native object grants and policy DDL are refused.
+
 ## Not in v1
 
-- Tag-based policies and Atlas (the server warns)
-- Security zones (the server warns)
+- Evaluating tag-based policies, with Atlas tag mappings (refused or ignored, as above)
+- Evaluating security zones (refused, as above)
 - Policy deltas
 - Kerberos/SPNEGO authentication to Ranger Admin
 - System privileges in Ranger

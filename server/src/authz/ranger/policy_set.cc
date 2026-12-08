@@ -436,16 +436,108 @@ std::shared_ptr<const PolicySet> PolicySet::Build(const Downloads& downloads, co
     }
   }
 
+  // A refusal: no access to `resources` or anything under them, whoever asks.
+  const auto refuse = [&](std::vector<ResourceSet> resources, const std::string& why) {
+    Policy policy;
+    policy.id = 0;
+    policy.name = why;
+    policy.override_priority = true;
+    policy.unusable = why;
+    policy.resources = std::move(resources);
+    set->refused_.push_back(std::move(policy));
+  };
+  // Both tops of the hierarchy: catalogs (and all under them) and table functions.
+  const auto everything = [] {
+    return std::vector<ResourceSet>{{{"catalog", ResourceMatcher({"*"}, false)}},
+                                    {{"table_function", ResourceMatcher({"*"}, false)}}};
+  };
+
+  // Tag-based policies. Which resources carry which tags is not downloaded, so a tag policy
+  // that only allows is left out (less access, never more), and one that would take access
+  // away (a deny, isDenyAllElse, a mask or a row filter) could apply anywhere: every resource
+  // is refused until it is removed or the tag service is unlinked.
   if (const json::object* tags = Object(policies, "tagPolicies")) {
     if (const json::array* list = Array(*tags, "policies"); list && !list->empty()) {
-      set->warnings_.push_back(
-          "Ranger tag-based policies are not enforced by this server: " + std::to_string(list->size()) + " ignored");
+      size_t allowing = 0;
+      std::vector<std::string> restricting;
+      for (const auto& value : *list) {
+        if (!value.is_object()) continue;
+        const auto& tag_policy = value.as_object();
+        if (!Bool(tag_policy, "isEnabled", true)) continue;
+        const json::array* deny = Array(tag_policy, "denyPolicyItems");
+        if (Int(tag_policy, "policyType", 0) != 0 || (deny && !deny->empty()) ||
+            Bool(tag_policy, "isDenyAllElse", false)) {
+          restricting.push_back(std::to_string(Int(tag_policy, "id", 0)) +
+                                (String(tag_policy, "name").empty() ? "" : " (" + String(tag_policy, "name") + ")"));
+        } else {
+          allowing++;
+        }
+      }
+      if (allowing > 0) {
+        set->warnings_.push_back(
+            "Ranger tag-based policies are not enforced by this server: " + std::to_string(allowing) +
+            " that only allow are ignored (what they allow is not allowed here)");
+      }
+      if (!restricting.empty()) {
+        std::string ids;
+        for (const auto& id : restricting) ids += (ids.empty() ? "" : ", ") + id;
+        const std::string why = "the service has tag-based policies that deny, mask or filter (tag policy " + ids +
+                                "), which this server does not evaluate: remove them or unlink the tag service";
+        refuse(everything(), why);
+        set->warnings_.push_back("every resource is refused: " + why);
+      }
     }
   }
-  if (const json::object* zones = Object(policies, "securityZones"); zones && !zones->empty()) {
-    set->warnings_.push_back(
-        "Ranger security zones are not supported by this server: their policies are ignored, "
-        "and the service's own policies apply to every resource");
+
+  // Security zones. Ranger decides a zone's resources by the zone's own policies only, which
+  // this server does not evaluate: each zone resource, and everything under it, is refused.
+  if (const json::object* zones = Object(policies, "securityZones")) {
+    for (const auto& [zone_name, zone_value] : *zones) {
+      const std::string zone(zone_name);
+      const json::array* resources = zone_value.is_object() ? Array(zone_value.as_object(), "resources") : nullptr;
+      const std::string why = "it is in Ranger security zone '" + zone + "', which this server does not evaluate";
+      if (resources == nullptr || resources->empty()) {
+        refuse(everything(), why + " (the zone names no resources this server can read)");
+        set->warnings_.push_back("every resource is refused: security zone '" + zone + "' names no resources");
+        continue;
+      }
+      for (const auto& entry : *resources) {
+        ResourceSet resource_set;
+        bool readable = entry.is_object() && !entry.as_object().empty();
+        if (readable) {
+          for (const auto& [key, values] : entry.as_object()) {
+            const std::string name(key);
+            if (!KnownResources().contains(name) || !values.is_array()) {
+              readable = false;
+              break;
+            }
+            std::vector<std::string> list;
+            for (const auto& v : values.as_array()) {
+              if (v.is_string()) list.emplace_back(v.as_string());
+            }
+            resource_set.emplace(name, ResourceMatcher(std::move(list), false));
+          }
+          // Top down without a gap (catalog, then schema, ...): otherwise it would match nothing.
+          static const std::map<std::string, std::string> kParent = {
+              {"schema", "catalog"}, {"table", "schema"}, {"column", "table"}, {"sequence", "schema"}};
+          for (const auto& entry : resource_set) {
+            const auto parent = kParent.find(entry.first);
+            if (parent != kParent.end() && !resource_set.contains(parent->second)) readable = false;
+          }
+          // One hierarchy: catalog-rooted, or a table function on its own.
+          readable = readable && (resource_set.contains("catalog") != resource_set.contains("table_function"));
+        }
+        if (!readable) {
+          refuse(everything(), why + " (a zone resource this server cannot read)");
+          set->warnings_.push_back("every resource is refused: security zone '" + zone +
+                                   "' has a resource this server cannot read");
+          continue;
+        }
+        refuse({std::move(resource_set)}, why);
+      }
+      set->warnings_.push_back("Ranger security zone '" + zone +
+                               "' is not supported by this server: its resources are refused");
+    }
   }
 
   Compiler compiler(validator, std::move(transformers), set->warnings_);

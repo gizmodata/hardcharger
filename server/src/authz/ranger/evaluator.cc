@@ -73,8 +73,10 @@ Decision Decide(const std::vector<const Policy*>& matched, const std::string& ac
     for (const Policy* policy : matched) {
       if (policy->override_priority != override_pass) continue;
       if (!policy->unusable.empty()) {
+        // A refusal of the server's own (PolicySet::refused, id 0) says why in its own words.
         deny = Decision{false, policy->id, policy->version,
-                        Describe(*policy) + " cannot be enforced (" + policy->unusable + ")"};
+                        policy->id == 0 ? "refused: " + policy->unusable
+                                        : Describe(*policy) + " cannot be enforced (" + policy->unusable + ")"};
         continue;
       }
       // A schedule it can read and that is not running now: the policy does not apply.
@@ -226,6 +228,19 @@ Decision Evaluator::Access(const Resource& resource, const std::string& access_t
     }
   };
   for (const auto& policy : set_->access_policies()) consider(policy);
+  // What the server refuses whole (security zones, restricting tag policies): the resource
+  // and everything under it, for listings too. Not what is above it: a catalog holding a
+  // zoned schema is still decided by the service's policies.
+  for (const auto& policy : set_->refused()) {
+    for (const auto& set : policy.resources) {
+      const MatchScope scope = Match(set, resource, subject.user);
+      if (scope == MatchScope::kSelf || scope == MatchScope::kSelfAndAllDescendants ||
+          scope == MatchScope::kDescendant) {
+        matched.push_back(&policy);
+        break;
+      }
+    }
+  }
   for (const auto* list : {&set_->row_filter_policies(), &set_->mask_policies()}) {
     for (const auto& policy : *list) {
       if (policy.unusable.empty()) continue;
@@ -348,6 +363,7 @@ std::string Evaluator::Fingerprint(const Subject& subject) const {
     }
     return false;
   };
+  for (const auto& policy : set_->refused()) out << "|r:" << policy.name;
   for (const auto* list : {&set_->access_policies(), &set_->row_filter_policies(), &set_->mask_policies()}) {
     for (const auto& policy : *list) {
       bool relevant = !policy.unusable.empty();

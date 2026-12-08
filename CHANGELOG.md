@@ -19,7 +19,10 @@ own changelog in `python/CHANGELOG.md`.
   - **Row-filter and masking policies** filter rows and mask columns. The mask types' SQL comes
     from the service definition Ranger Admin serves with the policies.
   - **Fail closed:** a policy that can't be enforced, such as a bad expression or an unknown
-    mask type, blocks access to everything it names.
+    mask type, blocks access to everything it names. Security zones aren't evaluated, so
+    their resources are refused. Tag-based policies aren't evaluated either. One that only
+    allows is ignored, and one that denies, masks or filters refuses every resource until
+    it is removed.
   - **What stays in the store:** users, credentials, tenants, system privileges and SYSTEM
     ADMIN. Object `GRANT`/`REVOKE` and row and masking policy DDL are refused while Ranger
     decides.

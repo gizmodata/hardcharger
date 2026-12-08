@@ -55,6 +55,13 @@ const char* kSalesRead = R"({"id": 1, "name": "sales read", "version": 3, "polic
                 "table": {"values": ["*"]}, "column": {"values": ["*"]}},
   "policyItems": [{"accesses": [{"type": "select"}], "groups": ["analysts"]}]})";
 
+// A Set whose ServicePolicies document carries `extra` (tagPolicies, securityZones).
+std::shared_ptr<const PolicySet> SetWith(const std::string& policies, const std::string& extra) {
+  return PolicySet::Build(
+      {R"({"serviceName": "hc", "policyVersion": 1, "policies": [)" + policies + "]" + extra + "}", "", ""}, "hc",
+      AcceptAll);
+}
+
 }  // namespace
 
 TEST(RangerRequestMapping, ChecksEachPrivilegeWhereTheServiceDefinitionPutsIt) {
@@ -412,4 +419,37 @@ TEST(RangerListingText, DescribesPoliciesForListings) {
   const Policy& mask = set->mask_policies().at(0);
   EXPECT_EQ(PolicyLabel(mask), "ranger:13");
   EXPECT_EQ(ShownText(mask.masks.at(0), true), std::string("CUSTOM upper(") + kMaskParameter + ")");
+}
+
+TEST(RangerEvaluator, ASecurityZoneRefusesItsResourcesAndWhatIsUnderThem) {
+  // An override allow on everything: the zone still wins, because its policies are not evaluated.
+  Evaluator evaluator(SetWith(std::string(kSalesRead) + R"(,
+    {"id": 2, "policyType": 0, "policyPriority": 1,
+     "resources": {"catalog": {"values": ["*"]}, "schema": {"values": ["*"]}, "table": {"values": ["*"]},
+                   "column": {"values": ["*"]}},
+     "policyItems": [{"accesses": [{"type": "select"}], "users": ["{USER}"]}]})",
+                              R"(, "securityZones": {"finance": {"resources": [{"catalog": ["lake"],
+                                   "schema": ["sales"], "table": ["payroll"]}]}})"));
+  const auto zoned = evaluator.Access(Column("lake", "sales", "payroll", "amount"), "select", User("bob"), "", kNow);
+  EXPECT_FALSE(zoned.allowed);
+  EXPECT_EQ(zoned.policy_id, 0);
+  EXPECT_EQ(zoned.reason, "refused: it is in Ranger security zone 'finance', which this server does not evaluate");
+  EXPECT_FALSE(evaluator.Access(Table("lake", "sales", "payroll"), "select", User("bob"), "", kNow).allowed);
+  EXPECT_FALSE(evaluator.Access(Table("lake", "sales", "payroll"), kAnyAccess, User("bob"), "", kNow).allowed);
+  // Outside the zone, and above it, the service's policies decide.
+  EXPECT_TRUE(evaluator.Access(Table("lake", "sales", "orders"), "select", User("bob"), "", kNow).allowed);
+  EXPECT_TRUE(evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "sales"}}}, kAnyAccess, User("bob"), "", kNow)
+                  .allowed);
+}
+
+TEST(RangerEvaluator, ATagPolicyThatDeniesRefusesEveryResource) {
+  Evaluator evaluator(SetWith(kSalesRead, R"(, "tagPolicies": {"serviceName": "tags", "policies": [
+    {"id": 5, "name": "EXPIRES_ON", "policyType": 0, "denyPolicyItems": [{"groups": ["public"]}]}]})"));
+  const auto read =
+      evaluator.Access(Column("lake", "sales", "orders", "id"), "select", User("bob", {"analysts"}), "", kNow);
+  EXPECT_FALSE(read.allowed);
+  EXPECT_NE(read.reason.find("tag policy 5 (EXPIRES_ON)"), std::string::npos) << read.reason;
+  EXPECT_FALSE(
+      evaluator.Access(Resource{{{"catalog", "lake"}}}, kAnyAccess, User("bob", {"analysts"}), "", kNow).allowed);
+  EXPECT_FALSE(evaluator.Access(Resource{{{"table_function", "read_csv"}}}, "execute", User("bob"), "", kNow).allowed);
 }

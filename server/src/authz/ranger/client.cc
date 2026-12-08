@@ -183,7 +183,8 @@ bool RangerPolicyClient::PollOnce() {
          {"user_store_version", std::to_string(set->user_store_version())},
          {"access_policies", std::to_string(set->access_policies().size())},
          {"row_filter_policies", std::to_string(set->row_filter_policies().size())},
-         {"mask_policies", std::to_string(set->mask_policies().size())}});
+         {"mask_policies", std::to_string(set->mask_policies().size())},
+         {"refused_resources", std::to_string(set->refused().size())}});
     SaveCache(*set);
     Adopt(std::move(set), NowMs());
   } else {

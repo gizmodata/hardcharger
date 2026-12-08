@@ -149,6 +149,12 @@ class PolicySet {
   const std::vector<Policy>& access_policies() const { return access_; }
   const std::vector<Policy>& mask_policies() const { return masks_; }
   const std::vector<Policy>& row_filter_policies() const { return row_filters_; }
+  // What this server cannot evaluate as Ranger would, so it refuses every access to it and to
+  // everything under it: each resource of a security zone, and every resource when the service
+  // has tag-based policies that deny, mask or filter (which tagged resources they reach is not
+  // downloaded). Each is an unusable, override-priority Policy whose id is 0 and whose name
+  // says why.
+  const std::vector<Policy>& refused() const { return refused_; }
   const std::map<std::string, Role>& roles() const { return roles_; }
   // What could not be compiled as written, one line each, for the log.
   const std::vector<std::string>& warnings() const { return warnings_; }
@@ -171,6 +177,7 @@ class PolicySet {
   std::vector<Policy> access_;
   std::vector<Policy> masks_;
   std::vector<Policy> row_filters_;
+  std::vector<Policy> refused_;
   std::map<std::string, Role> roles_;
   std::map<std::string, std::set<std::string>> user_groups_;
   std::vector<std::string> warnings_;

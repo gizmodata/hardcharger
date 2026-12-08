@@ -1358,9 +1358,11 @@ class PlanChecker {
     event.access_type = std::move(mapped.access_type);
     event.action = PrivilegeName(request.privilege);
     event.allowed = decision.allowed;
-    event.policy_id = decision.ranger_policy_id;
+    // 0: a refusal of the server's own (a security zone, a tag policy), not a Ranger policy:
+    // sent as no policy (-1), with the reason, as a decision no policy made.
+    event.policy_id = decision.ranger_policy_id > 0 ? decision.ranger_policy_id : -1;
     event.policy_version = decision.ranger_policy_version;
-    if (decision.ranger_policy_id < 0) event.reason = decision.reason;
+    if (decision.ranger_policy_id <= 0) event.reason = decision.reason;
     if (!owner_of_view.empty()) {
       event.reason += (event.reason.empty() ? "" : "; ") + std::string("as the owner of view ") + owner_of_view;
     }

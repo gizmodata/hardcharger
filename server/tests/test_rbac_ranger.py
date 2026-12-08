@@ -90,6 +90,7 @@ class FakeRangerAdmin:
         self.lock = threading.Lock()
         self.down = False  # answers 503 to everything
         self.policies = baseline_policies()
+        self.extra: dict = {}  # more of the ServicePolicies document: tagPolicies, securityZones
         self.version = 1
         self.roles = [{"name": "auditors", "users": [{"name": "carol", "isAdmin": False}], "groups": []}]
         self.role_version = 1
@@ -133,7 +134,7 @@ class FakeRangerAdmin:
                     return 304, None
                 return 200, {"serviceName": SERVICE, "serviceId": 1, "policyVersion": self.version,
                              "policyUpdateTime": int(time.time() * 1000), "policies": self.policies,
-                             "serviceDef": {**SERVICEDEF, "id": SERVICEDEF_ID}}
+                             "serviceDef": {**SERVICEDEF, "id": SERVICEDEF_ID}, **self.extra}
             if parts.path == f"/service/roles/secure/download/{service}":
                 if query.get("lastKnownRoleVersion") == str(self.role_version):
                     return 304, None
@@ -144,9 +145,10 @@ class FakeRangerAdmin:
                 return 200, {"userStoreVersion": self.user_store_version, "userGroupMapping": self.user_groups}
             return 404, None
 
-    def set_policies(self, policies: list[dict]) -> None:
+    def set_policies(self, policies: list[dict], extra: dict | None = None) -> None:
         with self.lock:
             self.policies = policies
+            self.extra = extra or {}
             self.version += 1
 
     def stop(self):
@@ -291,7 +293,7 @@ def baseline(request, ranger, solr):
     """Each test starts from the baseline policies, with Admin and Solr up."""
     ranger.down = False
     solr.down = False
-    if ranger.policies != baseline_policies():
+    if ranger.policies != baseline_policies() or ranger.extra:
         ranger.set_policies(policies=baseline_policies())
     if "server" in request.fixturenames:
         wait_adopted(server=request.getfixturevalue("server"), ranger=ranger)
@@ -372,6 +374,39 @@ def test_a_policy_change_takes_effect_within_a_poll(server, ranger):
                                   access_policy(6, "bob reads orders", table_resources("orders"),
                                                 allow=[item(users=["bob"])])])
     eventually(lambda: error(client=bob, sql="SELECT id FROM orders") == "", what="bob's new policy")
+
+
+def test_a_security_zone_refuses_its_resources(server, ranger):
+    # A zone's resources are decided by the zone's own policies, which the server does not
+    # evaluate: they are refused, whatever the service's policies allow, and left out of listings.
+    dave = server.user(name="dave")
+    assert error(client=dave, sql="SELECT * FROM payroll") == ""
+    ranger.set_policies(policies=baseline_policies(), extra={"securityZones": {"finance": {
+        "zoneName": "finance", "resources": [{"catalog": ["*"], "schema": ["main"], "table": ["payroll"]}],
+        "policies": [access_policy(policy_id=90, name="zone readers", resources=table_resources("payroll"),
+                                     allow=[item(users=["dave"])])]}}})
+    eventually(check=lambda: error(client=dave, sql="SELECT * FROM payroll") != "", what="the zone's refusal")
+    assert "security zone 'finance'" in error(client=dave, sql="SELECT * FROM payroll")
+    assert error(client=dave, sql="SELECT id FROM orders") == ""
+    listed = set(dave.run(sql="SELECT table_name FROM duckdb_tables()").column("table_name").to_pylist())
+    assert "orders" in listed and "payroll" not in listed
+
+
+def test_a_tag_policy_that_denies_refuses_every_resource(server, ranger):
+    alice = server.user(name="alice")
+    assert error(client=alice, sql="SELECT id FROM orders") == ""
+    tag_policies = {"serviceName": "tags", "policyVersion": 1, "policies": [
+        {"id": 3, "name": "EXPIRES_ON", "policyType": 0, "isEnabled": True,
+         "resources": {"tag": {"values": ["EXPIRES_ON"]}},
+         "policyItems": [], "denyPolicyItems": [item(accesses=("hardcharger:select",), groups=["public"])]}]}
+    ranger.set_policies(policies=baseline_policies(), extra={"tagPolicies": tag_policies})
+    eventually(check=lambda: error(client=alice, sql="SELECT id FROM orders") != "", what="the tag policy's refusal")
+    assert "tag policy 3 (EXPIRES_ON)" in error(client=alice, sql="SELECT id FROM orders")
+    # A tag policy that only allows takes nothing away.
+    tag_policies["policies"] = [{**tag_policies["policies"][0], "denyPolicyItems": [],
+                                 "policyItems": [item(accesses=("hardcharger:select",), groups=["public"])]}]
+    ranger.set_policies(policies=baseline_policies(), extra={"tagPolicies": tag_policies})
+    eventually(check=lambda: error(client=alice, sql="SELECT id FROM orders") == "", what="the allow-only tag policy")
 
 
 def test_listings_follow_the_policies(server):
