@@ -20,9 +20,8 @@ std::optional<std::string> AcceptAll(const std::string& sql, const std::string&)
 
 std::shared_ptr<const PolicySet> Set(const std::string& policies, const std::string& roles = "",
                                      const std::string& users = "") {
-  return PolicySet::Build({R"({"serviceName": "hc", "policyVersion": 1, "policies": [)" + policies + "]}", roles,
-                           users},
-                          "hc", AcceptAll);
+  return PolicySet::Build(
+      {R"({"serviceName": "hc", "policyVersion": 1, "policies": [)" + policies + "]}", roles, users}, "hc", AcceptAll);
 }
 
 Resource Table(const std::string& catalog, const std::string& schema, const std::string& table) {
@@ -63,8 +62,9 @@ TEST(RangerRequestMapping, ChecksEachPrivilegeWhereTheServiceDefinitionPutsIt) {
   EXPECT_EQ(table.access_type, "select");
   EXPECT_EQ(table.resource.ToString(), "catalog=lake, schema=sales, table=orders");
 
-  EXPECT_EQ(MapRequest(Path("lake", {"sales"}, "orders"), ObjectType::kTable, Privilege::kDropTable).resource.ToString(),
-            "catalog=lake, schema=sales, table=orders");
+  EXPECT_EQ(
+      MapRequest(Path("lake", {"sales"}, "orders"), ObjectType::kTable, Privilege::kDropTable).resource.ToString(),
+      "catalog=lake, schema=sales, table=orders");
   const auto create = MapRequest(Path("lake", {"sales"}, "orders"), ObjectType::kTable, Privilege::kCreateTable);
   EXPECT_EQ(create.access_type, "create_table");
   EXPECT_EQ(create.resource.ToString(), "catalog=lake, schema=sales");
@@ -75,9 +75,9 @@ TEST(RangerRequestMapping, ChecksEachPrivilegeWhereTheServiceDefinitionPutsIt) {
             "catalog=lake, schema=sales");
   EXPECT_EQ(MapRequest(Path("lake", {"sales"}, ""), ObjectType::kSchema, Privilege::kCreateSchema).resource.ToString(),
             "catalog=lake");
-  EXPECT_EQ(MapRequest(Path("lake", {"sales", "emea"}, ""), ObjectType::kSchema, Privilege::kDropSchema)
-                .resource.ToString(),
-            "catalog=lake, schema=sales.emea");
+  EXPECT_EQ(
+      MapRequest(Path("lake", {"sales", "emea"}, ""), ObjectType::kSchema, Privilege::kDropSchema).resource.ToString(),
+      "catalog=lake, schema=sales.emea");
 
   EXPECT_EQ(MapRequest(Path("lake", {"s"}, "ids"), ObjectType::kSequence, Privilege::kUsage).resource.ToString(),
             "catalog=lake, schema=s, sequence=ids");
@@ -114,32 +114,33 @@ TEST(RangerMatch, FollowsRangersMatchScopes) {
 
 TEST(RangerEvaluator, AllowsWhatAPolicyGivesAndDeniesTheRest) {
   Evaluator evaluator(Set(kSalesRead));
-  const auto allowed = evaluator.Access(Column("LAKE", "Sales", "orders", "id"), "select",
-                                        User("bob", {"analysts"}), "", kNow);
+  const auto allowed =
+      evaluator.Access(Column("LAKE", "Sales", "orders", "id"), "select", User("bob", {"analysts"}), "", kNow);
   EXPECT_TRUE(allowed.allowed) << allowed.reason;
   EXPECT_EQ(allowed.policy_id, 1);
   EXPECT_EQ(allowed.policy_version, 3);
   // A table-level select (count(*)) matches through column=*.
-  EXPECT_TRUE(evaluator.Access(Table("lake", "sales", "orders"), "select", User("bob", {"analysts"}), "", kNow).allowed);
+  EXPECT_TRUE(
+      evaluator.Access(Table("lake", "sales", "orders"), "select", User("bob", {"analysts"}), "", kNow).allowed);
 
-  const auto other_group = evaluator.Access(Column("lake", "sales", "orders", "id"), "select", User("eve", {"ops"}), "",
-                                            kNow);
+  const auto other_group =
+      evaluator.Access(Column("lake", "sales", "orders", "id"), "select", User("eve", {"ops"}), "", kNow);
   EXPECT_FALSE(other_group.allowed);
   EXPECT_EQ(other_group.policy_id, -1);
   EXPECT_NE(other_group.reason.find("no Ranger policy allows select"), std::string::npos) << other_group.reason;
-  EXPECT_FALSE(evaluator.Access(Column("lake", "sales", "orders", "id"), "insert", User("bob", {"analysts"}), "", kNow)
-                   .allowed);
-  EXPECT_FALSE(evaluator.Access(Column("lake", "hr", "people", "id"), "select", User("bob", {"analysts"}), "", kNow)
-                   .allowed);
+  EXPECT_FALSE(
+      evaluator.Access(Column("lake", "sales", "orders", "id"), "insert", User("bob", {"analysts"}), "", kNow).allowed);
+  EXPECT_FALSE(
+      evaluator.Access(Column("lake", "hr", "people", "id"), "select", User("bob", {"analysts"}), "", kNow).allowed);
 }
 
 TEST(RangerEvaluator, APolicyThatStopsAboveATableDoesNotCoverIt) {
   Evaluator evaluator(Set(R"({"id": 2, "policyType": 0,
     "resources": {"catalog": {"values": ["lake"]}, "schema": {"values": ["sales"]}},
     "policyItems": [{"accesses": [{"type": "select"}, {"type": "create_table"}], "users": ["bob"]}]})"));
-  EXPECT_TRUE(evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "sales"}}}, "create_table", User("bob"), "",
-                               kNow)
-                  .allowed);
+  EXPECT_TRUE(
+      evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "sales"}}}, "create_table", User("bob"), "", kNow)
+          .allowed);
   EXPECT_FALSE(evaluator.Access(Table("lake", "sales", "orders"), "select", User("bob"), "", kNow).allowed);
 }
 
@@ -153,13 +154,13 @@ TEST(RangerEvaluator, DenyWinsOverAllowWithinAPriorityAndExceptionsCarveOut) {
        "table": {"values": ["leads"]}, "column": {"values": ["*"]}},
      "policyItems": [{"accesses": [{"type": "select"}], "groups": ["public"]}],
      "allowExceptions": [{"accesses": [{"type": "select"}], "users": ["dave"]}]})"));
-  const auto denied = evaluator.Access(Column("lake", "sales", "payroll", "pay"), "select", User("bob", {"analysts"}),
-                                       "", kNow);
+  const auto denied =
+      evaluator.Access(Column("lake", "sales", "payroll", "pay"), "select", User("bob", {"analysts"}), "", kNow);
   EXPECT_FALSE(denied.allowed);
   EXPECT_EQ(denied.policy_id, 2);
-  EXPECT_TRUE(evaluator.Access(Column("lake", "sales", "payroll", "pay"), "select", User("carol", {"analysts"}), "",
-                               kNow)
-                  .allowed);
+  EXPECT_TRUE(
+      evaluator.Access(Column("lake", "sales", "payroll", "pay"), "select", User("carol", {"analysts"}), "", kNow)
+          .allowed);
   EXPECT_TRUE(evaluator.Access(Column("lake", "sales", "leads", "id"), "select", User("zoe"), "", kNow).allowed);
   EXPECT_FALSE(evaluator.Access(Column("lake", "sales", "leads", "id"), "select", User("dave"), "", kNow).allowed);
 }
@@ -172,11 +173,14 @@ TEST(RangerEvaluator, OverridePriorityDecidesFirst) {
     {"id": 2, "policyType": 0, "policyPriority": 1,
      "resources": {"catalog": {"values": ["lake"]}, "schema": {"values": ["public"]}, "table": {"values": ["*"]}},
      "policyItems": [{"accesses": [{"type": "select"}], "groups": ["contractors"]}]})"));
-  const auto allowed = evaluator.Access(Table("lake", "public", "docs"), "select", User("c", {"contractors"}), "", kNow);
+  const auto allowed =
+      evaluator.Access(Table("lake", "public", "docs"), "select", User("c", {"contractors"}), "", kNow);
   EXPECT_TRUE(allowed.allowed);
   EXPECT_EQ(allowed.policy_id, 2);
-  EXPECT_FALSE(evaluator.Access(Table("lake", "sales", "orders"), "select", User("c", {"contractors"}), "", kNow).allowed);
-  EXPECT_FALSE(evaluator.Access(Table("lake", "public", "docs"), "insert", User("c", {"contractors"}), "", kNow).allowed);
+  EXPECT_FALSE(
+      evaluator.Access(Table("lake", "sales", "orders"), "select", User("c", {"contractors"}), "", kNow).allowed);
+  EXPECT_FALSE(
+      evaluator.Access(Table("lake", "public", "docs"), "insert", User("c", {"contractors"}), "", kNow).allowed);
 }
 
 TEST(RangerEvaluator, DenyAllElseAndAllAccess) {
@@ -186,7 +190,8 @@ TEST(RangerEvaluator, DenyAllElseAndAllAccess) {
                    "column": {"values": ["*"]}},
      "policyItems": [{"accesses": [{"type": "all"}], "users": ["owner_svc"]}]})"));
   // Without isDenyAllElse policy 1 would allow bob; policy 5 denies whoever it does not allow.
-  const auto bob = evaluator.Access(Column("lake", "sales", "orders", "id"), "select", User("bob", {"analysts"}), "", kNow);
+  const auto bob =
+      evaluator.Access(Column("lake", "sales", "orders", "id"), "select", User("bob", {"analysts"}), "", kNow);
   EXPECT_FALSE(bob.allowed);
   EXPECT_EQ(bob.policy_id, 5);
   EXPECT_TRUE(evaluator.Access(Column("lake", "sales", "orders", "id"), "update", User("owner_svc"), "", kNow).allowed);
@@ -255,11 +260,12 @@ TEST(RangerEvaluator, PoliciesItCannotEnforceRefuseTheirResources) {
   EXPECT_FALSE(evaluator.Access(Column("lake", "sales", "leads", "email"), "select", bob, "", kNow).allowed);
   EXPECT_TRUE(evaluator.Access(Column("lake", "sales", "leads", "name"), "select", bob, "", kNow).allowed);
   // Creating a table in the schema is not what the row filter guards.
-  EXPECT_FALSE(evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "sales"}}}, "create_table", bob, "", kNow)
-                   .policy_id == 7);
+  EXPECT_FALSE(
+      evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "sales"}}}, "create_table", bob, "", kNow).policy_id ==
+      7);
   // An unknown resource: the policy refuses what it names that this service knows.
-  EXPECT_FALSE(evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "hr"}}}, "create_table", User("x"), "", kNow)
-                   .allowed);
+  EXPECT_FALSE(
+      evaluator.Access(Resource{{{"catalog", "lake"}, {"schema", "hr"}}}, "create_table", User("x"), "", kNow).allowed);
 }
 
 TEST(RangerEvaluator, SchedulesAndConditions) {
@@ -360,8 +366,7 @@ TEST(RangerEvaluatorShown, MasksPerColumn) {
   EXPECT_EQ(evaluator.Mask(Column("lake", "hr", "people", "email_work"), User("x"), "", kNow)->expression,
             std::string("'hidden@' || ") + kMaskParameter);
   EXPECT_FALSE(evaluator.Mask(Column("lake", "hr", "people", "name"), User("x"), "", kNow).has_value());
-  EXPECT_EQ(evaluator.NamedMaskColumns(Table("lake", "hr", "people"), "x"),
-            (std::vector<std::string>{"phone", "ssn"}));
+  EXPECT_EQ(evaluator.NamedMaskColumns(Table("lake", "hr", "people"), "x"), (std::vector<std::string>{"phone", "ssn"}));
   EXPECT_TRUE(evaluator.NamedMaskColumns(Table("lake", "hr", "other"), "x").empty());
 }
 

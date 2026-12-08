@@ -27,13 +27,13 @@
 
 #include "audit.hpp"
 #include "authz/audit_fields.hpp"
-#include "authz/password.hpp"
 #include "authz/ddl.hpp"
 #include "authz/ducklake_calls.hpp"
 #include "authz/enforcement.hpp"
 #include "authz/engine.hpp"
 #include "authz/gate.hpp"
 #include "authz/introspection.hpp"
+#include "authz/password.hpp"
 #include "authz/policies.hpp"
 #include "authz/resolver.hpp"
 #include "authz/storage_access.hpp"
@@ -1154,9 +1154,9 @@ void SessionGuard::SendToRanger(std::vector<ranger::AuditEvent> events, std::str
     repo_type = mode->evaluator->set()->service_def_id();
   }
   const std::string request = LoggableSql(sql);
-  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
+  const int64_t now =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count();
   for (auto& event : events) {
     event.event_time_ms = now;
     event.user = identity_.user_name;

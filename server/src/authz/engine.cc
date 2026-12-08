@@ -1169,9 +1169,10 @@ arrow::Status RangerRefusal(const RbacCommand& command, const Snapshot& snapshot
              !std::holds_alternative<SetColumnMaskCommand>(command)) {
     return arrow::Status::OK();
   }
-  return AccessControlError(CommandKind(command) + " is refused: access, row filter and masking policies on this "
-                            "server are managed in Apache Ranger (service '" + mode->service +
-                            "'); change them there");
+  return AccessControlError(CommandKind(command) +
+                            " is refused: access, row filter and masking policies on this "
+                            "server are managed in Apache Ranger (service '" +
+                            mode->service + "'); change them there");
 }
 
 }  // namespace

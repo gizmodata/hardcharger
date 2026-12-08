@@ -105,10 +105,10 @@ class Evaluator {
   //   a result whose policy is unusable: refuse to read it (the caller fails closed).
   struct Shown {
     const Policy* policy = nullptr;
-    size_t item = 0;          // index into policy->row_filters / policy->masks
-    bool unusable = false;    // the policy cannot be enforced
-    std::string expression;   // the filter, or the mask body over kMaskParameter ("NULL" for MASK_NULL)
-    bool none = false;        // an empty filter, MASK_NONE: shown as it is
+    size_t item = 0;         // index into policy->row_filters / policy->masks
+    bool unusable = false;   // the policy cannot be enforced
+    std::string expression;  // the filter, or the mask body over kMaskParameter ("NULL" for MASK_NULL)
+    bool none = false;       // an empty filter, MASK_NONE: shown as it is
   };
   std::optional<Shown> RowFilter(const Resource& table, const Subject& subject, const std::string& owner,
                                  int64_t now_ms) const;
@@ -130,10 +130,10 @@ class Evaluator {
 // Ranger's match of one policy resource set against a request resource.
 enum class MatchScope {
   kNone,
-  kSelf,                    // the same resource
-  kSelfAndAllDescendants,   // the same, and everything below it ("*" on the levels below)
-  kDescendant,              // the request is below what the policy names
-  kAncestor,                // the request is above what the policy names (some of it)
+  kSelf,                   // the same resource
+  kSelfAndAllDescendants,  // the same, and everything below it ("*" on the levels below)
+  kDescendant,             // the request is below what the policy names
+  kAncestor,               // the request is above what the policy names (some of it)
 };
 MatchScope Match(const ResourceSet& policy, const Resource& request, const std::string& user);
 

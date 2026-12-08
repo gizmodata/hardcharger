@@ -28,7 +28,7 @@
 namespace hardcharger::authz::ranger {
 
 struct ClientOptions {
-  std::string url;           // Ranger Admin's base URL, e.g. https://ranger:6182
+  std::string url;           // Ranger Admin's base URL, e.g. https://ranger.example.com:6182
   std::string service_name;  // the Ranger service holding this server's policies
   std::string cluster_name;  // reported to Ranger Admin (Plugin Status); may be empty
   std::string host_name;     // this host, for the plugin id Ranger Admin lists it under
@@ -55,8 +55,7 @@ class RangerPolicyClient {
   // Loads the disk cache, if any; asks Ranger Admin once (within `timeout`); then starts the
   // poller. Neither the cache nor Ranger answering is required: has_policies() says whether a
   // set is held. Throws std::invalid_argument for options it cannot use.
-  static std::unique_ptr<RangerPolicyClient> Start(ClientOptions options, Listener listener,
-                                                   Fetcher fetcher = nullptr);
+  static std::unique_ptr<RangerPolicyClient> Start(ClientOptions options, Listener listener, Fetcher fetcher = nullptr);
   ~RangerPolicyClient();
   RangerPolicyClient(const RangerPolicyClient&) = delete;
   RangerPolicyClient& operator=(const RangerPolicyClient&) = delete;

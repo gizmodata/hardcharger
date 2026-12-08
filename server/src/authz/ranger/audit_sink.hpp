@@ -35,8 +35,8 @@ namespace hardcharger::authz::ranger {
 enum class AuditDestination { kSolr, kElasticsearch };
 
 struct AuditSinkOptions {
-  // Solr: the audit collection's URL (https://solr:8983/solr/ranger_audits); documents are posted
-  // to <url>/update. Elasticsearch: the audit index's URL (https://es:9200/ranger_audits); posted
+  // Solr: the audit collection's URL (https://solr.example.com:8983/solr/ranger_audits); documents are posted
+  // to <url>/update. Elasticsearch: the audit index's URL (https://es.example.com:9200/ranger_audits); posted
   // to <url>/_bulk.
   std::string url;
   AuditDestination destination = AuditDestination::kSolr;

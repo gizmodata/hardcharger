@@ -985,8 +985,8 @@ void ApplyPolicies(dd::ClientContext& context, const std::shared_ptr<const Snaps
   const bool ranger_shown =
       ranger_set && (!ranger_set->row_filter_policies().empty() || !ranger_set->mask_policies().empty());
   if (!ranger_shown && snapshot->row_policies().empty() && snapshot->mask_bindings().empty() &&
-      snapshot->catalog_tenants().empty() && !snapshot->RestrictsCatalogs(principal) &&
-      !lists(*plan) && !HasDefinerBody(trigger_bodies)) {
+      snapshot->catalog_tenants().empty() && !snapshot->RestrictsCatalogs(principal) && !lists(*plan) &&
+      !HasDefinerBody(trigger_bodies)) {
     return;
   }
   PolicyRewriter(context, snapshot, principal, trigger_bodies, exemptions_used).Rewrite(plan, body);

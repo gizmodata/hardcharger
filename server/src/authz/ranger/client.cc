@@ -105,8 +105,8 @@ std::string RangerPolicyClient::plugin_id() const {
 std::filesystem::path RangerPolicyClient::CacheFile(const std::filesystem::path& dir, const std::string& service) {
   std::string safe;
   for (char c : service) {
-    const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
-                      c == '_' || c == '.';
+    const bool keep =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
     safe += keep ? c : '_';
   }
   return dir / ("ranger-policies-" + safe + ".json");
@@ -129,8 +129,9 @@ std::optional<std::string> RangerPolicyClient::Download(const std::string& path,
   if (response.status == 404 && optional) return std::string();  // an older Ranger Admin without it
   error = "Ranger Admin answered HTTP " + std::to_string(response.status) + " for " + path;
   if (response.status == 401 || response.status == 403) {
-    error += ": check rbac_ranger_username/password (or the client certificate), and that the service's "
-             "policy.download.auth.users names that account";
+    error +=
+        ": check rbac_ranger_username/password (or the client certificate), and that the service's "
+        "policy.download.auth.users names that account";
   } else if (response.status == 404) {
     error += ": is there a Ranger service named '" + options_.service_name + "'?";
   }
@@ -142,11 +143,9 @@ bool RangerPolicyClient::PollOnce() {
   Downloads next = held ? held->downloads() : Downloads{};
   const auto version = [](int64_t v) { return std::to_string(v); };
   std::string error;
-  const auto policies = Download(secure_ ? "/service/plugins/secure/policies/download/"
-                                         : "/service/plugins/policies/download/",
-                                 "lastKnownVersion=" + version(held ? held->policy_version() : -1) +
-                                     "&supportsPolicyDeltas=false",
-                                 false, error);
+  const auto policies = Download(
+      secure_ ? "/service/plugins/secure/policies/download/" : "/service/plugins/policies/download/",
+      "lastKnownVersion=" + version(held ? held->policy_version() : -1) + "&supportsPolicyDeltas=false", false, error);
   std::optional<std::string> roles, user_store;
   if (policies) {
     roles = Download(secure_ ? "/service/roles/secure/download/" : "/service/roles/download/",
@@ -154,8 +153,7 @@ bool RangerPolicyClient::PollOnce() {
   }
   if (roles) {
     user_store = Download(secure_ ? "/service/xusers/secure/download/" : "/service/xusers/download/",
-                          "lastKnownUserStoreVersion=" + version(held ? held->user_store_version() : -1), true,
-                          error);
+                          "lastKnownUserStoreVersion=" + version(held ? held->user_store_version() : -1), true, error);
   }
   if (!policies || !roles || !user_store) {
     NoteAnswer(false, error);
@@ -271,12 +269,9 @@ void RangerPolicyClient::SaveCache(const PolicySet& set) const {
   const auto temporary = file.string() + ".tmp-" + std::to_string(ProcessId());
   try {
     std::filesystem::create_directories(options_.cache_dir);
-    json::object object{{"format", kCacheFormat},
-                        {"service", set.service()},
-                        {"saved_at_ms", NowMs()},
-                        {"policies", set.downloads().policies},
-                        {"roles", set.downloads().roles},
-                        {"user_store", set.downloads().user_store}};
+    json::object object{{"format", kCacheFormat},         {"service", set.service()},
+                        {"saved_at_ms", NowMs()},         {"policies", set.downloads().policies},
+                        {"roles", set.downloads().roles}, {"user_store", set.downloads().user_store}};
     {
       // Created empty and made owner-only before the policies go in: they name users,
       // groups and the data they may see.
@@ -292,8 +287,9 @@ void RangerPolicyClient::SaveCache(const PolicySet& set) const {
   } catch (const std::exception& e) {
     std::error_code ignored;
     std::filesystem::remove(temporary, ignored);
-    Log(LogLevel::kWarning, "cannot save the Ranger policy cache; a restart while Ranger Admin is down will "
-                            "have no policies",
+    Log(LogLevel::kWarning,
+        "cannot save the Ranger policy cache; a restart while Ranger Admin is down will "
+        "have no policies",
         {{"file", file.string()}, {"error", e.what()}});
   }
 }

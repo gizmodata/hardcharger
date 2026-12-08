@@ -5,9 +5,9 @@
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/connect.hpp>
-#include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/core/string.hpp>
 #include <boost/beast/http.hpp>
@@ -105,7 +105,9 @@ asio::awaitable<HttpResponse> Call(Target target, http::request<http::string_bod
 }
 
 // A header name or value that could end the header early (CR, LF) or the C string (NUL).
-bool Injects(std::string_view text) { return text.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos; }
+bool Injects(std::string_view text) {
+  return text.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos;
+}
 
 // Headers that carry the caller's credentials: kept to the origin they were meant for.
 bool Credential(std::string_view name) {

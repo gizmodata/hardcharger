@@ -27,10 +27,10 @@ std::optional<std::string> RefuseX(const std::string& expression, const std::str
 
 std::shared_ptr<const ranger::PolicySet> Policies(const std::string& policies, int version = 1,
                                                   const ranger::PolicySqlValidator& validator = AcceptAll) {
-  return ranger::PolicySet::Build({R"({"serviceName": "hc", "policyVersion": )" + std::to_string(version) +
-                                       R"(, "policies": [)" + policies + "]}",
-                                   "", R"({"userStoreVersion": 1, "userGroupMapping": {"bob": ["analysts"]}})"},
-                                  "hc", validator);
+  return ranger::PolicySet::Build(
+      {R"({"serviceName": "hc", "policyVersion": )" + std::to_string(version) + R"(, "policies": [)" + policies + "]}",
+       "", R"({"userStoreVersion": 1, "userGroupMapping": {"bob": ["analysts"]}})"},
+      "hc", validator);
 }
 
 std::shared_ptr<const RangerMode> Mode(std::shared_ptr<const ranger::PolicySet> set, bool native_roles = false,
@@ -96,9 +96,9 @@ TEST(RangerSnapshot, RangerReplacesTheStoresGrantsAndOwners) {
   EXPECT_TRUE(decision.allowed) << decision.reason;
   EXPECT_EQ(decision.ranger_policy_id, 1);
   EXPECT_EQ(decision.satisfying_role, "ranger");
-  EXPECT_FALSE(ranger->Check(bob, AccessRequest{{"lake", {"sales"}, "orders"}, ObjectType::kTable,
-                                                Privilege::kInsert, {}})
-                   .allowed);
+  EXPECT_FALSE(
+      ranger->Check(bob, AccessRequest{{"lake", {"sales"}, "orders"}, ObjectType::kTable, Privilege::kInsert, {}})
+          .allowed);
 }
 
 TEST(RangerSnapshot, NativeRolesCountAsRangerRolesWhenAsked) {
@@ -135,12 +135,12 @@ TEST(RangerSnapshot, TheLimitsEveryoneIsHeldToStillComeFirst) {
   scoped.scope->privileges = {Privilege::kSelect};
   scoped.scope->catalogs = {"lake"};
   EXPECT_TRUE(snapshot->Check(scoped, Select("orders", {"id"})).allowed);
-  EXPECT_FALSE(snapshot->Check(scoped, AccessRequest{{"lake", {"sales"}, "orders"}, ObjectType::kTable,
-                                                     Privilege::kDelete, {}})
-                   .allowed);
-  EXPECT_FALSE(snapshot->Check(scoped, AccessRequest{{"other", {"s"}, "t"}, ObjectType::kTable, Privilege::kSelect,
-                                                     {"id"}})
-                   .allowed);
+  EXPECT_FALSE(
+      snapshot->Check(scoped, AccessRequest{{"lake", {"sales"}, "orders"}, ObjectType::kTable, Privilege::kDelete, {}})
+          .allowed);
+  EXPECT_FALSE(
+      snapshot->Check(scoped, AccessRequest{{"other", {"s"}, "t"}, ObjectType::kTable, Privilege::kSelect, {"id"}})
+          .allowed);
   // The administrator is never asked about.
   EXPECT_TRUE(snapshot->Check(Principal::Superuser("admin"), Select("orders")).allowed);
 }
@@ -274,7 +274,7 @@ TEST(RangerSnapshot, PoliciesItCannotEnforceFailClosed) {
     {"id": 51, "policyType": 1, "resources": {"catalog": {"values": ["lake"]}, "schema": {"values": ["sales"]},
        "table": {"values": ["orders"]}, "column": {"values": ["ssn"]}},
      "dataMaskPolicyItems": [{"groups": ["analysts"], "dataMaskInfo": {"dataMaskType": "NOT_A_MASK"}}]})",
-                                                        1, RefuseX)));
+                                                                 1, RefuseX)));
   const Principal bob = Principal::User("u-bob", "bob");
   const ObjectPath orders{"lake", {"sales"}, "orders"};
   const auto rows = snapshot->ApplicableRowPolicies(bob, orders);

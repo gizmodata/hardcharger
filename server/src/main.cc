@@ -675,7 +675,8 @@ int main(int argc, char** argv) {
           out.push_back({"hardcharger_ranger_policy_version", {}, static_cast<double>(ranger->policy_version)});
         }
         if (const auto audit = store_access->ranger_audit_stats()) {
-          out.push_back({"hardcharger_ranger_audit_events_total", {{"result", "sent"}}, static_cast<double>(audit->sent)});
+          out.push_back(
+              {"hardcharger_ranger_audit_events_total", {{"result", "sent"}}, static_cast<double>(audit->sent)});
           out.push_back(
               {"hardcharger_ranger_audit_events_total", {{"result", "spooled"}}, static_cast<double>(audit->spooled)});
           out.push_back(

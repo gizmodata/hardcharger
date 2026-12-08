@@ -10,9 +10,9 @@ namespace {
 
 // Each resource's parent in the service definition (servicedef-hardcharger.json).
 const std::map<std::string, std::string>& Parents() {
-  static const std::map<std::string, std::string> kParents = {
-      {"catalog", ""},     {"schema", "catalog"},   {"table", "schema"},
-      {"column", "table"}, {"sequence", "schema"}, {"table_function", ""}};
+  static const std::map<std::string, std::string> kParents = {{"catalog", ""},        {"schema", "catalog"},
+                                                              {"table", "schema"},    {"column", "table"},
+                                                              {"sequence", "schema"}, {"table_function", ""}};
   return kParents;
 }
 
@@ -46,9 +46,9 @@ std::string Describe(const Policy& policy) {
 // The access types the allow items of `policies` could give (for a listing: any of them).
 std::set<std::string> CandidateAccesses(const std::vector<const Policy*>& policies) {
   static const std::vector<std::string> kAllButExecute = {
-      "select",        "insert",      "update",        "delete",      "create_table",    "create_view",
-      "create_schema", "drop_table",  "drop_view",     "drop_schema", "alter_table",     "alter_view",
-      "create_macro",  "drop_macro",  "create_type",   "drop_type",   "create_trigger",  "drop_trigger",
+      "select",        "insert",          "update",        "delete",      "create_table",   "create_view",
+      "create_schema", "drop_table",      "drop_view",     "drop_schema", "alter_table",    "alter_view",
+      "create_macro",  "drop_macro",      "create_type",   "drop_type",   "create_trigger", "drop_trigger",
       "usage",         "create_sequence", "drop_sequence", "maintain"};
   std::set<std::string> out;
   for (const Policy* policy : policies) {
@@ -146,7 +146,8 @@ MappedRequest MapRequest(const ObjectPath& object, ObjectType type, Privilege pr
     case Privilege::kUsage:
     case Privilege::kDropSequence:
       schema_level(object.schema_path);
-      if (type == ObjectType::kSequence && !object.object_name.empty()) parts.emplace_back("sequence", object.object_name);
+      if (type == ObjectType::kSequence && !object.object_name.empty())
+        parts.emplace_back("sequence", object.object_name);
       return out;
     default:  // select, insert, update, delete, maintain, alter/drop of a table or view
       schema_level(object.schema_path);

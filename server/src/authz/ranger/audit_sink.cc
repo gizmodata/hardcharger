@@ -72,7 +72,8 @@ std::unique_ptr<RangerAuditSink> RangerAuditSink::Start(AuditSinkOptions options
   if (options.batch_size == 0) throw std::invalid_argument("the Ranger audit batch size must be positive");
   if (options.queue_capacity == 0) throw std::invalid_argument("the Ranger audit queue capacity must be positive");
   if (options.timeout.count() <= 0) throw std::invalid_argument("the Ranger audit timeout must be positive");
-  if (options.flush_interval.count() < 0) throw std::invalid_argument("the Ranger audit flush interval cannot be negative");
+  if (options.flush_interval.count() < 0)
+    throw std::invalid_argument("the Ranger audit flush interval cannot be negative");
   if (!options.username.empty() && options.username.find(':') != std::string::npos) {
     throw std::invalid_argument("the Ranger audit user name cannot hold ':'");
   }
@@ -109,8 +110,8 @@ RangerAuditSink::~RangerAuditSink() { Stop(); }
 std::filesystem::path RangerAuditSink::SpoolFile(const std::filesystem::path& dir, const std::string& service) {
   std::string safe;
   for (char c : service) {
-    const bool keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
-                      c == '_' || c == '.';
+    const bool keep =
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
     safe += keep ? c : '_';
   }
   return dir / ("ranger-audit-" + safe + ".jsonl");
@@ -245,7 +246,8 @@ bool RangerAuditSink::Post(const std::vector<std::string>& documents, std::strin
     // The destination refuses these documents: sending them again would be refused again.
     dropped_ += documents.size();
     Log(LogLevel::kWarning, "the Ranger audit store refused a batch of audit events; they are dropped",
-        {{"ranger_service", options_.service_name}, {"status", std::to_string(response.status)},
+        {{"ranger_service", options_.service_name},
+         {"status", std::to_string(response.status)},
          {"events", std::to_string(documents.size())}});
     return true;
   }
@@ -260,8 +262,10 @@ bool RangerAuditSink::Post(const std::vector<std::string>& documents, std::strin
           const auto& result = item.as_object().begin()->value().as_object();
           const int status = static_cast<int>(result.at("status").to_number<int64_t>());
           if (status >= 200 && status < 300) continue;
-          if (Retryable(status)) retry = true;
-          else refused++;
+          if (Retryable(status))
+            retry = true;
+          else
+            refused++;
         }
       }
     } catch (const std::exception& e) {
@@ -379,7 +383,8 @@ void RangerAuditSink::NoteAnswer(bool answered, const std::string& error) {
   const int64_t now = NowMs();
   if (answered) {
     if (!up_) {
-      Log(LogLevel::kInfo, "the Ranger audit store takes audit events again", {{"ranger_service", options_.service_name}});
+      Log(LogLevel::kInfo, "the Ranger audit store takes audit events again",
+          {{"ranger_service", options_.service_name}});
     }
     up_ = true;
     return;
@@ -388,7 +393,9 @@ void RangerAuditSink::NoteAnswer(bool answered, const std::string& error) {
     Log(LogLevel::kWarning,
         options_.spool_dir.empty() ? "the Ranger audit store does not take audit events; they are dropped"
                                    : "the Ranger audit store does not take audit events; they are spooled",
-        {{"ranger_service", options_.service_name}, {"url", LoggableUrl(options_.url)}, {"error", error},
+        {{"ranger_service", options_.service_name},
+         {"url", LoggableUrl(options_.url)},
+         {"error", error},
          {"dropped", std::to_string(dropped_.load())}});
     outage_logged_ms_ = now;
   }

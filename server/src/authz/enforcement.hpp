@@ -173,9 +173,8 @@ class RbacSessionState : public duckdb::ClientContextState {
   // Called by the pre-optimize hook once a plan passed (or needs no check).
   // `prepare_only`: the plan is a PREPARE (DuckDB 2.x prepares a client-side
   // statement by running one), so its ownership changes wait for a later run.
-  void NoteChecked(int64_t snapshot_version, std::vector<PendingOwnership> ownership,
-                   bool prepare_only, std::vector<std::string> accesses = {},
-                   std::vector<ranger::AuditEvent> ranger_events = {});
+  void NoteChecked(int64_t snapshot_version, std::vector<PendingOwnership> ownership, bool prepare_only,
+                   std::vector<std::string> accesses = {}, std::vector<ranger::AuditEvent> ranger_events = {});
 
   // What the plan most recently checked was allowed to do ("SELECT on table
   // t (a, b)", ...), for the audit record Hardcharger writes once it is prepared.

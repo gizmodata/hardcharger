@@ -17,7 +17,8 @@ namespace {
 
 // The resources of the service definition (servicedef-hardcharger.json).
 const std::set<std::string>& KnownResources() {
-  static const std::set<std::string> kResources = {"catalog", "schema", "table", "column", "sequence", "table_function"};
+  static const std::set<std::string> kResources = {"catalog", "schema",   "table",
+                                                   "column",  "sequence", "table_function"};
   return kResources;
 }
 
@@ -165,8 +166,9 @@ class Compiler {
 
     if (const json::array* conditions = Array(in, "conditions"); conditions && !conditions->empty()) {
       policy.unsupported_conditions = true;
-      Warn(policy, "has policy conditions, which this service does not evaluate: it denies as written but never "
-                   "allows");
+      Warn(policy,
+           "has policy conditions, which this service does not evaluate: it denies as written but never "
+           "allows");
     }
     ReadSchedules(policy, in);
 
@@ -221,8 +223,9 @@ class Compiler {
       const auto& schedule = item.as_object();
       if (const json::array* recurrences = Array(schedule, "recurrences"); recurrences && !recurrences->empty()) {
         policy.unsupported_schedule = true;
-        Warn(policy, "has a recurring validity schedule, which this service does not evaluate: it denies as written "
-                     "but never allows");
+        Warn(policy,
+             "has a recurring validity schedule, which this service does not evaluate: it denies as written "
+             "but never allows");
         continue;
       }
       const std::string zone = String(schedule, "timeZone");
@@ -435,13 +438,14 @@ std::shared_ptr<const PolicySet> PolicySet::Build(const Downloads& downloads, co
 
   if (const json::object* tags = Object(policies, "tagPolicies")) {
     if (const json::array* list = Array(*tags, "policies"); list && !list->empty()) {
-      set->warnings_.push_back("Ranger tag-based policies are not enforced by this server: " +
-                               std::to_string(list->size()) + " ignored");
+      set->warnings_.push_back(
+          "Ranger tag-based policies are not enforced by this server: " + std::to_string(list->size()) + " ignored");
     }
   }
   if (const json::object* zones = Object(policies, "securityZones"); zones && !zones->empty()) {
-    set->warnings_.push_back("Ranger security zones are not supported by this server: their policies are ignored, "
-                             "and the service's own policies apply to every resource");
+    set->warnings_.push_back(
+        "Ranger security zones are not supported by this server: their policies are ignored, "
+        "and the service's own policies apply to every resource");
   }
 
   Compiler compiler(validator, std::move(transformers), set->warnings_);

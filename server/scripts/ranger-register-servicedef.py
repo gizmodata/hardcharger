@@ -100,7 +100,7 @@ def create_service(*, admin: RangerAdmin, service_type: str, service_name: str, 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--ranger-url", required=True, help="Ranger Admin's base URL, e.g. https://ranger:6182")
+    parser.add_argument("--ranger-url", required=True, help="Ranger Admin's base URL, e.g. https://ranger.example.com:6182")
     parser.add_argument("--username", default=os.environ.get("RANGER_ADMIN_USER", "admin"),
                         help="a Ranger Admin account allowed to manage service definitions (default: "
                              "$RANGER_ADMIN_USER or admin)")

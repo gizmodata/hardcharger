@@ -94,31 +94,31 @@ struct Options {
   // filters and masks come from its policies; the store keeps users, credentials, tenants,
   // system privileges and SYSTEM ADMIN. Unset: the store decides everything.
   struct Ranger {
-    std::string url;           // rbac_ranger_url
-    std::string service_name;  // rbac_ranger_service_name
-    std::string cluster_name;  // rbac_ranger_cluster_name
-    std::string username;      // rbac_ranger_username
-    std::string password;      // rbac_ranger_password
-    std::string ca_file;       // rbac_ranger_ca_file
-    std::string client_cert_file;  // rbac_ranger_client_cert
-    std::string client_key_file;   // rbac_ranger_client_key
+    std::string url;                                 // rbac_ranger_url
+    std::string service_name;                        // rbac_ranger_service_name
+    std::string cluster_name;                        // rbac_ranger_cluster_name
+    std::string username;                            // rbac_ranger_username
+    std::string password;                            // rbac_ranger_password
+    std::string ca_file;                             // rbac_ranger_ca_file
+    std::string client_cert_file;                    // rbac_ranger_client_cert
+    std::string client_key_file;                     // rbac_ranger_client_key
     std::chrono::milliseconds poll_interval{30000};  // rbac_ranger_poll_interval_ms
     std::chrono::milliseconds timeout{10000};        // rbac_ranger_timeout_ms
     std::string cache_dir;                           // rbac_ranger_cache_dir
     std::chrono::seconds max_policy_age{0};          // rbac_ranger_max_policy_age_seconds
     bool native_roles_as_ranger_roles = false;       // rbac_ranger_native_roles_as_ranger_roles
     // Audit to Ranger's audit store: off when audit_url is empty.
-    std::string audit_url;                           // rbac_ranger_audit_url
-    std::string audit_type = "solr";                 // rbac_ranger_audit_type: solr | elasticsearch
-    std::string audit_username;                      // rbac_ranger_audit_username
-    std::string audit_password;                      // rbac_ranger_audit_password
-    std::string audit_ca_file;                       // rbac_ranger_audit_ca_file
-    std::string audit_client_cert_file;              // rbac_ranger_audit_client_cert
-    std::string audit_client_key_file;               // rbac_ranger_audit_client_key
-    size_t audit_batch_size = 500;                   // rbac_ranger_audit_batch_size
-    std::chrono::milliseconds audit_flush_interval{1000};  // rbac_ranger_audit_flush_ms
-    size_t audit_queue_capacity = 100000;            // rbac_ranger_audit_queue_capacity
-    std::string audit_spool_dir;                     // rbac_ranger_audit_spool_dir
+    std::string audit_url;                                  // rbac_ranger_audit_url
+    std::string audit_type = "solr";                        // rbac_ranger_audit_type: solr | elasticsearch
+    std::string audit_username;                             // rbac_ranger_audit_username
+    std::string audit_password;                             // rbac_ranger_audit_password
+    std::string audit_ca_file;                              // rbac_ranger_audit_ca_file
+    std::string audit_client_cert_file;                     // rbac_ranger_audit_client_cert
+    std::string audit_client_key_file;                      // rbac_ranger_audit_client_key
+    size_t audit_batch_size = 500;                          // rbac_ranger_audit_batch_size
+    std::chrono::milliseconds audit_flush_interval{1000};   // rbac_ranger_audit_flush_ms
+    size_t audit_queue_capacity = 100000;                   // rbac_ranger_audit_queue_capacity
+    std::string audit_spool_dir;                            // rbac_ranger_audit_spool_dir
     uint64_t audit_spool_max_bytes = 256ull * 1024 * 1024;  // rbac_ranger_audit_spool_max_mb
   };
   std::optional<Ranger> ranger;
@@ -409,9 +409,9 @@ class AccessControl {
   StoreHealth store_health() const;
   // How Apache Ranger's policy download is doing; nullopt when Ranger is off.
   struct RangerHealth {
-    bool policies_held = false;       // from Ranger Admin or the disk cache
-    double policy_age_seconds = 0;    // since Ranger Admin last answered (infinity: never)
-    int64_t policy_version = -1;      // of the policies held; -1: none
+    bool policies_held = false;     // from Ranger Admin or the disk cache
+    double policy_age_seconds = 0;  // since Ranger Admin last answered (infinity: never)
+    int64_t policy_version = -1;    // of the policies held; -1: none
   };
   std::optional<RangerHealth> ranger_health() const;
   // The Ranger audit's counters; nullopt when audit to Ranger is off.

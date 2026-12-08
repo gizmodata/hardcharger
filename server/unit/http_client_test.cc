@@ -74,8 +74,8 @@ class LoopbackServer {
 
   static std::string Response(int status, const std::string& reason, const std::string& body,
                               const std::string& extra_headers = "") {
-    return "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Length: " +
-           std::to_string(body.size()) + "\r\nConnection: close\r\n" + extra_headers + "\r\n" + body;
+    return "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\nContent-Length: " + std::to_string(body.size()) +
+           "\r\nConnection: close\r\n" + extra_headers + "\r\n" + body;
   }
 
  private:
@@ -225,8 +225,10 @@ TEST(HttpRequestOptions, KeepsCredentialsToTheirOrigin) {
   LoopbackServer elsewhere([](const std::string&) { return LoopbackServer::Response(200, "OK", "there"); });
   const std::string away = elsewhere.url("/landing");
   LoopbackServer origin([&](const std::string& request) -> std::optional<std::string> {
-    if (request.starts_with("GET /away ")) return LoopbackServer::Response(302, "Found", "", "Location: " + away + "\r\n");
-    if (request.starts_with("GET /here ")) return LoopbackServer::Response(307, "Temporary Redirect", "", "Location: /final\r\n");
+    if (request.starts_with("GET /away "))
+      return LoopbackServer::Response(302, "Found", "", "Location: " + away + "\r\n");
+    if (request.starts_with("GET /here "))
+      return LoopbackServer::Response(307, "Temporary Redirect", "", "Location: /final\r\n");
     return LoopbackServer::Response(200, "OK", "final");
   });
   hardcharger::HttpRequestOptions options;

@@ -2,66 +2,66 @@
 
 #include <algorithm>
 #include <chrono>
-#include <map>
 #include <duckdb/catalog/catalog.hpp>
-#include <duckdb/parser/constraints/check_constraint.hpp>
-#include <duckdb/catalog/catalog_entry_retriever.hpp>
-#include <duckdb/catalog/dependency_manager.hpp>
-#include <duckdb/catalog/catalog_search_path.hpp>
+#include <duckdb/catalog/catalog_entry/index_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
+#include <duckdb/catalog/catalog_entry/sequence_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp>
+#include <duckdb/catalog/catalog_entry_retriever.hpp>
+#include <duckdb/catalog/catalog_search_path.hpp>
+#include <duckdb/catalog/dependency_manager.hpp>
 #include <duckdb/execution/expression_executor.hpp>
-#include <duckdb/function/scalar/sequence_utils.hpp>
 #include <duckdb/execution/operator/helper/physical_set.hpp>
+#include <duckdb/function/scalar/sequence_utils.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/main/database_manager.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
 #include <duckdb/optimizer/optimizer_extension.hpp>
-#include <duckdb/catalog/catalog_entry/index_catalog_entry.hpp>
-#include <duckdb/catalog/catalog_entry/sequence_catalog_entry.hpp>
-#include <duckdb/parser/parsed_data/comment_on_column_info.hpp>
+#include <duckdb/parser/constraints/check_constraint.hpp>
 #include <duckdb/parser/expression/constant_expression.hpp>
 #include <duckdb/parser/expression/function_expression.hpp>
 #include <duckdb/parser/parsed_data/alter_info.hpp>
 #include <duckdb/parser/parsed_data/alter_table_info.hpp>
-#include <duckdb/parser/parsed_expression_iterator.hpp>
+#include <duckdb/parser/parsed_data/comment_on_column_info.hpp>
 #include <duckdb/parser/parsed_data/create_info.hpp>
 #include <duckdb/parser/parsed_data/create_table_info.hpp>
+#include <duckdb/parser/parsed_data/create_trigger_info.hpp>
+#include <duckdb/parser/parsed_data/create_type_info.hpp>
 #include <duckdb/parser/parsed_data/create_view_info.hpp>
 #include <duckdb/parser/parsed_data/drop_info.hpp>
+#include <duckdb/parser/parsed_data/extra_drop_info.hpp>
+#include <duckdb/parser/parsed_expression_iterator.hpp>
 #include <duckdb/parser/qualified_name.hpp>
 #include <duckdb/parser/statement/select_statement.hpp>
+#include <duckdb/parser/tableref/basetableref.hpp>
 #include <duckdb/planner/binder.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
 #include <duckdb/planner/operator/logical_alter.hpp>
+#include <duckdb/planner/operator/logical_copy_to_file.hpp>
 #include <duckdb/planner/operator/logical_create.hpp>
 #include <duckdb/planner/operator/logical_create_index.hpp>
 #include <duckdb/planner/operator/logical_create_table.hpp>
-#include <duckdb/parser/parsed_data/create_trigger_info.hpp>
-#include <duckdb/parser/parsed_data/create_type_info.hpp>
-#include <duckdb/parser/parsed_data/extra_drop_info.hpp>
-#include <duckdb/parser/tableref/basetableref.hpp>
-#include <duckdb/planner/operator/logical_materialized_cte.hpp>
-#include <duckdb/planner/operator/logical_trigger.hpp>
 #include <duckdb/planner/operator/logical_delete.hpp>
 #include <duckdb/planner/operator/logical_drop.hpp>
+#include <duckdb/planner/operator/logical_export.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/operator/logical_insert.hpp>
+#include <duckdb/planner/operator/logical_materialized_cte.hpp>
 #include <duckdb/planner/operator/logical_merge_into.hpp>
 #include <duckdb/planner/operator/logical_reset.hpp>
-#include <duckdb/planner/operator/logical_copy_to_file.hpp>
-#include <duckdb/planner/operator/logical_export.hpp>
 #include <duckdb/planner/operator/logical_set.hpp>
+#include <duckdb/planner/operator/logical_trigger.hpp>
 #include <duckdb/planner/operator/logical_update.hpp>
 #include <duckdb/planner/operator/logical_vacuum.hpp>
 #include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
 #include <duckdb/planner/planner_extension.hpp>
 #include <functional>
+#include <map>
 #include <set>
 #include <unordered_set>
 
@@ -3109,8 +3109,8 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
   CollectRename(context, *plan, ownership);
   auto accesses = checker.TakeAccesses();
   accesses.insert(accesses.end(), exemptions.begin(), exemptions.end());
-  state->NoteChecked(snapshot->version(), std::move(ownership),
-                     plan->type == OpType::LOGICAL_PREPARE, std::move(accesses), checker.TakeRangerEvents());
+  state->NoteChecked(snapshot->version(), std::move(ownership), plan->type == OpType::LOGICAL_PREPARE,
+                     std::move(accesses), checker.TakeRangerEvents());
 }
 
 // Check every statement as soon as it is bound. DuckDB prepares a statement with
@@ -3206,10 +3206,8 @@ RbacSessionState::BypassScope::~BypassScope() {
   if (state_) --state_->bypass_depth_;
 }
 
-void RbacSessionState::NoteChecked(int64_t snapshot_version,
-                                   std::vector<PendingOwnership> ownership, bool prepare_only,
-                                   std::vector<std::string> accesses,
-                                   std::vector<ranger::AuditEvent> ranger_events) {
+void RbacSessionState::NoteChecked(int64_t snapshot_version, std::vector<PendingOwnership> ownership, bool prepare_only,
+                                   std::vector<std::string> accesses, std::vector<ranger::AuditEvent> ranger_events) {
   MutexLock lock(mutex_);
   last_accesses_ = std::move(accesses);
   // Appended: one request may run several statements, each checked here before it runs.

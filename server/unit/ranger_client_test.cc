@@ -53,14 +53,17 @@ struct FakeAdmin {
         if (policy_status != 200) return HttpResponse{policy_status, {}, {}, {}};
         const std::string known = "lastKnownVersion=" + std::to_string(policy_version) + "&";
         if (url.find(known) != std::string::npos) return HttpResponse{304, {}, {}, {}};
-        return HttpResponse{200, policy_body_override.empty() ? PolicyDocument(policy_version) : policy_body_override,
-                            {}, {}};
+        return HttpResponse{
+            200, policy_body_override.empty() ? PolicyDocument(policy_version) : policy_body_override, {}, {}};
       }
       if (url.find("/roles/") != std::string::npos) {
         if (roles_status != 200) return HttpResponse{roles_status, {}, {}, {}};
         if (url.find("lastKnownRoleVersion=2&") != std::string::npos) return HttpResponse{304, {}, {}, {}};
-        return HttpResponse{200, R"({"serviceName": "hc", "roleVersion": 2, "rangerRoles": [
-                                      {"name": "analyst", "users": [{"name": "alice"}]}]})", {}, {}};
+        return HttpResponse{200,
+                            R"({"serviceName": "hc", "roleVersion": 2, "rangerRoles": [
+                                      {"name": "analyst", "users": [{"name": "alice"}]}]})",
+                            {},
+                            {}};
       }
       if (users_status != 200) return HttpResponse{users_status, {}, {}, {}};
       if (url.find("lastKnownUserStoreVersion=5&") != std::string::npos) return HttpResponse{304, {}, {}, {}};
@@ -132,9 +135,9 @@ TEST(RangerClient, DownloadsPoliciesRolesAndUsersFromTheSecureEndpoints) {
       << admin.url(0);
   EXPECT_EQ(admin.url(1).rfind("https://ranger.test:6182/service/roles/secure/download/hc?lastKnownRoleVersion=-1&", 0),
             0u);
-  EXPECT_EQ(admin.url(2).rfind(
-                "https://ranger.test:6182/service/xusers/secure/download/hc?lastKnownUserStoreVersion=-1&", 0),
-            0u);
+  EXPECT_EQ(
+      admin.url(2).rfind("https://ranger.test:6182/service/xusers/secure/download/hc?lastKnownUserStoreVersion=-1&", 0),
+      0u);
   ASSERT_EQ(admin.options[0].headers.size(), 1u);
   EXPECT_EQ(admin.options[0].headers[0].first, "Authorization");
   EXPECT_EQ(admin.options[0].headers[0].second, hardcharger::BasicAuthorization("hardcharger", "secret"));

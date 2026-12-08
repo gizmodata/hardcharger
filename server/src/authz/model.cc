@@ -194,19 +194,19 @@ std::shared_ptr<const Snapshot> Snapshot::WithOwner(int64_t version, const Objec
     if (OwnerKey(o.type, o.object) != key) owners.push_back(o);
   }
   if (owner) owners.push_back(*owner);
-  auto snapshot = std::make_shared<Snapshot>(version, users_, roles_, memberships_, grants_, std::move(owners),
-                                             system_privileges_, row_policies_, masking_policies_, mask_bindings_,
-                                             tenants_, principal_tenants_, catalog_tenants_, group_mappings_,
-                                             scoped_tokens_, system_admins_, password_resets_);
+  auto snapshot =
+      std::make_shared<Snapshot>(version, users_, roles_, memberships_, grants_, std::move(owners), system_privileges_,
+                                 row_policies_, masking_policies_, mask_bindings_, tenants_, principal_tenants_,
+                                 catalog_tenants_, group_mappings_, scoped_tokens_, system_admins_, password_resets_);
   snapshot->ranger_ = ranger_;
   return snapshot;
 }
 
 std::shared_ptr<const Snapshot> Snapshot::WithRanger(std::shared_ptr<const RangerMode> mode) const {
-  auto snapshot = std::make_shared<Snapshot>(version_, users_, roles_, memberships_, grants_, owners_,
-                                             system_privileges_, row_policies_, masking_policies_, mask_bindings_,
-                                             tenants_, principal_tenants_, catalog_tenants_, group_mappings_,
-                                             scoped_tokens_, system_admins_, password_resets_);
+  auto snapshot =
+      std::make_shared<Snapshot>(version_, users_, roles_, memberships_, grants_, owners_, system_privileges_,
+                                 row_policies_, masking_policies_, mask_bindings_, tenants_, principal_tenants_,
+                                 catalog_tenants_, group_mappings_, scoped_tokens_, system_admins_, password_resets_);
   snapshot->ranger_ = std::move(mode);
   return snapshot;
 }
@@ -810,8 +810,7 @@ std::optional<std::vector<PathArgument>> Snapshot::TableFunctionPathArguments(co
     if (RolesOf(principal).empty()) return std::nullopt;
     ObjectPath function;
     function.object_name = name;
-    if (!RangerCheck(principal, AccessRequest{function, ObjectType::kTableFunction, Privilege::kExecute, {}})
-             .allowed) {
+    if (!RangerCheck(principal, AccessRequest{function, ObjectType::kTableFunction, Privilege::kExecute, {}}).allowed) {
       return std::nullopt;
     }
     granted = true;
@@ -1172,9 +1171,7 @@ const MaskingPolicyRecord* RangerRecords::Mask(const std::string& key, const Mas
   return slot.get();
 }
 
-namespace {
-
-}  // namespace
+namespace {}  // namespace
 
 std::vector<const RowPolicyRecord*> Snapshot::GoverningRowPolicies(const Principal& principal,
                                                                    const ObjectPath& table) const {
@@ -1193,7 +1190,10 @@ std::vector<const RowPolicyRecord*> Snapshot::ApplicableRowPolicies(const Princi
     if (!shown || shown->none) return {};
     const std::string item = shown->unusable ? "unusable" : std::to_string(shown->item);
     RowPolicyRecord record{"ranger:" + std::to_string(shown->policy->id) + ":" + item,
-                           ranger::PolicyLabel(*shown->policy), table, true, {},
+                           ranger::PolicyLabel(*shown->policy),
+                           table,
+                           true,
+                           {},
                            shown->unusable ? std::string("false") : shown->expression};
     return {ranger_->records->RowPolicy(record.id + "\x1f" + ObjectKey(table), record)};
   }
@@ -1242,9 +1242,9 @@ std::vector<std::pair<std::string, const MaskingPolicyRecord*>> Snapshot::Applic
   if (ranger_) {
     // Without the table's columns: those its mask policies name by value.
     const auto mapped = ranger::MapRequest(table, ObjectType::kTable, Privilege::kSelect);
-    return ApplicableMasks(principal, table,
-                           ranger_->evaluator->NamedMaskColumns(mapped.resource, RangerSubjectOf(*this, *ranger_,
-                                                                                                 principal).user));
+    return ApplicableMasks(
+        principal, table,
+        ranger_->evaluator->NamedMaskColumns(mapped.resource, RangerSubjectOf(*this, *ranger_, principal).user));
   }
   std::vector<std::pair<std::string, const MaskingPolicyRecord*>> found;
   const std::string key = ObjectKey(table);
