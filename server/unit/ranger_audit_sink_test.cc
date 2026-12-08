@@ -204,8 +204,10 @@ TEST(RangerAuditSink, SpoolsWhatAnOutageDidNotTakeAndSendsItFirst) {
   EXPECT_EQ(sink->stats().spooled, 3u);
   const auto file = RangerAuditSink::SpoolFile(dir.path(), "hc");
   ASSERT_TRUE(std::filesystem::exists(file));
+#ifndef _WIN32  // Windows has no mode bits: the data directory's ACL guards the spool there
   EXPECT_EQ(std::filesystem::status(file).permissions() & std::filesystem::perms::all,
             std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+#endif
 
   // A restart while it is down: the spool is still there, and counted.
   sink->Stop();
