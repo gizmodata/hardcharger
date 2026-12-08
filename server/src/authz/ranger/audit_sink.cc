@@ -372,7 +372,7 @@ bool RangerAuditSink::SendSpool(std::string& error) {
     if (!out) throw std::runtime_error("cannot write " + temporary);
     std::filesystem::rename(temporary, file);
     spool_bytes_ = bytes;
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     // The whole spool stays: what was sent is sent again later, and stored once (ids).
     std::filesystem::remove(temporary, ignored);
   }
