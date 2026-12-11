@@ -22,6 +22,7 @@
 #include "authz/model.hpp"
 #include "authz/opa.hpp"
 #include "authz/password.hpp"
+#include "authz/ranger/client.hpp"
 #include "authz/store.hpp"
 #include "thread_annotations.hpp"
 
@@ -131,6 +132,17 @@ class RbacEngine {
     bool record_sign_ins = false;
     // What CREATE USER and ALTER USER ... WITH PASSWORD accept.
     PasswordPolicy password_policy;
+    // Apache Ranger decides data access (rbac_ranger_url): when set, its policies replace the
+    // store's grants, row policies and masks, and statements that would change those here are
+    // refused. Unset: the store decides, as without Ranger.
+    struct Ranger {
+      ranger::ClientOptions client;  // its validator is the engine's (policy SQL as here)
+      // rbac_ranger_max_policy_age_seconds: how long store users are served from the last
+      // policies while Ranger Admin does not answer (0: for as long as it takes).
+      std::chrono::seconds max_policy_age{0};
+      bool native_roles_as_ranger_roles = false;
+    };
+    std::optional<Ranger> ranger;
   };
 
   static arrow::Result<std::shared_ptr<RbacEngine>> Create(const Options& options);
@@ -147,6 +159,9 @@ class RbacEngine {
 
   // The external policy service, or null.
   const PolicyService* policy_service() const { return policy_service_.get(); }
+
+  // Ranger mode: the client downloading its policies, or null when the store decides.
+  const ranger::RangerPolicyClient* ranger_client() const { return ranger_client_.get(); }
 
   // The snapshot every check reads. Never null.
   std::shared_ptr<const Snapshot> snapshot() const;
@@ -253,6 +268,8 @@ class RbacEngine {
   arrow::Status WriteOwner(const ObjectPath& object, ObjectType type, const OwnerRecord* record);
   // Notes whether a poll of the store answered; logs an outage (rate-limited) and its end.
   void NoteStoreAnswer(const arrow::Status& status);
+  // Ranger mode: a new policy set from the client; republishes the snapshot with it.
+  void AdoptRangerPolicies(std::shared_ptr<const ranger::PolicySet> set);
 
   Options options_;
   std::string dummy_hash_;  // verified against for unknown users (equal timing)
@@ -260,6 +277,10 @@ class RbacEngine {
   std::unique_ptr<PolicyService> policy_service_;
   mutable Mutex snapshot_mutex_;
   std::shared_ptr<const Snapshot> snapshot_ HC_GUARDED_BY(snapshot_mutex_);
+  // Ranger mode: the policies every published snapshot carries (null: the store decides).
+  std::shared_ptr<const RangerMode> ranger_mode_ HC_GUARDED_BY(snapshot_mutex_);
+  int64_t ranger_generation_ HC_GUARDED_BY(snapshot_mutex_) = 0;
+  std::unique_ptr<ranger::RangerPolicyClient> ranger_client_;
   Mutex listener_mutex_;
   SnapshotListener listener_ HC_GUARDED_BY(listener_mutex_);
 

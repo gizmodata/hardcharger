@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "authz/engine.hpp"
+#include "authz/ranger/audit_event.hpp"
 #include "thread_annotations.hpp"
 
 namespace hardcharger::authz {
@@ -172,12 +173,21 @@ class RbacSessionState : public duckdb::ClientContextState {
   // Called by the pre-optimize hook once a plan passed (or needs no check).
   // `prepare_only`: the plan is a PREPARE (DuckDB 2.x prepares a client-side
   // statement by running one), so its ownership changes wait for a later run.
-  void NoteChecked(int64_t snapshot_version, std::vector<PendingOwnership> ownership,
-                   bool prepare_only, std::vector<std::string> accesses = {});
+  void NoteChecked(int64_t snapshot_version, std::vector<PendingOwnership> ownership, bool prepare_only,
+                   std::vector<std::string> accesses = {}, std::vector<ranger::AuditEvent> ranger_events = {});
 
   // What the plan most recently checked was allowed to do ("SELECT on table
   // t (a, b)", ...), for the audit record Hardcharger writes once it is prepared.
   std::vector<std::string> TakeAccesses();
+
+  // Ranger mode: the access decisions of the plan most recently checked (allowed), and the
+  // refusal of a statement being refused, for the Ranger audit (the session fills in who and
+  // what statement). A refusal is noted before the check throws: nothing else reaches the
+  // session's audit from there. Each Take empties its list; NoteChecked drops a refusal left
+  // from a check whose error was handled.
+  void NoteRangerDenial(ranger::AuditEvent event);
+  std::vector<ranger::AuditEvent> TakeRangerEvents();
+  std::vector<ranger::AuditEvent> TakeRangerDenials();
 
   // Ownership changes of the statement most recently prepared without being
   // run (a client-side prepared statement). Hardcharger takes them right after
@@ -236,6 +246,8 @@ class RbacSessionState : public duckdb::ClientContextState {
   bool planned_prepare_only_ HC_GUARDED_BY(mutex_) = false;
   std::vector<PendingOwnership> prepared_ownership_ HC_GUARDED_BY(mutex_);
   std::vector<std::string> last_accesses_ HC_GUARDED_BY(mutex_);
+  std::vector<ranger::AuditEvent> last_ranger_events_ HC_GUARDED_BY(mutex_);
+  std::vector<ranger::AuditEvent> ranger_denials_ HC_GUARDED_BY(mutex_);
   std::vector<PendingOwnership> pending_ownership_ HC_GUARDED_BY(mutex_);
   // Owners recorded for the statement now running, before it ran (undone if it fails).
   std::vector<RecordedOwnership> recorded_ownership_ HC_GUARDED_BY(mutex_);

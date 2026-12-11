@@ -100,21 +100,18 @@ std::vector<std::string> SplitList(const std::string& value) {
 const std::vector<Option>& Options() {
   static const std::vector<Option> options = {
       // Listener
-      {"host", Kind::kString, "address to listen on",
-       TEXT(host)},
+      {"host", Kind::kString, "address to listen on", TEXT(host)},
       {"port", Kind::kInt, "port to listen on", NUMBER(port)},
-      {"health_port", Kind::kInt,
-       "plaintext port serving only /health (0: none)", NUMBER(health_port)},
-      {"max_header_bytes", Kind::kInt,
-       "largest request header block accepted, in bytes (0: 16384)", NUMBER(max_header_bytes)},
+      {"health_port", Kind::kInt, "plaintext port serving only /health (0: none)", NUMBER(health_port)},
+      {"max_header_bytes", Kind::kInt, "largest request header block accepted, in bytes (0: 16384)",
+       NUMBER(max_header_bytes)},
       {"max_result_partitions", Kind::kInt,
        "most partitions a result is split into for a client that reads them at once (1: never split)",
        NUMBER(max_result_partitions)},
       {"max_ingest_message_bytes", Kind::kInt,
        "most wire bytes per Arrow ingest message and expanded buffer bytes per batch (default: 64 MiB)",
        NUMBER(max_ingest_message_bytes)},
-      {"web_ui", Kind::kBool,
-       "serve the web UI at /ui on this port (a build that embeds it)", FLAG(web_ui)},
+      {"web_ui", Kind::kBool, "serve the web UI at /ui on this port (a build that embeds it)", FLAG(web_ui)},
       {"web_ui_remote_servers", Kind::kBool,
        "let the web UI connect to other Hardcharger servers through this one (its Add server); "
        "off: the UI works with this server alone",
@@ -134,12 +131,9 @@ const std::vector<Option>& Options() {
        "environment variable)",
        TEXT(trusted_proxy_secret)},
       // TLS
-      {"tls_cert", Kind::kString, "TLS certificate chain (PEM)",
-       TEXT(tls_cert)},
-      {"tls_key", Kind::kString, "TLS private key (PEM)",
-       TEXT(tls_key)},
-      {"mtls_ca_cert", Kind::kString, "CA (PEM) client certificates must chain to",
-       TEXT(mtls_ca_cert)},
+      {"tls_cert", Kind::kString, "TLS certificate chain (PEM)", TEXT(tls_cert)},
+      {"tls_key", Kind::kString, "TLS private key (PEM)", TEXT(tls_key)},
+      {"mtls_ca_cert", Kind::kString, "CA (PEM) client certificates must chain to", TEXT(mtls_ca_cert)},
       {"mtls_require_client_cert", Kind::kBool,
        "refuse connections without a client certificate (false: they sign in another way)",
        FLAG(mtls_require_client_cert)},
@@ -155,26 +149,20 @@ const std::vector<Option>& Options() {
       {"mtls_identity_source", Kind::kString,
        "where certificate sign-in takes the identity from: san_email, san_uri or subject_cn",
        TEXT(mtls_identity_source)},
-      {"mtls_admin_identities", Kind::kList,
-       "client certificate identities that sign in as the administrator",
+      {"mtls_admin_identities", Kind::kList, "client certificate identities that sign in as the administrator",
        LIST(mtls_admin_identities)},
       {"mtls_require_identity_match", Kind::kBool,
        "a password or token sign-in over a client certificate must be for its identity",
        FLAG(mtls_require_identity_match)},
       // Database
       {"database", Kind::kString, "DuckDB database file, or :memory:", TEXT(database)},
-      {"read_only", Kind::kBool,
-       "open the database read-only", FLAG(read_only)},
-      {"memory_limit", Kind::kString, "DuckDB memory_limit, e.g. 8GB",
-       TEXT(memory_limit)},
-      {"storage_version", Kind::kString,
-       "DuckDB storage version for new databases", TEXT(storage_version)},
-      {"allow_unsigned_extensions", Kind::kBool,
-       "let DuckDB load unsigned extensions", FLAG(allow_unsigned_extensions)},
-      {"init_sql_commands", Kind::kString,
-       "SQL run at startup (before the file)", TEXT(init_sql_commands)},
-      {"init_sql_commands_file", Kind::kString, "SQL file run at startup",
-       TEXT(init_sql_commands_file)},
+      {"read_only", Kind::kBool, "open the database read-only", FLAG(read_only)},
+      {"memory_limit", Kind::kString, "DuckDB memory_limit, e.g. 8GB", TEXT(memory_limit)},
+      {"storage_version", Kind::kString, "DuckDB storage version for new databases", TEXT(storage_version)},
+      {"allow_unsigned_extensions", Kind::kBool, "let DuckDB load unsigned extensions",
+       FLAG(allow_unsigned_extensions)},
+      {"init_sql_commands", Kind::kString, "SQL run at startup (before the file)", TEXT(init_sql_commands)},
+      {"init_sql_commands_file", Kind::kString, "SQL file run at startup", TEXT(init_sql_commands_file)},
       {"default_catalog", Kind::kString,
        "the catalog every new session starts in, unless the client's session options name one "
        "(checked after the init SQL: the server refuses to start if it isn't attached). Unset, "
@@ -187,33 +175,26 @@ const std::vector<Option>& Options() {
        "database's catalog), unless the client's session options name one; the server refuses "
        "to start if it doesn't exist",
        TEXT(default_schema)},
-      {"result_batch_rows", Kind::kInt, "most rows per Arrow batch in a result",
-       NUMBER(result_batch_rows)},
+      {"result_batch_rows", Kind::kInt, "most rows per Arrow batch in a result", NUMBER(result_batch_rows)},
       // Authentication
       {"admin_username", Kind::kString, "the administrator's user name", TEXT(admin_username)},
-      {"admin_password", Kind::kString,
-       "the administrator's password (prefer the environment variable)", TEXT(admin_password)},
-      {"secret_key", Kind::kString,
-       "key that signs access tokens; share it across replicas", TEXT(secret_key)},
-      {"token_lifetime_seconds", Kind::kInt, "access token lifetime",
-       NUMBER(token_lifetime_seconds)},
-      {"allow_cross_instance_tokens", Kind::kBool,
-       "accept tokens issued by other replicas", FLAG(allow_cross_instance_tokens)},
-      {"token_signature_verify_cert_path", Kind::kString,
-       "PEM key or certificate that verifies sign-in tokens", TEXT(token_signature_verify_cert_path)},
+      {"admin_password", Kind::kString, "the administrator's password (prefer the environment variable)",
+       TEXT(admin_password)},
+      {"secret_key", Kind::kString, "key that signs access tokens; share it across replicas", TEXT(secret_key)},
+      {"token_lifetime_seconds", Kind::kInt, "access token lifetime", NUMBER(token_lifetime_seconds)},
+      {"allow_cross_instance_tokens", Kind::kBool, "accept tokens issued by other replicas",
+       FLAG(allow_cross_instance_tokens)},
+      {"token_signature_verify_cert_path", Kind::kString, "PEM key or certificate that verifies sign-in tokens",
+       TEXT(token_signature_verify_cert_path)},
       {"token_allowed_issuer", Kind::kString, "required issuer of sign-in tokens", TEXT(token_allowed_issuer)},
-      {"token_allowed_audience", Kind::kString,
-       "required audience of sign-in tokens", TEXT(token_allowed_audience)},
-      {"token_default_role", Kind::kString,
-       "role for sign-in tokens without one", TEXT(token_default_role)},
-      {"token_groups_claim", Kind::kString,
-       "sign-in token claim listing the user's identity-provider groups",
+      {"token_allowed_audience", Kind::kString, "required audience of sign-in tokens", TEXT(token_allowed_audience)},
+      {"token_default_role", Kind::kString, "role for sign-in tokens without one", TEXT(token_default_role)},
+      {"token_groups_claim", Kind::kString, "sign-in token claim listing the user's identity-provider groups",
        TEXT(token_groups_claim)},
-      {"token_authorized_emails", Kind::kList,
-       "users a sign-in token may name (globs, case-insensitive; *: anyone)",
+      {"token_authorized_emails", Kind::kList, "users a sign-in token may name (globs, case-insensitive; *: anyone)",
        LIST(token_authorized_emails)},
-      {"token_jwks_uri", Kind::kString,
-       "JWKS of the identity provider whose ID tokens sign users in", TEXT(token_jwks_uri)},
+      {"token_jwks_uri", Kind::kString, "JWKS of the identity provider whose ID tokens sign users in",
+       TEXT(token_jwks_uri)},
       {"token_auto_provision_users", Kind::kBool,
        "under access control, a verified sign-in token from token_auto_provision_issuer whose "
        "user the store lacks creates it on first sign-in (no password, no grants; the token's "
@@ -225,25 +206,21 @@ const std::vector<Option>& Options() {
        "(default: token_allowed_issuer)",
        TEXT(token_auto_provision_issuer)},
       // Browser sign-in
-      {"oauth_client_id", Kind::kString,
-       "OAuth client id; set, browser sign-in is offered (Chargewire oauth_browser)",
+      {"oauth_client_id", Kind::kString, "OAuth client id; set, browser sign-in is offered (Chargewire oauth_browser)",
        TEXT(oauth_client_id)},
       {"oauth_client_secret", Kind::kString, "OAuth client secret (prefer the environment variable)",
        TEXT(oauth_client_secret)},
-      {"oauth_scopes", Kind::kString, "OAuth scopes requested",
-       TEXT(oauth_scopes)},
+      {"oauth_scopes", Kind::kString, "OAuth scopes requested", TEXT(oauth_scopes)},
       {"oauth_base_url", Kind::kString,
-       "the server's public URL, for the redirect URI (default http(s)://localhost:<port>)",
-       TEXT(oauth_base_url)},
+       "the server's public URL, for the redirect URI (default http(s)://localhost:<port>)", TEXT(oauth_base_url)},
       {"oauth_redirect_uri", Kind::kString,
        "redirect URI registered with the provider (default <base url>/chargewire/v1/auth/oauth/callback)",
        TEXT(oauth_redirect_uri)},
-      {"oauth_instance_id", Kind::kString,
-       "prefix of the OAuth state, for a shared callback proxy", TEXT(oauth_instance_id)},
-      {"oauth_provider_name", Kind::kString,
-       "the identity provider's name for people (\"Sign in with <name>\")", TEXT(oauth_provider_name)},
-      {"oauth_max_flows", Kind::kInt, "browser sign-ins in progress at once",
-       NUMBER(oauth_max_flows)},
+      {"oauth_instance_id", Kind::kString, "prefix of the OAuth state, for a shared callback proxy",
+       TEXT(oauth_instance_id)},
+      {"oauth_provider_name", Kind::kString, "the identity provider's name for people (\"Sign in with <name>\")",
+       TEXT(oauth_provider_name)},
+      {"oauth_max_flows", Kind::kInt, "browser sign-ins in progress at once", NUMBER(oauth_max_flows)},
       // Failed password sign-ins
       {"login_lockout_threshold", Kind::kInt,
        "failed password sign-ins of one user from one client address that lock that pair for "
@@ -262,8 +239,8 @@ const std::vector<Option>& Options() {
        "failed sign-ins from one client address (any users) after which its attempts are spaced by a "
        "growing delay. 0: no per-address delay",
        NUMBER(login_address_backoff_after)},
-      {"login_backoff_base_seconds", Kind::kInt,
-       "the first delay; each further failure doubles it", NUMBER(login_backoff_base_seconds)},
+      {"login_backoff_base_seconds", Kind::kInt, "the first delay; each further failure doubles it",
+       NUMBER(login_backoff_base_seconds)},
       {"login_backoff_max_seconds", Kind::kInt, "the longest delay (0: no delays at all)",
        NUMBER(login_backoff_max_seconds)},
       {"login_known_address_days", Kind::kInt,
@@ -287,8 +264,7 @@ const std::vector<Option>& Options() {
        "stops signing in; an administrator then sets a new one (0: no limit)",
        NUMBER(password_temporary_max_age_hours)},
       // Sessions
-      {"max_sessions", Kind::kInt,
-       "most non-admin sessions at once (0: unlimited)", NUMBER(max_sessions)},
+      {"max_sessions", Kind::kInt, "most non-admin sessions at once (0: unlimited)", NUMBER(max_sessions)},
       {"session_idle_timeout", Kind::kInt,
        "a session is evicted within 5 s after this many seconds since its last response ended (0: never), "
        "unless an ingest of it is in progress, a result of it is being read, a request is "
@@ -328,8 +304,7 @@ const std::vector<Option>& Options() {
        "duckdb_format_sql), for administrators only: their time grows exponentially with the brackets their "
        "input leaves open, and nothing interrupts them. Off (the default), they are refused to everyone",
        FLAG(enable_sql_auto_complete)},
-      {"print_queries", Kind::kBool,
-       "log every statement", FLAG(print_queries)},
+      {"print_queries", Kind::kBool, "log every statement", FLAG(print_queries)},
       {"rbac_store_uri", Kind::kString,
        "turn on role-based access control, with users, roles and grants kept in "
        "this PostgreSQL database (postgresql://user:password@host/db or 'host=... dbname=...'), "
@@ -341,8 +316,8 @@ const std::vector<Option>& Options() {
        "also ask this Open Policy Agent decision URL about every store user's "
        "session and statement; only {\"result\": true} lets them run",
        TEXT(rbac_opa_url)},
-      {"rbac_opa_timeout_ms", Kind::kInt,
-       "how long to wait for the policy service (no answer refuses)", NUMBER(rbac_opa_timeout_ms)},
+      {"rbac_opa_timeout_ms", Kind::kInt, "how long to wait for the policy service (no answer refuses)",
+       NUMBER(rbac_opa_timeout_ms)},
       {"rbac_store_timeout_seconds", Kind::kInt,
        "the longest one access-control store round trip may take, from 1 to 300: a store that does "
        "not answer in time fails the statement that needed it (access control store unavailable: "
@@ -365,32 +340,107 @@ const std::vector<Option>& Options() {
        "key that seals access-control audit records into a tamper-evident chain "
        "(HMAC-SHA256; unset: SHA-256); --verify-audit-log FILE checks a JSON log",
        TEXT(audit_chain_key)},
-      {"max_concurrent_statements", Kind::kInt,
-       "statements that run at once; more wait in a queue (0: no queue)",
+      // Apache Ranger (opt-in): unset, the native store decides everything.
+      {"rbac_ranger_url", Kind::kString,
+       "let Apache Ranger decide data access: the Ranger Admin URL (https://ranger.example.com:6182) whose policies "
+       "for "
+       "rbac_ranger_service_name (both required) grant and deny object and column access and supply row filters "
+       "and masks. The store keeps users, credentials, tenants, system privileges and SYSTEM ADMIN; object GRANT "
+       "and REVOKE, and row and masking policy DDL, are refused. Needs rbac_store_uri. Unset: the native store "
+       "decides everything",
+       TEXT(rbac_ranger_url)},
+      {"rbac_ranger_service_name", Kind::kString,
+       "the Ranger service (of the hardcharger service type) whose policies apply", TEXT(rbac_ranger_service_name)},
+      {"rbac_ranger_cluster_name", Kind::kString,
+       "the cluster name sent to Ranger Admin and put in audit events (Ranger's cluster_name)",
+       TEXT(rbac_ranger_cluster_name)},
+      {"rbac_ranger_username", Kind::kString,
+       "user for HTTP Basic authentication to Ranger Admin (with rbac_ranger_password)", TEXT(rbac_ranger_username)},
+      {"rbac_ranger_password", Kind::kString, "password for rbac_ranger_username (prefer the environment variable)",
+       TEXT(rbac_ranger_password)},
+      {"rbac_ranger_ca_file", Kind::kString,
+       "PEM CA bundle that verifies Ranger Admin's certificate (default: the system's)", TEXT(rbac_ranger_ca_file)},
+      {"rbac_ranger_client_cert", Kind::kString,
+       "PEM client certificate presented to Ranger Admin (mutual TLS, with rbac_ranger_client_key)",
+       TEXT(rbac_ranger_client_cert)},
+      {"rbac_ranger_client_key", Kind::kString, "PEM private key of rbac_ranger_client_cert",
+       TEXT(rbac_ranger_client_key)},
+      {"rbac_ranger_poll_interval_ms", Kind::kInt,
+       "how often to ask Ranger Admin for changed policies, roles and user groups, from 100 ms: a change takes "
+       "effect within one interval",
+       NUMBER(rbac_ranger_poll_interval_ms)},
+      {"rbac_ranger_timeout_ms", Kind::kInt,
+       "the longest one request to Ranger Admin or to the Ranger audit store may take (0: 10000)",
+       NUMBER(rbac_ranger_timeout_ms)},
+      {"rbac_ranger_cache_dir", Kind::kString,
+       "directory keeping the last policies Ranger Admin gave (owner-only), so a restart while it is down "
+       "still enforces them. Empty: no cache, and store users are refused until Ranger Admin answers",
+       TEXT(rbac_ranger_cache_dir)},
+      {"rbac_ranger_max_policy_age_seconds", Kind::kInt,
+       "while Ranger Admin does not answer, statements go on with the last policies it gave; past this many "
+       "seconds every principal but the administrator is refused until it answers again (fail closed). "
+       "0: no limit",
+       NUMBER(rbac_ranger_max_policy_age_seconds)},
+      {"rbac_ranger_native_roles_as_ranger_roles", Kind::kBool,
+       "also match a user's native roles (granted in the store) against the roles Ranger policies name, "
+       "as if they were Ranger roles; helps a migration from native grants",
+       FLAG(rbac_ranger_native_roles_as_ranger_roles)},
+      {"rbac_ranger_audit_url", Kind::kString,
+       "send every data-access decision Ranger made to Ranger's audit store, where Ranger Admin's Audit tab shows "
+       "it: a Solr collection URL (http://solr.example.com:8983/solr/ranger_audits) or an Elasticsearch index URL "
+       "(http://es.example.com:9200/ranger_audits), per rbac_ranger_audit_type. Empty: none (the native audit log is "
+       "kept "
+       "either way)",
+       TEXT(rbac_ranger_audit_url)},
+      {"rbac_ranger_audit_type", Kind::kString, "the audit store behind rbac_ranger_audit_url: solr or elasticsearch",
+       TEXT(rbac_ranger_audit_type)},
+      {"rbac_ranger_audit_username", Kind::kString, "user for HTTP Basic authentication to the audit store",
+       TEXT(rbac_ranger_audit_username)},
+      {"rbac_ranger_audit_password", Kind::kString,
+       "password for rbac_ranger_audit_username (prefer the environment variable)", TEXT(rbac_ranger_audit_password)},
+      {"rbac_ranger_audit_ca_file", Kind::kString,
+       "PEM CA bundle that verifies the audit store's certificate (default: the system's)",
+       TEXT(rbac_ranger_audit_ca_file)},
+      {"rbac_ranger_audit_client_cert", Kind::kString,
+       "PEM client certificate presented to the audit store (mutual TLS)", TEXT(rbac_ranger_audit_client_cert)},
+      {"rbac_ranger_audit_client_key", Kind::kString, "PEM private key of rbac_ranger_audit_client_cert",
+       TEXT(rbac_ranger_audit_client_key)},
+      {"rbac_ranger_audit_batch_size", Kind::kInt, "most audit events sent in one request, from 1 to 10000",
+       NUMBER(rbac_ranger_audit_batch_size)},
+      {"rbac_ranger_audit_flush_ms", Kind::kInt,
+       "how long audit events may wait to be sent, from 10 ms (a full batch goes at once)",
+       NUMBER(rbac_ranger_audit_flush_ms)},
+      {"rbac_ranger_audit_queue_capacity", Kind::kInt,
+       "most audit events held in memory waiting to be sent; past it new events are dropped (counted in "
+       "hardcharger_ranger_audit_events_total{result=\"dropped\"}), never waited for",
+       NUMBER(rbac_ranger_audit_queue_capacity)},
+      {"rbac_ranger_audit_spool_dir", Kind::kString,
+       "directory where audit events wait (owner-only) while the audit store is down, sent oldest first once it "
+       "answers, across restarts too. Empty: events it does not take are dropped",
+       TEXT(rbac_ranger_audit_spool_dir)},
+      {"rbac_ranger_audit_spool_max_mb", Kind::kInt,
+       "the largest the audit spool may grow, in MiB (at least 1); events past it are dropped",
+       NUMBER(rbac_ranger_audit_spool_max_mb)},
+      {"max_concurrent_statements", Kind::kInt, "statements that run at once; more wait in a queue (0: no queue)",
        NUMBER(max_concurrent_statements)},
-      {"max_queued_statements", Kind::kInt,
-       "statements that may wait (-1: 8 x concurrency; 0: unbounded)", NUMBER(max_queued_statements)},
-      {"max_queue_wait", Kind::kInt,
-       "seconds a statement may wait (-1: 300; 0: forever)", NUMBER(max_queue_wait)},
+      {"max_queued_statements", Kind::kInt, "statements that may wait (-1: 8 x concurrency; 0: unbounded)",
+       NUMBER(max_queued_statements)},
+      {"max_queue_wait", Kind::kInt, "seconds a statement may wait (-1: 300; 0: forever)", NUMBER(max_queue_wait)},
       {"admin_bypass_queue_default", Kind::kBool,
        "admin sessions skip the queue unless they SET hardcharger.bypass_queue = false",
        FLAG(admin_bypass_queue_default)},
       // Guards
-      {"block_sensitive_paths", Kind::kBool,
-       "keep credential and system files from every statement, admins' included",
+      {"block_sensitive_paths", Kind::kBool, "keep credential and system files from every statement, admins' included",
        FLAG(block_sensitive_paths)},
-      {"sensitive_paths", Kind::kList,
-       "more paths no statement may open, list or write (comma-separated)", LIST(sensitive_paths)},
-      {"block_unredacted_secrets", Kind::kBool,
-       "refuse SET allow_unredacted_secrets, even for admins", FLAG(block_unredacted_secrets)},
-      {"cluster_id", Kind::kString,
-       "UUID shared by the replicas of one cluster", TEXT(cluster_id)},
+      {"sensitive_paths", Kind::kList, "more paths no statement may open, list or write (comma-separated)",
+       LIST(sensitive_paths)},
+      {"block_unredacted_secrets", Kind::kBool, "refuse SET allow_unredacted_secrets, even for admins",
+       FLAG(block_unredacted_secrets)},
+      {"cluster_id", Kind::kString, "UUID shared by the replicas of one cluster", TEXT(cluster_id)},
       // Operations
-      {"log_level", Kind::kString, "debug, info, warning or error",
-       TEXT(log_level)},
+      {"log_level", Kind::kString, "debug, info, warning or error", TEXT(log_level)},
       {"log_format", Kind::kString, "text or json", TEXT(log_format)},
-      {"log_file", Kind::kString, "log destination (empty: stderr; -: stdout)",
-       TEXT(log_file)},
+      {"log_file", Kind::kString, "log destination (empty: stderr; -: stdout)", TEXT(log_file)},
       {"log_emoji", Kind::kString,
        "mark text log lines' levels with emoji: auto (only on a UTF-8 terminal), always or never; "
        "JSON lines never have them",
@@ -399,34 +449,26 @@ const std::vector<Option>& Options() {
        "print the startup banner (versions and URLs) in a text log; --no-banner or "
        "HARDCHARGER_NO_BANNER=true turns it off",
        FLAG(banner)},
-      {"query_log_level", Kind::kString,
-       "level of statement log lines", TEXT(query_log_level)},
-      {"auth_log_level", Kind::kString, "level of sign-in log lines",
-       TEXT(auth_log_level)},
-      {"session_log_level", Kind::kString,
-       "level of session log lines", TEXT(session_log_level)},
-      {"graceful_shutdown", Kind::kBool,
-       "on the first stop signal, let running work finish (false: stop at once)",
+      {"query_log_level", Kind::kString, "level of statement log lines", TEXT(query_log_level)},
+      {"auth_log_level", Kind::kString, "level of sign-in log lines", TEXT(auth_log_level)},
+      {"session_log_level", Kind::kString, "level of session log lines", TEXT(session_log_level)},
+      {"graceful_shutdown", Kind::kBool, "on the first stop signal, let running work finish (false: stop at once)",
        FLAG(graceful_shutdown)},
-      {"shutdown_grace_period_seconds", Kind::kInt,
-       "how long a graceful shutdown waits for running work (0: forever)",
+      {"shutdown_grace_period_seconds", Kind::kInt, "how long a graceful shutdown waits for running work (0: forever)",
        NUMBER(shutdown_grace_period_seconds)},
       {"stop_on_stdin_close", Kind::kBool,
        "stop (as the first stop signal would) when standard input reaches its end: for a "
        "parent process that holds the server's stdin open and may die without stopping it",
        FLAG(stop_on_stdin_close)},
-      {"health_check_query", Kind::kString,
-       "SQL the health check runs", TEXT(health_check_query)},
-      {"health_check_interval_seconds", Kind::kInt,
-       "seconds between health checks", NUMBER(health_check_interval_seconds)},
-      {"health_check_staleness_seconds", Kind::kInt,
-       "age at which the last check no longer counts (0: 3 x interval)",
+      {"health_check_query", Kind::kString, "SQL the health check runs", TEXT(health_check_query)},
+      {"health_check_interval_seconds", Kind::kInt, "seconds between health checks",
+       NUMBER(health_check_interval_seconds)},
+      {"health_check_staleness_seconds", Kind::kInt, "age at which the last check no longer counts (0: 3 x interval)",
        NUMBER(health_check_staleness_seconds)},
-      {"cors_origins", Kind::kList, "browser origins allowed to call the server",
-       LIST(cors_origins)},
+      {"cors_origins", Kind::kList, "browser origins allowed to call the server", LIST(cors_origins)},
       // Instrumentation
-      {"enable_instrumentation", Kind::kBool,
-       "record sessions, statements and executions in SQL tables", FLAG(enable_instrumentation)},
+      {"enable_instrumentation", Kind::kBool, "record sessions, statements and executions in SQL tables",
+       FLAG(enable_instrumentation)},
       {"instrumentation_db_path", Kind::kString,
        "DuckDB file for the instrumentation tables (default: next to the database), for "
        "development or a single server",
@@ -435,31 +477,26 @@ const std::vector<Option>& Options() {
        "keep them instead in this PostgreSQL catalog, which the init SQL attaches and several "
        "servers may share (DuckLake and other catalogs are refused). Use PostgreSQL in production",
        TEXT(instrumentation_catalog)},
-      {"instrumentation_schema", Kind::kString,
-       "schema for them in that catalog", TEXT(instrumentation_schema)},
+      {"instrumentation_schema", Kind::kString, "schema for them in that catalog", TEXT(instrumentation_schema)},
       // Catalog logging
-      {"enable_catalog_logging", Kind::kBool,
-       "also write every log line to a logs table", FLAG(enable_catalog_logging)},
-      {"log_catalog_db_path", Kind::kString,
-       "DuckDB file for the logs table (default: next to the database)", TEXT(log_catalog_db_path)},
-      {"log_catalog", Kind::kString,
-       "an attached catalog (DuckLake, PostgreSQL) for it instead", TEXT(log_catalog)},
-      {"log_schema", Kind::kString, "schema for it in that catalog",
-       TEXT(log_schema)},
-      {"instance_tag", Kind::kString, "JSON object recorded with this instance",
-       TEXT(instance_tag)},
+      {"enable_catalog_logging", Kind::kBool, "also write every log line to a logs table",
+       FLAG(enable_catalog_logging)},
+      {"log_catalog_db_path", Kind::kString, "DuckDB file for the logs table (default: next to the database)",
+       TEXT(log_catalog_db_path)},
+      {"log_catalog", Kind::kString, "an attached catalog (DuckLake, PostgreSQL) for it instead", TEXT(log_catalog)},
+      {"log_schema", Kind::kString, "schema for it in that catalog", TEXT(log_schema)},
+      {"instance_tag", Kind::kString, "JSON object recorded with this instance", TEXT(instance_tag)},
       {"capture_query_profile", Kind::kString,
-       "record DuckDB's query profile with each execution: off, standard or detailed",
-       TEXT(capture_query_profile)},
+       "record DuckDB's query profile with each execution: off, standard or detailed", TEXT(capture_query_profile)},
       // Metrics
       {"enable_metrics", Kind::kBool,
        "collect runtime metrics and serve /metrics (default: on when metrics_port or "
-       "metrics_bind_address is set)", FLAG(enable_metrics)},
-      {"metrics_port", Kind::kInt,
-       "port serving /metrics (0: none, metrics in SQL only); setting it turns metrics on",
+       "metrics_bind_address is set)",
+       FLAG(enable_metrics)},
+      {"metrics_port", Kind::kInt, "port serving /metrics (0: none, metrics in SQL only); setting it turns metrics on",
        NUMBER(metrics_port)},
-      {"metrics_bind_address", Kind::kString,
-       "address /metrics listens on; setting it turns metrics on", TEXT(metrics_bind_address)},
+      {"metrics_bind_address", Kind::kString, "address /metrics listens on; setting it turns metrics on",
+       TEXT(metrics_bind_address)},
   };
   return options;
 }
@@ -476,6 +513,7 @@ const std::vector<std::pair<std::string, std::string>>& Groups() {
       {"max_sessions", "Sessions"},
       {"query_timeout_seconds", "Statements"},
       {"rbac_store_uri", "Access control"},
+      {"rbac_ranger_url", "Apache Ranger"},
       {"max_concurrent_statements", "Statement queue"},
       {"block_sensitive_paths", "Guards"},
       {"cluster_id", "Cluster"},
@@ -546,6 +584,96 @@ bool IsUuid(const std::string& text) {
 bool IsLevel(const std::string& level) {
   const std::string v = Lower(level);
   return v == "debug" || v == "info" || v == "warning" || v == "warn" || v == "error";
+}
+
+bool IsHttpUrl(const std::string& url) {
+  const std::string v = Lower(url);
+  return (v.starts_with("http://") && v.size() > 7) || (v.starts_with("https://") && v.size() > 8);
+}
+
+// The rbac_ranger_* options. Ranger is opt-in: with none set, nothing here applies.
+void ValidateRanger(Config& c) {
+  const Config defaults;
+  // Every other rbac_ranger_* option set away from its default needs rbac_ranger_url.
+  std::vector<std::string> set_without_url;
+  for (const auto& option : Options()) {
+    if (!option.name.starts_with("rbac_ranger_") || option.name == "rbac_ranger_url") continue;
+    if (option.get(c) != option.get(defaults)) set_without_url.push_back(option.name);
+  }
+  if (c.rbac_ranger_url.empty()) {
+    if (!set_without_url.empty()) {
+      throw std::invalid_argument(set_without_url.front() + " needs rbac_ranger_url (Apache Ranger is off)");
+    }
+    return;
+  }
+  if (c.rbac_store_uri.empty()) {
+    throw std::invalid_argument(
+        "rbac_ranger_url needs rbac_store_uri: the store keeps users, tenants and system privileges");
+  }
+  if (!IsHttpUrl(c.rbac_ranger_url)) {
+    throw std::invalid_argument("rbac_ranger_url must be an http:// or https:// URL");
+  }
+  if (c.rbac_ranger_service_name.empty()) {
+    throw std::invalid_argument(
+        "rbac_ranger_url needs rbac_ranger_service_name: the Ranger service whose policies apply");
+  }
+  if (c.rbac_ranger_service_name.size() > 255) {
+    throw std::invalid_argument("rbac_ranger_service_name is longer than 255 characters");
+  }
+  const auto credentials = [](const std::string& prefix, const std::string& user, const std::string& password,
+                              const std::string& cert, const std::string& key) {
+    if (user.find(':') != std::string::npos) throw std::invalid_argument(prefix + "username cannot hold ':'");
+    if (user.empty() != password.empty()) {
+      throw std::invalid_argument(prefix + "username and " + prefix + "password go together");
+    }
+    if (cert.empty() != key.empty()) {
+      throw std::invalid_argument(prefix + "client_cert and " + prefix + "client_key go together");
+    }
+  };
+  credentials("rbac_ranger_", c.rbac_ranger_username, c.rbac_ranger_password, c.rbac_ranger_client_cert,
+              c.rbac_ranger_client_key);
+  if (c.rbac_ranger_poll_interval_ms < 100) {
+    throw std::invalid_argument("rbac_ranger_poll_interval_ms must be at least 100");
+  }
+  if (c.rbac_ranger_timeout_ms < 0 || c.rbac_ranger_timeout_ms > 300000) {
+    throw std::invalid_argument("rbac_ranger_timeout_ms must be from 0 to 300000");
+  }
+  if (c.rbac_ranger_timeout_ms == 0) c.rbac_ranger_timeout_ms = 10000;  // 0: the default
+  if (c.rbac_ranger_max_policy_age_seconds < 0) {
+    throw std::invalid_argument("rbac_ranger_max_policy_age_seconds must not be negative");
+  }
+
+  // Audit to Ranger: every rbac_ranger_audit_* option needs rbac_ranger_audit_url.
+  if (c.rbac_ranger_audit_url.empty()) {
+    for (const auto& name : set_without_url) {
+      if (name.starts_with("rbac_ranger_audit_")) {
+        throw std::invalid_argument(name + " needs rbac_ranger_audit_url (audit to Ranger is off)");
+      }
+    }
+    return;
+  }
+  if (!IsHttpUrl(c.rbac_ranger_audit_url)) {
+    throw std::invalid_argument("rbac_ranger_audit_url must be an http:// or https:// URL");
+  }
+  c.rbac_ranger_audit_type = Lower(c.rbac_ranger_audit_type);
+  if (c.rbac_ranger_audit_type != "solr" && c.rbac_ranger_audit_type != "elasticsearch") {
+    throw std::invalid_argument("rbac_ranger_audit_type must be solr or elasticsearch, not '" +
+                                c.rbac_ranger_audit_type + "'");
+  }
+  credentials("rbac_ranger_audit_", c.rbac_ranger_audit_username, c.rbac_ranger_audit_password,
+              c.rbac_ranger_audit_client_cert, c.rbac_ranger_audit_client_key);
+  if (c.rbac_ranger_audit_batch_size < 1 || c.rbac_ranger_audit_batch_size > 10000) {
+    throw std::invalid_argument("rbac_ranger_audit_batch_size must be from 1 to 10000");
+  }
+  if (c.rbac_ranger_audit_flush_ms < 10) {
+    throw std::invalid_argument("rbac_ranger_audit_flush_ms must be at least 10");
+  }
+  if (c.rbac_ranger_audit_queue_capacity < 1) {
+    throw std::invalid_argument("rbac_ranger_audit_queue_capacity must be at least 1");
+  }
+  if (c.rbac_ranger_audit_spool_max_mb < 1 || c.rbac_ranger_audit_spool_max_mb > 1024 * 1024) {
+    throw std::invalid_argument("rbac_ranger_audit_spool_max_mb must be from 1 to 1048576");
+  }
 }
 
 // Two names of one file: the same file when both exist, else the same absolute path
@@ -722,6 +850,7 @@ void Validate(Loaded& loaded) {
   if (c.rbac_opa_timeout_ms == 0) {
     c.rbac_opa_timeout_ms = 2000;  // 0: the default
   }
+  ValidateRanger(c);
   for (const auto& [name, level] : {std::pair{"log_level", c.log_level},
                                     {"query_log_level", c.query_log_level},
                                     {"auth_log_level", c.auth_log_level},
@@ -871,6 +1000,9 @@ Loaded LoadConfig(int argc, char** argv) {
       if (option.name == "trusted_proxy_secret") {
         loaded.notes.push_back(
             "--trusted-proxy-secret is visible in process listings; prefer HARDCHARGER_TRUSTED_PROXY_SECRET");
+      }
+      if (option.name == "rbac_ranger_password" || option.name == "rbac_ranger_audit_password") {
+        loaded.notes.push_back(Flag(option.name) + " is visible in process listings; prefer " + EnvName(option.name));
       }
     } else if (auto env = Env(EnvName(option.name))) {
       value = env;

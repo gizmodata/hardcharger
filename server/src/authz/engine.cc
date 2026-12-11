@@ -9,6 +9,7 @@
 #include "authz/audit_fields.hpp"
 #include "authz/password.hpp"
 #include "authz/policies.hpp"
+#include "authz/ranger/evaluator.hpp"
 #include "logging.hpp"
 #include "platform.hpp"
 
@@ -489,19 +490,57 @@ arrow::Result<std::shared_ptr<RbacEngine>> RbacEngine::Create(const Options& opt
     engine->policy_service_ =
         std::make_unique<PolicyService>(options.policy_service_url, options.policy_service_timeout);
   }
+  // Ranger mode starts with no policies: every data request is denied until the cache or
+  // Ranger Admin gives some (the first snapshot never decides by the store's grants).
+  if (options.ranger && !options.read_only) {
+    MutexLock lock(engine->snapshot_mutex_);
+    engine->ranger_mode_ = std::make_shared<const RangerMode>(
+        RangerMode{std::make_shared<const ranger::Evaluator>(nullptr), options.ranger->native_roles_as_ranger_roles,
+                   ++engine->ranger_generation_, options.ranger->client.service_name});
+  }
   ARROW_ASSIGN_OR_RAISE(auto snapshot, engine->store_->Load());
   engine->Publish(std::move(snapshot));
   engine->NoteStoreAnswer(arrow::Status::OK());
+  if (options.ranger && !options.read_only) {
+    ranger::ClientOptions client = options.ranger->client;
+    client.validator = [](const std::string& sql, const std::string& mask_parameter) -> std::optional<std::string> {
+      auto status = ValidatePolicySql(sql, mask_parameter);
+      if (status.ok()) return std::nullopt;
+      return status.message();
+    };
+    try {
+      engine->ranger_client_ = ranger::RangerPolicyClient::Start(
+          std::move(client), [raw = engine.get()](std::shared_ptr<const ranger::PolicySet> set) {
+            raw->AdoptRangerPolicies(std::move(set));
+          });
+    } catch (const std::invalid_argument& e) {
+      return arrow::Status::Invalid("Apache Ranger: ", e.what());
+    }
+  }
   if (options.poll_interval.count() > 0 && !options.read_only) {
     engine->poller_ = std::thread([raw = engine.get()] { raw->PollLoop(); });
   }
   return engine;
 }
 
+void RbacEngine::AdoptRangerPolicies(std::shared_ptr<const ranger::PolicySet> set) {
+  std::shared_ptr<const Snapshot> current;
+  {
+    MutexLock lock(snapshot_mutex_);
+    ranger_mode_ = std::make_shared<const RangerMode>(
+        RangerMode{std::make_shared<const ranger::Evaluator>(std::move(set)),
+                   options_.ranger && options_.ranger->native_roles_as_ranger_roles, ++ranger_generation_,
+                   options_.ranger ? options_.ranger->client.service_name : std::string()});
+    current = snapshot_;
+  }
+  if (current) Publish(std::move(current));  // the same store version, with the new policies
+}
+
 RbacEngine::~RbacEngine() { Stop(); }
 
 void RbacEngine::Stop() {
   std::lock_guard<std::mutex> stop(stop_mutex_);
+  if (ranger_client_) ranger_client_->Stop();
   {
     MutexLock lock(poll_mutex_);
     stopping_ = true;
@@ -540,6 +579,23 @@ double RbacEngine::SnapshotAgeSeconds() const {
 }
 
 arrow::Status RbacEngine::RequireFreshSnapshot() const {
+  if (ranger_client_) {
+    const std::string service = options_.ranger->client.service_name;
+    if (!ranger_client_->has_policies()) {
+      return AccessControlError("Apache Ranger decides data access on this server, and no policies of service '" +
+                                service +
+                                "' are held yet (Ranger Admin has not answered, and there is no policy cache): "
+                                "store users are refused until it answers");
+    }
+    const auto limit = options_.ranger->max_policy_age.count();
+    const double age = ranger_client_->SecondsSinceAnswer();
+    if (limit > 0 && age > static_cast<double>(limit)) {
+      return AccessControlError("Ranger Admin has not answered for " + Seconds(age) +
+                                " s, longer than rbac_ranger_max_policy_age_seconds (" + std::to_string(limit) +
+                                "), so the policies this server holds may be out of date: store users are refused "
+                                "until it answers again");
+    }
+  }
   if (options_.max_snapshot_age.count() <= 0) return arrow::Status::OK();
   const double age = SnapshotAgeSeconds();
   if (age <= static_cast<double>(options_.max_snapshot_age.count())) return arrow::Status::OK();
@@ -591,8 +647,14 @@ void RbacEngine::Publish(std::shared_ptr<const Snapshot> snapshot) {
   bool replaced = false;
   {
     MutexLock lock(snapshot_mutex_);
-    // Never go backwards (a slow reload must not undo a newer local write).
-    if (!snapshot_ || snapshot->version() > snapshot_->version()) {
+    // Ranger mode: every snapshot carries the latest policies (read under this lock, so a
+    // store reload racing a policy change never publishes the older policies last).
+    if (ranger_mode_ && snapshot->ranger_mode() != ranger_mode_) snapshot = snapshot->WithRanger(ranger_mode_);
+    // Never go backwards (a slow reload must not undo a newer local write); newer policies
+    // over the same store version go forward.
+    if (!snapshot_ || snapshot->version() > snapshot_->version() ||
+        (snapshot->version() == snapshot_->version() &&
+         snapshot->ranger_generation() > snapshot_->ranger_generation())) {
       snapshot_ = snapshot;
       replaced = true;
     }
@@ -1087,6 +1149,34 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
   return result;
 }
 
+namespace {
+
+// Ranger mode: what Ranger decides is not changed here. Object grants (but GRANT EXECUTE ON
+// TABLE FUNCTION, which declares the path arguments a function reads files through; Ranger
+// still decides who calls it), row policies, masking policies and mask bindings are refused.
+arrow::Status RangerRefusal(const RbacCommand& command, const Snapshot& snapshot) {
+  const RangerMode* mode = snapshot.ranger();
+  if (mode == nullptr) return arrow::Status::OK();
+  if (const auto* grant = std::get_if<ObjectPrivilegeCommand>(&command)) {
+    const bool declares_paths =
+        grant->table_function && std::all_of(grant->privileges.begin(), grant->privileges.end(),
+                                             [](const PrivilegeItem& p) { return p.privilege == Privilege::kExecute; });
+    if (declares_paths) return arrow::Status::OK();
+  } else if (!std::holds_alternative<CreateRowPolicyCommand>(command) &&
+             !std::holds_alternative<DropRowPolicyCommand>(command) &&
+             !std::holds_alternative<CreateMaskingPolicyCommand>(command) &&
+             !std::holds_alternative<DropMaskingPolicyCommand>(command) &&
+             !std::holds_alternative<SetColumnMaskCommand>(command)) {
+    return arrow::Status::OK();
+  }
+  return AccessControlError(CommandKind(command) +
+                            " is refused: access, row filter and masking policies on this "
+                            "server are managed in Apache Ranger (service '" +
+                            mode->service + "'); change them there");
+}
+
+}  // namespace
+
 arrow::Result<CommandResult> RbacEngine::Execute(const RbacCommand& command, const Principal& actor,
                                                  ObjectResolver& resolver, AuditNotes* notes) {
   // A scoped token may read its grants, narrow itself and mint narrower
@@ -1099,6 +1189,7 @@ arrow::Result<CommandResult> RbacEngine::Execute(const RbacCommand& command, con
   }
   if (const auto* c = std::get_if<ScopedTokenCommand>(&command))
     return ExecuteScopedToken(*c, actor);
+  if (auto refusal = RangerRefusal(command, *snapshot()); !refusal.ok()) return refusal;
 
   // SHOW GRANTS is a read; everything else changes the store.
   if (const auto* show = std::get_if<ShowGrantsCommand>(&command)) {
@@ -1181,6 +1272,9 @@ arrow::Result<CommandResult> RbacEngine::Execute(const RbacCommand& command, con
       const auto* role = snap->FindRoleById(role_id);
       for (const auto& g : snap->grants()) {
         if (g.role_id != role_id) continue;
+        // In Ranger mode the store's object grants give nothing (Ranger decides), but for
+        // EXECUTE on a table function: what it declares about path arguments still counts.
+        if (snap->ranger() && g.privilege != Privilege::kExecute) continue;
         // USAGE on one object is granted ON SEQUENCE (and no other object takes it); EXECUTE
         // on a table function, whose "columns" are the path arguments it declared.
         const std::string label = g.scope == GrantScope::kObject && g.privilege == Privilege::kUsage ? "SEQUENCE"
@@ -2622,6 +2716,33 @@ arrow::Result<CommandResult> RbacEngine::Execute(const RbacCommand& command, con
   if (const auto* c = std::get_if<ShowPoliciesCommand>(&command)) {
     auto snap = snapshot();
     CommandResult result;
+    if (const RangerMode* mode = snap->ranger()) {
+      // Ranger's row filter (or mask) policies: the store's own apply to no one in Ranger mode.
+      // ON <table>: those whose resources take in the table.
+      std::optional<ranger::Resource> only;
+      if (c->table) {
+        ARROW_ASSIGN_OR_RAISE(auto table, resolver.ResolveObject(*c->table));
+        only = ranger::MapRequest(table.path, ObjectType::kTable, Privilege::kSelect).resource;
+      }
+      result.column_names = {"policy", "resources", "items"};
+      const ranger::PolicySet* set = mode->evaluator->set();
+      if (set == nullptr) return result;
+      for (const auto& policy : c->masking ? set->mask_policies() : set->row_filter_policies()) {
+        std::string items;
+        for (const auto& item : c->masking ? policy.masks : policy.row_filters) {
+          items += (items.empty() ? "" : " | ") + ranger::ItemText(item, ranger::ShownText(item, c->masking));
+        }
+        if (!policy.unusable.empty()) items = "cannot be enforced (" + policy.unusable + "): " + items;
+        for (const auto& resources : policy.resources) {
+          if (only) {  // SHOW ROW POLICIES ON <table>
+            const auto scope = ranger::Match(resources, *only, "");
+            if (scope != ranger::MatchScope::kSelf && scope != ranger::MatchScope::kSelfAndAllDescendants) continue;
+          }
+          result.rows.push_back({ranger::PolicyLabel(policy), ranger::ResourceText(resources), items});
+        }
+      }
+      return result;
+    }
     auto role_names = [&](const std::vector<std::string>& ids) {
       std::vector<std::string> names;
       for (const auto& id : ids) {

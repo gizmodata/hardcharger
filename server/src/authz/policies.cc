@@ -340,15 +340,19 @@ class PolicyRewriter {
   // exemptions (EXEMPT ROW POLICIES / EXEMPT MASKING POLICIES). Every row policy on a table
   // counts, whoever it names: a role no permissive policy covers sees no rows.
   std::vector<const RowPolicyRecord*> RowPolicies(const ObjectPath& path) {
-    auto found = snapshot_.RowPoliciesOn(path);
+    auto found = snapshot_.GoverningRowPolicies(principal_, path);
     if (exempt_rows_ && !found.empty()) {
       NoteExemption(SystemPrivilege::kExemptRowPolicies, path);
       return {};
     }
     return found;
   }
-  std::vector<std::pair<std::string, const MaskingPolicyRecord*>> Masks(const ObjectPath& path) {
-    auto found = snapshot_.ApplicableMasks(principal_, path);
+  // `table`'s columns are asked about one by one (a Ranger mask may name them by wildcard).
+  std::vector<std::pair<std::string, const MaskingPolicyRecord*>> Masks(const ObjectPath& path,
+                                                                        dd::TableCatalogEntry& table) {
+    std::vector<std::string> columns;
+    for (auto& col : table.GetColumns().Logical()) columns.push_back(compat::Str(col.Name()));
+    auto found = snapshot_.ApplicableMasks(principal_, path, columns);
     if (exempt_masks_ && !found.empty()) {
       NoteExemption(SystemPrivilege::kExemptMaskingPolicies, path);
       return {};
@@ -365,12 +369,14 @@ class PolicyRewriter {
 
   // A write is refused while any row policy or mask still applies after exemptions: one
   // exempt from everything on the table writes it as freely as it reads it.
-  bool Governed(const ObjectPath& path) { return !RowPolicies(path).empty() || !Masks(path).empty(); }
+  bool Governed(const ObjectPath& path, dd::TableCatalogEntry& table) {
+    return !RowPolicies(path).empty() || !Masks(path, table).empty();
+  }
 
   void RefuseWriteInto(dd::TableCatalogEntry& table, const char* verb) {
     const ObjectPath path = PathOfEntry(table);
     if (IdentifiersEqual(path.catalog, TEMP_CATALOG)) return;
-    if (Governed(path)) {
+    if (Governed(path, table)) {
       Refuse(std::string(verb) + " on " + path.ToString() +
              ", which has row or masking policies, is not available under access control "
              "yet");
@@ -403,7 +409,7 @@ class PolicyRewriter {
         // DELETE ... RETURNING hands back whole rows, masked columns included.
         auto& del = op->Cast<dd::LogicalDelete>();
         const ObjectPath path = PathOfEntry(del.table);
-        if (del.return_chunk && !ReturningAddedForTriggers(trigger_bodies_, *op) && !Masks(path).empty()) {
+        if (del.return_chunk && !ReturningAddedForTriggers(trigger_bodies_, *op) && !Masks(path, del.table).empty()) {
           Refuse("DELETE ... RETURNING on " + path.ToString() + ", which has masked columns");
         }
         break;
@@ -745,7 +751,7 @@ class PolicyRewriter {
     const ObjectPath path = PathOfEntry(*table);
     if (IdentifiersEqual(path.catalog, TEMP_CATALOG)) return;
     const auto policies = RowPolicies(path);
-    const auto masks = Masks(path);
+    const auto masks = Masks(path, *table);
     if (policies.empty() && masks.empty()) return;
 
     // Bind policy SQL against this scan, as DuckDB's binder would: column
@@ -973,9 +979,14 @@ void ApplyPolicies(dd::ClientContext& context, const std::shared_ptr<const Snaps
     }
     return false;
   };
-  if (snapshot->row_policies().empty() && snapshot->mask_bindings().empty() &&
-      snapshot->catalog_tenants().empty() && !snapshot->RestrictsCatalogs(principal) &&
-      !lists(*plan) && !HasDefinerBody(trigger_bodies)) {
+  // In Ranger mode the row filters and masks come from Ranger's policies, not the store's
+  // (whose lists are then empty).
+  const ranger::PolicySet* ranger_set = snapshot->ranger() ? snapshot->ranger()->evaluator->set() : nullptr;
+  const bool ranger_shown =
+      ranger_set && (!ranger_set->row_filter_policies().empty() || !ranger_set->mask_policies().empty());
+  if (!ranger_shown && snapshot->row_policies().empty() && snapshot->mask_bindings().empty() &&
+      snapshot->catalog_tenants().empty() && !snapshot->RestrictsCatalogs(principal) && !lists(*plan) &&
+      !HasDefinerBody(trigger_bodies)) {
     return;
   }
   PolicyRewriter(context, snapshot, principal, trigger_bodies, exemptions_used).Rewrite(plan, body);

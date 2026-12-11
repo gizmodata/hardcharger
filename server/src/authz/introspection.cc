@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "authz/model.hpp"
+#include "authz/ranger/evaluator.hpp"
 #include "authz/types.hpp"
 #include "chargewire/errors.hpp"
 
@@ -560,10 +561,54 @@ std::shared_ptr<arrow::RecordBatch> Users(const Snapshot& snapshot, const Princi
 
 // ---- hardcharger_policies() ----
 
+namespace {
+
+// A Ranger policy resource's values as one cell; NULL when the policy does not name it.
+Cell RangerValues(const ranger::ResourceSet& resources, const char* name) {
+  auto values = ranger::ResourceValues(resources, name);
+  return values ? Cell{*values} : Cell{};
+}
+
+// hardcharger_policies() in Ranger mode: Ranger's row filter and mask policies. The
+// administrator sees every one; anyone else, those with an item that names them.
+void RangerPolicyRows(const Snapshot& snapshot, const Principal& viewer, const Visibility& visibility, Rows& rows) {
+  const ranger::PolicySet* set = snapshot.ranger()->evaluator->set();
+  if (set == nullptr) return;
+  const bool administrator = visibility.kind() == ViewerKind::kAdministrator;
+  const auto who = snapshot.RangerIdentityOf(viewer);
+  const auto list = [&](const std::vector<ranger::Policy>& policies, bool masks) {
+    for (const auto& policy : policies) {
+      std::string expression;
+      bool applies = false;
+      for (const auto& item : masks ? policy.masks : policy.row_filters) {
+        expression += (expression.empty() ? "" : " | ") + ranger::ItemText(item, ranger::ShownText(item, masks));
+        applies = applies || (!viewer.superuser && item.Covers(who.user, who.groups, who.roles));
+      }
+      if (!policy.unusable.empty()) expression = "cannot be enforced (" + policy.unusable + "): " + expression;
+      if (!administrator && !applies) continue;
+      const std::string name = ranger::PolicyLabel(policy);
+      for (const auto& resources : policy.resources) {
+        rows.Add({name, std::string(masks ? "MASK" : "ROW"), RangerValues(resources, "catalog"),
+                  RangerValues(resources, "schema"), RangerValues(resources, "table"),
+                  masks ? RangerValues(resources, "column") : Cell{}, Cell{}, Cell{}, Cell{}, expression, applies});
+      }
+    }
+  };
+  list(set->row_filter_policies(), false);
+  list(set->mask_policies(), true);
+}
+
+}  // namespace
+
 std::shared_ptr<arrow::RecordBatch> Policies(const Snapshot& snapshot, const Principal& viewer,
                                              const Visibility& visibility) {
   Names names(snapshot);
   Rows rows(ColumnsOf(AccessTable::kPolicies));
+  if (snapshot.ranger()) {
+    // Ranger decides what tables show; the store's row policies and masks apply to no one.
+    RangerPolicyRows(snapshot, viewer, visibility, rows);
+    return rows.Finish();
+  }
   const bool unchecked = viewer.superuser;  // policies don't apply to the administrator
   // Nor row policies to a holder of EXEMPT ROW POLICIES, nor masks to one of EXEMPT MASKING
   // POLICIES.

@@ -1,13 +1,15 @@
 #include "http_client.hpp"
 
+#include <openssl/evp.h>
 #include <openssl/ssl.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/connect.hpp>
-#include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
+#include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core.hpp>
+#include <boost/beast/core/string.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/ssl.hpp>
 #include <boost/url/parse.hpp>
@@ -15,6 +17,7 @@
 #include <exception>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 
 #include "platform.hpp"
 
@@ -67,7 +70,8 @@ asio::awaitable<HttpResponse> Exchange(Stream& stream, http::request<http::strin
   beast::flat_buffer buffer;
   http::response<http::string_body> response;
   co_await http::async_read(stream, buffer, response, asio::use_awaitable);
-  HttpResponse out{static_cast<int>(response.result_int()), std::move(response.body()), {}};
+  HttpResponse out{static_cast<int>(response.result_int()), std::move(response.body()), {}, {}};
+  if (auto etag = response.find(http::field::etag); etag != response.end()) out.etag = std::string(etag->value());
   if (out.status >= 300 && out.status < 400) {
     if (auto location = response.find(http::field::location); location != response.end()) {
       out.location = std::string(location->value());
@@ -100,27 +104,96 @@ asio::awaitable<HttpResponse> Call(Target target, http::request<http::string_bod
   co_return response;  // no TLS close_notify: some servers never answer it
 }
 
-// One request, with `timeout` covering all of it (name lookup included).
-HttpResponse Once(const std::string& url, http::verb method, const std::string& body, std::chrono::seconds timeout) {
+// A header name or value that could end the header early (CR, LF) or the C string (NUL).
+bool Injects(std::string_view text) {
+  return text.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos;
+}
+
+// Headers that carry the caller's credentials: kept to the origin they were meant for.
+bool Credential(std::string_view name) {
+  return boost::beast::iequals(name, "authorization") || boost::beast::iequals(name, "cookie") ||
+         boost::beast::iequals(name, "proxy-authorization");
+}
+
+bool SameOrigin(const std::string& a, const std::string& b) {
+  const Target x = Parse(a), y = Parse(b);
+  return x.tls == y.tls && boost::beast::iequals(x.host, y.host) && x.port == y.port;
+}
+
+std::string Seconds(std::chrono::milliseconds timeout) {
+  if (timeout.count() % 1000 == 0) return std::to_string(timeout.count() / 1000) + "s";
+  return std::to_string(timeout.count()) + "ms";
+}
+
+// The TLS context for one HTTPS request: the CA file named (else the system's bundle), and the
+// client certificate and key when both are named.
+void ConfigureTls(ssl::context& tls, const HttpTlsOptions& options) {
+  try {
+    if (!options.ca_file.empty()) {
+      tls.load_verify_file(options.ca_file);
+    } else if (auto bundle = FindSystemCaCertFile()) {
+      tls.load_verify_file(*bundle);
+    } else {
+      AddSystemTrustStore(tls.native_handle());  // OpenSSL's default paths; Windows' store
+    }
+  } catch (const boost::system::system_error& e) {
+    throw std::invalid_argument("cannot load the CA file " + options.ca_file + ": " + e.code().message());
+  }
+  if (!options.client_cert_file.empty()) {
+    try {
+      tls.use_certificate_chain_file(options.client_cert_file);
+    } catch (const boost::system::system_error& e) {
+      throw std::invalid_argument("cannot load the client certificate " + options.client_cert_file + ": " +
+                                  e.code().message());
+    }
+    try {
+      tls.use_private_key_file(options.client_key_file, ssl::context::pem);
+    } catch (const boost::system::system_error& e) {
+      throw std::invalid_argument("cannot load the client key " + options.client_key_file + ": " + e.code().message());
+    }
+    if (SSL_CTX_check_private_key(tls.native_handle()) != 1) {
+      throw std::invalid_argument("the client key " + options.client_key_file + " does not match the certificate " +
+                                  options.client_cert_file);
+    }
+  }
+  tls.set_verify_mode(ssl::verify_peer);
+}
+
+void CheckOptions(const HttpRequestOptions& options) {
+  for (const auto& [name, value] : options.headers) {
+    if (name.empty() || Injects(name) || Injects(value)) {
+      throw std::invalid_argument("HTTP header " + (Injects(name) ? std::string("name") : name) +
+                                  " is empty or holds a line break");
+    }
+  }
+  if (options.tls.client_cert_file.empty() != options.tls.client_key_file.empty()) {
+    throw std::invalid_argument("a client certificate and its key are named together, or neither");
+  }
+  if (options.timeout.count() <= 0) throw std::invalid_argument("HTTP timeout must be positive");
+}
+
+// One request, with `timeout` covering all of it (name lookup included). `credentials`: send
+// the caller's Authorization/Cookie headers (false after a redirect to another origin).
+HttpResponse Once(const std::string& url, http::verb method, const std::string& body, const std::string& content_type,
+                  const HttpRequestOptions& options, bool credentials) {
   const Target target = Parse(url);
   http::request<http::string_body> request(method, target.path, 11);
   request.set(http::field::host, target.host);
   request.set(http::field::user_agent, "Hardcharger");
   request.set(http::field::accept, "application/json");
+  for (const auto& [name, value] : options.headers) {
+    if (!credentials && Credential(name)) continue;
+    request.set(name, value);
+  }
   if (method == http::verb::post) {
-    request.set(http::field::content_type, "application/x-www-form-urlencoded");
+    request.set(http::field::content_type, content_type);
     request.body() = body;
     request.prepare_payload();
   }
   std::optional<ssl::context> tls;
   if (target.tls) {
     tls.emplace(ssl::context::tls_client);
-    if (auto bundle = FindSystemCaCertFile()) {
-      tls->load_verify_file(*bundle);
-    } else {
-      AddSystemTrustStore(tls->native_handle());  // OpenSSL's default paths; Windows' store
-    }
-    tls->set_verify_mode(ssl::verify_peer);
+    ConfigureTls(*tls, options.tls);
   }
   asio::io_context io;
   std::optional<HttpResponse> result;
@@ -130,17 +203,20 @@ HttpResponse Once(const std::string& url, http::verb method, const std::string& 
                    error = e;
                    if (!e) result = std::move(response);
                  });
-  io.run_for(timeout);
+  io.run_for(options.timeout);
   if (error) std::rethrow_exception(error);
-  if (!result) throw std::runtime_error("no answer within " + std::to_string(timeout.count()) + "s");
+  if (!result) throw std::runtime_error("no answer within " + Seconds(options.timeout));
   return *result;
 }
 
-HttpResponse Fetch(std::string url, http::verb method, const std::string& body, std::chrono::seconds timeout) {
+HttpResponse Fetch(std::string url, http::verb method, std::string body, std::string content_type,
+                   const HttpRequestOptions& options) {
+  CheckOptions(options);
+  const std::string origin = url;
   for (int hop = 0;; hop++) {
     HttpResponse response;
     try {
-      response = Once(url, method, body, timeout);
+      response = Once(url, method, body, content_type, options, SameOrigin(origin, url));
     } catch (const boost::system::system_error& e) {
       throw std::runtime_error("HTTP request to " + url + " failed: " + e.code().message());
     } catch (const std::runtime_error& e) {
@@ -148,11 +224,20 @@ HttpResponse Fetch(std::string url, http::verb method, const std::string& body, 
     }
     const bool redirect = response.status == 301 || response.status == 302 || response.status == 303 ||
                           response.status == 307 || response.status == 308;
-    if (!redirect || hop == kMaxRedirects) return response;
+    if (!redirect || !options.follow_redirects || hop == kMaxRedirects) return response;
     url = Resolve(url, response.location);
     // 303 (and, as browsers do, 301/302 after a POST) continue as a GET.
-    if (response.status != 307 && response.status != 308) method = http::verb::get;
+    if (response.status != 307 && response.status != 308) {
+      method = http::verb::get;
+      body.clear();
+    }
   }
+}
+
+HttpRequestOptions WithTimeout(std::chrono::seconds timeout) {
+  HttpRequestOptions options;
+  options.timeout = timeout;
+  return options;
 }
 
 }  // namespace
@@ -179,7 +264,27 @@ std::optional<std::string> FindSystemCaCertFile() {
 }
 
 HttpResponse HttpGet(const std::string& url, std::chrono::seconds timeout) {
-  return Fetch(url, http::verb::get, {}, timeout);
+  return Fetch(url, http::verb::get, {}, {}, WithTimeout(timeout));
+}
+
+HttpResponse HttpGet(const std::string& url, const HttpRequestOptions& options) {
+  return Fetch(url, http::verb::get, {}, {}, options);
+}
+
+HttpResponse HttpPost(const std::string& url, const std::string& body, const std::string& content_type,
+                      const HttpRequestOptions& options) {
+  if (Injects(content_type)) throw std::invalid_argument("HTTP content type holds a line break");
+  return Fetch(url, http::verb::post, body, content_type, options);
+}
+
+std::string BasicAuthorization(std::string_view user, std::string_view password) {
+  if (user.find(':') != std::string_view::npos) throw std::invalid_argument("a Basic auth user name cannot hold ':'");
+  const std::string plain = std::string(user) + ":" + std::string(password);
+  std::string encoded(4 * ((plain.size() + 2) / 3), '\0');
+  const int n = EVP_EncodeBlock(reinterpret_cast<unsigned char*>(encoded.data()),
+                                reinterpret_cast<const unsigned char*>(plain.data()), static_cast<int>(plain.size()));
+  encoded.resize(n < 0 ? 0 : static_cast<size_t>(n));
+  return "Basic " + encoded;
 }
 
 HttpResponse HttpPostForm(const std::string& url, const std::vector<std::pair<std::string, std::string>>& form,
@@ -189,7 +294,7 @@ HttpResponse HttpPostForm(const std::string& url, const std::vector<std::pair<st
     if (!body.empty()) body += '&';
     body += UrlEncode(key) + "=" + UrlEncode(value);
   }
-  return Fetch(url, http::verb::post, body, timeout);
+  return Fetch(url, http::verb::post, body, "application/x-www-form-urlencoded", WithTimeout(timeout));
 }
 
 std::string UrlEncode(std::string_view text) {

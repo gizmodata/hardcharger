@@ -1,0 +1,560 @@
+{
+  "name": "hardcharger",
+  "displayName": "Hardcharger",
+  "label": "Hardcharger",
+  "description": "Hardcharger (GizmoData's DuckDB server): access, row-level filter and data masking policies. Access types are Hardcharger's object privileges (CREATE TABLE is create_table).",
+  "implClass": "",
+  "version": 1,
+  "rbKeyLabel": null,
+  "rbKeyDescription": null,
+  "options": {
+    "enableDenyAndExceptionsInPolicies": "true"
+  },
+  "configs": [
+    {
+      "itemId": 1,
+      "name": "commonNameForCertificate",
+      "type": "string",
+      "mandatory": false,
+      "label": "Common Name for Certificate",
+      "description": "The client certificate's CN, when Hardcharger downloads policies over mutual TLS"
+    }
+  ],
+  "resources": [
+    {
+      "itemId": 1,
+      "name": "catalog",
+      "type": "string",
+      "level": 10,
+      "parent": "",
+      "mandatory": true,
+      "lookupSupported": false,
+      "recursiveSupported": false,
+      "excludesSupported": true,
+      "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+      "matcherOptions": {
+        "wildCard": "true",
+        "ignoreCase": "true"
+      },
+      "validationRegEx": "",
+      "validationMessage": "",
+      "uiHint": "",
+      "label": "Catalog",
+      "description": "A catalog: an attached database, DuckLake or other. Matched case-insensitively.",
+      "isValidLeaf": true
+    },
+    {
+      "itemId": 2,
+      "name": "schema",
+      "type": "string",
+      "level": 20,
+      "parent": "catalog",
+      "mandatory": true,
+      "lookupSupported": false,
+      "recursiveSupported": false,
+      "excludesSupported": true,
+      "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+      "matcherOptions": {
+        "wildCard": "true",
+        "ignoreCase": "true"
+      },
+      "validationRegEx": "",
+      "validationMessage": "",
+      "uiHint": "",
+      "label": "Schema",
+      "description": "A schema; a nested schema is its dotted path (sales.emea).",
+      "isValidLeaf": true
+    },
+    {
+      "itemId": 3,
+      "name": "table",
+      "type": "string",
+      "level": 30,
+      "parent": "schema",
+      "mandatory": true,
+      "lookupSupported": false,
+      "recursiveSupported": false,
+      "excludesSupported": true,
+      "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+      "matcherOptions": {
+        "wildCard": "true",
+        "ignoreCase": "true"
+      },
+      "validationRegEx": "",
+      "validationMessage": "",
+      "uiHint": "",
+      "label": "Table/View",
+      "description": "A table or view.",
+      "isValidLeaf": true,
+      "accessTypeRestrictions": [
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "drop_table",
+        "drop_view",
+        "alter_table",
+        "alter_view",
+        "maintain",
+        "all"
+      ]
+    },
+    {
+      "itemId": 4,
+      "name": "column",
+      "type": "string",
+      "level": 40,
+      "parent": "table",
+      "mandatory": true,
+      "lookupSupported": false,
+      "recursiveSupported": false,
+      "excludesSupported": true,
+      "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+      "matcherOptions": {
+        "wildCard": "true",
+        "ignoreCase": "true"
+      },
+      "validationRegEx": "",
+      "validationMessage": "",
+      "uiHint": "",
+      "label": "Column",
+      "description": "A column of the table or view. Only select is checked per column.",
+      "isValidLeaf": true,
+      "accessTypeRestrictions": [
+        "select"
+      ]
+    },
+    {
+      "itemId": 5,
+      "name": "sequence",
+      "type": "string",
+      "level": 30,
+      "parent": "schema",
+      "mandatory": true,
+      "lookupSupported": false,
+      "recursiveSupported": false,
+      "excludesSupported": true,
+      "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+      "matcherOptions": {
+        "wildCard": "true",
+        "ignoreCase": "true"
+      },
+      "validationRegEx": "",
+      "validationMessage": "",
+      "uiHint": "",
+      "label": "Sequence",
+      "description": "A sequence: usage is nextval()/currval(), drop_sequence also setval().",
+      "isValidLeaf": true,
+      "accessTypeRestrictions": [
+        "usage",
+        "drop_sequence",
+        "all"
+      ]
+    },
+    {
+      "itemId": 6,
+      "name": "table_function",
+      "type": "string",
+      "level": 10,
+      "parent": "",
+      "mandatory": true,
+      "lookupSupported": false,
+      "recursiveSupported": false,
+      "excludesSupported": true,
+      "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+      "matcherOptions": {
+        "wildCard": "true",
+        "ignoreCase": "true"
+      },
+      "validationRegEx": "",
+      "validationMessage": "",
+      "uiHint": "",
+      "label": "Table function",
+      "description": "A table function by name (read_parquet, ...); only execute applies.",
+      "isValidLeaf": true,
+      "accessTypeRestrictions": [
+        "execute"
+      ]
+    }
+  ],
+  "accessTypes": [
+    {
+      "itemId": 1,
+      "name": "select",
+      "label": "Select"
+    },
+    {
+      "itemId": 2,
+      "name": "insert",
+      "label": "Insert"
+    },
+    {
+      "itemId": 3,
+      "name": "update",
+      "label": "Update"
+    },
+    {
+      "itemId": 4,
+      "name": "delete",
+      "label": "Delete"
+    },
+    {
+      "itemId": 5,
+      "name": "create_table",
+      "label": "Create Table"
+    },
+    {
+      "itemId": 6,
+      "name": "create_view",
+      "label": "Create View"
+    },
+    {
+      "itemId": 7,
+      "name": "create_schema",
+      "label": "Create Schema"
+    },
+    {
+      "itemId": 8,
+      "name": "drop_table",
+      "label": "Drop Table"
+    },
+    {
+      "itemId": 9,
+      "name": "drop_view",
+      "label": "Drop View"
+    },
+    {
+      "itemId": 10,
+      "name": "drop_schema",
+      "label": "Drop Schema"
+    },
+    {
+      "itemId": 11,
+      "name": "alter_table",
+      "label": "Alter Table"
+    },
+    {
+      "itemId": 12,
+      "name": "alter_view",
+      "label": "Alter View"
+    },
+    {
+      "itemId": 13,
+      "name": "create_macro",
+      "label": "Create Macro"
+    },
+    {
+      "itemId": 14,
+      "name": "drop_macro",
+      "label": "Drop Macro"
+    },
+    {
+      "itemId": 15,
+      "name": "create_type",
+      "label": "Create Type"
+    },
+    {
+      "itemId": 16,
+      "name": "drop_type",
+      "label": "Drop Type"
+    },
+    {
+      "itemId": 17,
+      "name": "create_trigger",
+      "label": "Create Trigger"
+    },
+    {
+      "itemId": 18,
+      "name": "drop_trigger",
+      "label": "Drop Trigger"
+    },
+    {
+      "itemId": 19,
+      "name": "usage",
+      "label": "Usage"
+    },
+    {
+      "itemId": 20,
+      "name": "create_sequence",
+      "label": "Create Sequence"
+    },
+    {
+      "itemId": 21,
+      "name": "drop_sequence",
+      "label": "Drop Sequence"
+    },
+    {
+      "itemId": 22,
+      "name": "maintain",
+      "label": "Maintain"
+    },
+    {
+      "itemId": 23,
+      "name": "execute",
+      "label": "Execute"
+    },
+    {
+      "itemId": 24,
+      "name": "all",
+      "label": "All",
+      "impliedGrants": [
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "create_table",
+        "create_view",
+        "create_schema",
+        "drop_table",
+        "drop_view",
+        "drop_schema",
+        "alter_table",
+        "alter_view",
+        "create_macro",
+        "drop_macro",
+        "create_type",
+        "drop_type",
+        "create_trigger",
+        "drop_trigger",
+        "usage",
+        "create_sequence",
+        "drop_sequence",
+        "maintain"
+      ]
+    }
+  ],
+  "policyConditions": [],
+  "contextEnrichers": [],
+  "enums": [],
+  "dataMaskDef": {
+    "maskTypes": [
+      {
+        "itemId": 1,
+        "name": "MASK",
+        "label": "Redact",
+        "description": "Replace upper case letters with 'X', lower case with 'x' and digits with 'n' (text columns)",
+        "transformer": "regexp_replace(regexp_replace(regexp_replace({col}, '[A-Z]', 'X', 'g'), '[a-z]', 'x', 'g'), '[0-9]', 'n', 'g')"
+      },
+      {
+        "itemId": 2,
+        "name": "MASK_SHOW_LAST_4",
+        "label": "Partial mask: show last 4",
+        "description": "Show only the last 4 characters (text columns)",
+        "transformer": "repeat('x', greatest(length({col}) - 4, 0)) || right({col}, 4)"
+      },
+      {
+        "itemId": 3,
+        "name": "MASK_SHOW_FIRST_4",
+        "label": "Partial mask: show first 4",
+        "description": "Show only the first 4 characters (text columns)",
+        "transformer": "left({col}, 4) || repeat('x', greatest(length({col}) - 4, 0))"
+      },
+      {
+        "itemId": 4,
+        "name": "MASK_HASH",
+        "label": "Hash",
+        "description": "SHA-256 hash of the value (text columns)",
+        "transformer": "sha256({col})"
+      },
+      {
+        "itemId": 5,
+        "name": "MASK_NULL",
+        "label": "Nullify",
+        "description": "Replace the value with NULL"
+      },
+      {
+        "itemId": 6,
+        "name": "MASK_NONE",
+        "label": "Unmasked (retain original value)",
+        "description": "No masking"
+      },
+      {
+        "itemId": 12,
+        "name": "MASK_DATE_SHOW_YEAR",
+        "label": "Date: show only year",
+        "description": "Date or timestamp truncated to January 1 of its year",
+        "transformer": "date_trunc('year', {col})"
+      },
+      {
+        "itemId": 13,
+        "name": "CUSTOM",
+        "label": "Custom",
+        "description": "A custom DuckDB expression; {col} stands for the column"
+      }
+    ],
+    "accessTypes": [
+      {
+        "itemId": 1,
+        "name": "select",
+        "label": "Select"
+      }
+    ],
+    "resources": [
+      {
+        "itemId": 1,
+        "name": "catalog",
+        "type": "string",
+        "level": 10,
+        "parent": "",
+        "mandatory": true,
+        "lookupSupported": false,
+        "recursiveSupported": false,
+        "excludesSupported": true,
+        "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+        "matcherOptions": {
+          "wildCard": "false",
+          "ignoreCase": "true"
+        },
+        "validationRegEx": "",
+        "validationMessage": "",
+        "uiHint": "{ \"singleValue\":true }",
+        "label": "Catalog",
+        "description": "A catalog: an attached database, DuckLake or other. Matched case-insensitively.",
+        "isValidLeaf": false
+      },
+      {
+        "itemId": 2,
+        "name": "schema",
+        "type": "string",
+        "level": 20,
+        "parent": "catalog",
+        "mandatory": true,
+        "lookupSupported": false,
+        "recursiveSupported": false,
+        "excludesSupported": true,
+        "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+        "matcherOptions": {
+          "wildCard": "false",
+          "ignoreCase": "true"
+        },
+        "validationRegEx": "",
+        "validationMessage": "",
+        "uiHint": "{ \"singleValue\":true }",
+        "label": "Schema",
+        "description": "A schema; a nested schema is its dotted path (sales.emea).",
+        "isValidLeaf": false
+      },
+      {
+        "itemId": 3,
+        "name": "table",
+        "type": "string",
+        "level": 30,
+        "parent": "schema",
+        "mandatory": true,
+        "lookupSupported": false,
+        "recursiveSupported": false,
+        "excludesSupported": true,
+        "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+        "matcherOptions": {
+          "wildCard": "false",
+          "ignoreCase": "true"
+        },
+        "validationRegEx": "",
+        "validationMessage": "",
+        "uiHint": "{ \"singleValue\":true }",
+        "label": "Table/View",
+        "description": "A table or view.",
+        "isValidLeaf": false
+      },
+      {
+        "itemId": 4,
+        "name": "column",
+        "type": "string",
+        "level": 40,
+        "parent": "table",
+        "mandatory": true,
+        "lookupSupported": false,
+        "recursiveSupported": false,
+        "excludesSupported": true,
+        "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+        "matcherOptions": {
+          "wildCard": "false",
+          "ignoreCase": "true"
+        },
+        "validationRegEx": "",
+        "validationMessage": "",
+        "uiHint": "{ \"singleValue\":true }",
+        "label": "Column",
+        "description": "A column of the table or view. Only select is checked per column.",
+        "isValidLeaf": true
+      }
+    ]
+  },
+  "rowFilterDef": {
+    "accessTypes": [
+      {
+        "itemId": 1,
+        "name": "select",
+        "label": "Select"
+      }
+    ],
+    "resources": [
+      {
+        "itemId": 1,
+        "name": "catalog",
+        "type": "string",
+        "level": 10,
+        "parent": "",
+        "mandatory": true,
+        "lookupSupported": false,
+        "recursiveSupported": false,
+        "excludesSupported": true,
+        "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+        "matcherOptions": {
+          "wildCard": "false",
+          "ignoreCase": "true"
+        },
+        "validationRegEx": "",
+        "validationMessage": "",
+        "uiHint": "{ \"singleValue\":true }",
+        "label": "Catalog",
+        "description": "A catalog: an attached database, DuckLake or other. Matched case-insensitively.",
+        "isValidLeaf": false
+      },
+      {
+        "itemId": 2,
+        "name": "schema",
+        "type": "string",
+        "level": 20,
+        "parent": "catalog",
+        "mandatory": true,
+        "lookupSupported": false,
+        "recursiveSupported": false,
+        "excludesSupported": true,
+        "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+        "matcherOptions": {
+          "wildCard": "false",
+          "ignoreCase": "true"
+        },
+        "validationRegEx": "",
+        "validationMessage": "",
+        "uiHint": "{ \"singleValue\":true }",
+        "label": "Schema",
+        "description": "A schema; a nested schema is its dotted path (sales.emea).",
+        "isValidLeaf": false
+      },
+      {
+        "itemId": 3,
+        "name": "table",
+        "type": "string",
+        "level": 30,
+        "parent": "schema",
+        "mandatory": true,
+        "lookupSupported": false,
+        "recursiveSupported": false,
+        "excludesSupported": true,
+        "matcher": "org.apache.ranger.plugin.resourcematcher.RangerDefaultResourceMatcher",
+        "matcherOptions": {
+          "wildCard": "false",
+          "ignoreCase": "true"
+        },
+        "validationRegEx": "",
+        "validationMessage": "",
+        "uiHint": "{ \"singleValue\":true }",
+        "label": "Table/View",
+        "description": "A table or view.",
+        "isValidLeaf": true
+      }
+    ]
+  }
+}
