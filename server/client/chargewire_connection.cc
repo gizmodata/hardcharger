@@ -34,6 +34,28 @@ class QueryProgress {
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
     if (seconds < 0.5) return;
     std::ostringstream line;
+    const auto* distribution = doc.document.if_contains("distribution");
+    if (distribution && distribution->is_object()) {
+      const auto& d = distribution->as_object();
+      const auto* fragments = d.if_contains("fragments");
+      size_t done = 0, total = 0;
+      bool named_stage = false, final_stage = false;
+      if (fragments && fragments->is_array()) for (const auto& f : fragments->as_array()) {
+        if (!f.is_object()) continue;
+        ++total;
+        const auto* stage = f.as_object().if_contains("stage");
+        if (stage && stage->is_string() && !stage->as_string().empty()) named_stage = true;
+        else final_stage = true;
+        const auto* state = f.as_object().if_contains("state");
+        if (state && *state == "succeeded") ++done;
+      }
+      if (total) {
+        const auto filled = done * 20 / total;
+        line << '[' << std::string(filled, '=') << std::string(20 - filled, ' ') << "] ";
+      }
+      line << "Distributed: " << done << '/' << total << " tasks complete";
+      if (total && done == total) line << (named_stage && !final_stage ? " | next stage" : " | merging / receiving");
+    } else {
       double fraction = -1;
       if (const auto* p = doc.document.if_contains("progress"); p && p->is_object()) {
         if (const auto* f = p->as_object().if_contains("fraction"); f && f->is_number()) fraction = f->to_number<double>();
@@ -43,6 +65,7 @@ class QueryProgress {
         line << '[' << std::string(filled, '=') << std::string(20 - filled, ' ') << "] "
              << static_cast<int>(fraction * 100) << "% (estimated)";
       } else line << (doc.state == "queued" ? "Queued" : doc.state == "succeeded" ? "Receiving results" : "Running");
+    }
     line << " | " << std::fixed << std::setprecision(1) << seconds << "s";
     std::cerr << "\r\033[2K" << line.str() << std::flush;
     shown_ = true;
@@ -606,6 +629,7 @@ arrow::Result<QueryResult> ChargewireConnection::ExecuteQuery(const std::string&
     if (!config_.quiet && IsOutputTerminal() && IsErrorTerminal())
       options.on_progress = [&](const auto& doc) { progress.Report(doc); };
     options.result_partitions = config_.result_partitions;  // in order: rows show as the server sent them
+    options.follow_locations = config_.follow_locations;
     auto result = WithSession([&] { return session_->Execute(sql, options); });
     QueryResult out;
     if (!result.HasRows()) {

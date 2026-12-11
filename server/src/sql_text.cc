@@ -43,6 +43,15 @@ std::string Token::Value() const {
   return Lower(text);
 }
 
+std::optional<std::string> ParseExplainDistributed(const Piece& piece) {
+  const auto& t = piece.tokens;
+  if (t.size() < 3 || !t[0].IsWord("EXPLAIN") || !t[1].IsWord("DISTRIBUTED")) return std::nullopt;
+  // The statement is the text from the third token on.
+  const auto offset = static_cast<std::size_t>(t[2].text.data() - piece.text.data());
+  if (offset >= piece.text.size()) return std::nullopt;
+  return std::string(piece.text.substr(offset));
+}
+
 std::string Unquote(std::string_view literal) {
   if (literal.size() >= 2 && literal.front() == '$') {
     const auto tag_end = literal.find('$', 1);
@@ -115,6 +124,35 @@ std::vector<Piece> SplitStatements(duckdb_v2_connection_handle connection, std::
   }
   flush();
   return pieces;
+}
+
+std::optional<ClusterSettingCommand> ParseClusterSettingCommand(const Piece& piece) {
+  const auto& tokens = piece.tokens;
+  if (tokens.size() < 3 || (!tokens[0].IsWord("SET") && !tokens[0].IsWord("RESET")) ||
+      !tokens[tokens.size() - 2].IsWord("ON") || !tokens.back().IsWord("CLUSTER")) return std::nullopt;
+  ClusterSettingCommand command;
+  const std::size_t end = tokens.size() - 2;
+  if (end < 3 || !tokens[1].IsWord("GLOBAL")) {
+    command.error = "ON CLUSTER requires SET GLOBAL <setting> = <value> or RESET GLOBAL <setting>";
+    return command;
+  }
+  std::size_t i = 2;
+  auto identifier = [](const Token& t) {
+    return t.Is(DUCKDB_V2_TOKEN_TYPE_IDENTIFIER) || t.Is(DUCKDB_V2_TOKEN_TYPE_KEYWORD);
+  };
+  if (!identifier(tokens[i])) {
+    command.error = "ON CLUSTER requires a setting name";
+    return command;
+  }
+  ++i;
+  while (i + 1 < end && tokens[i].text == "." && identifier(tokens[i + 1])) i += 2;
+  if ((tokens[0].IsWord("RESET") && i != end) ||
+      (tokens[0].IsWord("SET") && (i + 1 >= end || (tokens[i].text != "=" && !tokens[i].IsWord("TO"))))) {
+    command.error = "invalid SET/RESET GLOBAL command before ON CLUSTER";
+    return command;
+  }
+  command.sql = std::string(piece.text.substr(0, tokens[end].text.data() - piece.text.data()));
+  return command;
 }
 
 std::optional<SettingCommand> ParseSettingCommand(const Piece& piece) {

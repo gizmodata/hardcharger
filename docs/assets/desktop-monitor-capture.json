@@ -1,21 +1,19 @@
 {
-  "captured_at": "2026-10-26",
+  "captured_at": "2026-11-05T19:13:23+00:00",
   "source_repository": "gizmodata/hardcharger",
-  "source_commit": "3107c128caf6b57f00b61a55e73c2aef76a9925a",
-  "source_note": "v2.1.0 feature preview; same UI capture test as committed source",
+  "source_note": "Captured from the 2.15.0 distributed-query development source (server 2.8.0 base); see readme-screenshots.json for complete provenance.",
   "ui_capture_command": "npx playwright test test/e2e/documentation-screenshots.spec.ts",
   "desktop_capture_command": "npx playwright test test/preview.spec.ts",
   "desktop_note": "Design preview with sample status, labeled in the UI and captions; no live desktop credentials or user database used",
-  "ui_note": "Real temporary servers and synthetic sales.orders data; Chromium captures, also verified in WebKit",
+  "ui_note": "Real temporary servers and synthetic sales.orders data; Chromium captures.",
   "files": {
-    "desktop-preview-light.png": "20fbba9705cda80f37f4d5cacbe7065f961a277312fc666e1c9750558eb28af3",
-    "desktop-preview-dark.png": "390ae704cfa6b96f68d9b987da41f913db1e984e9dc85fb29440c3e10a890440",
-    "web-ui-monitor-dark.png": "32e34b96a325bbdc0a6e86649060a3243fc07edf27508d01c43d06e7021dce66",
-    "web-ui-monitor-light.png": "1b05ac47a7d879bb80e0cb994e493e3b9a74fbe30635e867508d61980544fde5",
-    "web-ui-configuration-dark.png": "08ae44f316fd33b47b569b74d7e43c8a61f28485623a10f196826e848d4daae6",
-    "web-ui-configuration-light.png": "dc1c480a0c3f790d99e77e63947f10635b5124aae0f4d96a9061c1de4f8b63ed"
+    "desktop-preview-light.png": "ebe889cef8f9530e942b0c15364e80fd3bf04474db593500a1d87f813bd62f14",
+    "desktop-preview-dark.png": "ba1fb9331859022c817ea6680555aa4c456e6dee4d48db045ed5ffa7e335f780",
+    "web-ui-monitor-dark.png": "28edff9b2420640ac53eecb2f4bd8994332481d01111d01798dc40b70ed2eb6e",
+    "web-ui-monitor-light.png": "c5a0d1da14482c9083c51c88ba8ea395100b44c9fa64f852f946d6b9519de565",
+    "web-ui-configuration-dark.png": "c02f6e8a0b8374475903c82bac221648c2a39b2bac89ac95ff88c92e866098cb",
+    "web-ui-configuration-light.png": "f7ecc265f1d2fe75a15d8a371f68eeb3f8b3a8f1ea806cb2ada5a6f0e987be73"
   },
-  "server_version": "2.1.0",
-  "server_source_branch": "feature/loadable-extensions",
-  "server_binary_sha256": "9ec41d954ddc50d41e20a087d8a7bade96edf041145b939df4d1ddb26294c759"
+  "server_version": "2.8.0",
+  "server_binary_sha256": "7c2f3b850ba3d9a61b5e4a9d2daf63d1f128358189e6924baf0e6e5fb6a5d287"
 }

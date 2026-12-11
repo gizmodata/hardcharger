@@ -23,6 +23,7 @@ sha="${2:?commit SHA}"
 self="${3:-0}"
 
 REQUIRED=(
+  "test hooks on four CPUs (linux-arm64)"
   "web UI (build)"
   "web UI (lint, typecheck, unit tests, client provenance)"
   "build and test (linux-amd64)"
@@ -91,6 +92,7 @@ in_list() {  # needle list...
 may_skip() {  # job name
   case "$1" in
     "warm compile cache ("* | "warm sanitizer dependency caches ("* | "windows / warm compile cache ("* | "windows / sign ("*) return 0 ;;
+    "thread sanitizer (linux-arm64, "*) return 0 ;;  # its shards, and their unexpanded name when skipped
   esac
   in_list "$1" "${MAY_SKIP[@]}"
 }

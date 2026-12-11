@@ -63,6 +63,8 @@ class SensitivePaths {
   std::optional<std::string> Check(const std::string& path) const;
   // Adds DuckDB's secret directory (it can change at startup through init SQL).
   void AddSecretDirectory(const std::string& path);
+  // Adds a directory of the server's own (spilled stages, say), under `category`.
+  void AddPrivateDirectory(const std::string& path, const std::string& category);
 
  private:
   struct Entry {

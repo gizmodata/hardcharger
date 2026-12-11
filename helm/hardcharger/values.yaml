@@ -1,0 +1,107 @@
+# Hardcharger as a cluster: N nodes (a StatefulSet) that trust each other through a cluster
+# CA and see each other through a static peer list (the StatefulSet's stable names) or a
+# PostgreSQL access-control store. Every value below is the server's own option under its
+# own name (hardcharger-server --help); nothing here is specific to Kubernetes but the
+# resources themselves.
+
+image:
+  repository: ghcr.io/gizmodata/hardcharger
+  tag: ""            # empty: the chart's appVersion
+  pullPolicy: IfNotPresent
+
+cluster:
+  nodes: 3
+  # The cluster's id, shared by every node (a UUID). Empty: one is derived from the release,
+  # the same on every upgrade.
+  id: ""
+  port: 31339
+  # The nodes' second port to each other: rows of distributed statements, under the same node
+  # certificates. On the headless Service beside the cluster port; open both between the pods
+  # in any NetworkPolicy of your own.
+  exchangePort: 31340
+  role: both          # coordinator | worker | both
+  distribution: auto  # auto | off | force
+  exchangeBloomMaxBytes: 67108864  # byte ceiling per join filter
+  stageMemoryBytes: 0  # cap on staged rows per node, past which they spill to disk (0: none; they live in the engine's buffer pool, under the memory limit)
+  heartbeatSeconds: 2
+  # Where clients reach each node's own client port, as a URL with $(POD_NAME) for the
+  # node's name: a client that asks for it (hardcharger --follow-locations) then reads a
+  # scan's shares straight from the nodes instead of through the one it asked. Only for
+  # clients that can reach the pods themselves (in-cluster, or a per-pod ingress); empty: off.
+  # e.g. "http://$(POD_NAME).lake-hardcharger-headless.default.svc:31337/chargewire"
+  clientUrl: ""
+  # Node certificates: "generated" (the chart mints a cluster CA and a certificate per node
+  # with Helm's own functions; each node's identity is its name, as the certificate's CN) or
+  # "secret" (a Secret you provide, with cluster-ca.pem and <pod name>.pem / <pod name>.key
+  # for every pod, as `hardcharger cluster-cert create-node` or cert-manager writes them,
+  # with the hardcharger://<cluster id>/<pod name> URI identity).
+  certificates: generated
+  certificatesSecret: ""
+  certificateDays: 825
+  # Mint new node certificates under the kept CA on this upgrade (set for one upgrade when
+  # they near their end; the nodes restart to load them).
+  regenerateCertificates: false
+
+server:
+  port: 31337
+  healthPort: 31338
+  database: ":memory:"   # every node its own; the cluster's data lives in the lake (initSql)
+  # The server's scratch space (query profiles, staged rows spilled past the memory budget)
+  # on an emptyDir, so it never fills the container's writable layer; a size limit evicts the
+  # pod rather than the node's disk running out ("" for none).
+  scratchVolume:
+    enabled: true
+    sizeLimit: ""
+  webUi: true
+  logFormat: json
+  enableInstrumentation: true
+  # SQL every node runs at startup: attach the storage the nodes share (a DuckLake, Parquet
+  # on object storage), create secrets, USE the lake.
+  initSql: |
+    -- ATTACH 'ducklake:postgres:host=db dbname=lake' AS lake (DATA_PATH 's3://bucket/lake/');
+    -- USE lake;
+  # More options, as HARDCHARGER_<NAME> environment variables ({ MAX_SESSIONS: "100" }).
+  extraEnv: {}
+
+auth:
+  adminUsername: hardcharger
+  # Empty: generated at install and kept across upgrades.
+  adminPassword: ""
+  secretKey: ""
+  # A Secret of yours with keys HARDCHARGER_ADMIN_PASSWORD and HARDCHARGER_SECRET_KEY instead.
+  existingSecret: ""
+
+# A PostgreSQL access-control store (users, roles, grants, and the cluster's membership
+# and object log). Empty: the nodes find each other through the peer list, and objects
+# made by SQL on one node stay there.
+rbacStore:
+  uri: ""
+  existingSecret: ""   # a Secret with key HARDCHARGER_RBAC_STORE_URI instead
+  shared: false
+
+# The client port: a Service clients reach. Keep the cluster port off every Ingress.
+service:
+  type: ClusterIP
+  annotations: {}
+
+# Volumes every node mounts (shared storage mounted by the cluster's nodes, a PVC of
+# credentials): Kubernetes volume and volumeMount lists, as they are. A distributed
+# statement reads files every node can reach at the same path (or a lake on object storage).
+extraVolumes: []
+extraVolumeMounts: []
+extraVolumeMounts: []
+
+# The image runs as its own user (uid and gid 999); the pod's fsGroup lets that user read
+# the mounted certificates and keys (mode 0440, owned by root).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 999
+  runAsGroup: 999
+  fsGroup: 999
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+terminationGracePeriodSeconds: 330

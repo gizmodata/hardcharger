@@ -141,7 +141,7 @@ def test_ctrl_c_stops_waiting(server, holder_for):
 @pytest.mark.skipif(sys.platform == "win32", reason="pexpect needs a POSIX pty")
 def test_a_terminal_shows_a_countdown(server, holder_for, tmp_path):
     holder = holder_for(resuming=1, retry_after="3")
-    child = pexpect.spawn(command=str(CLIENT_BINARY), args=args(server, holder)[1:],
+    child = pexpect.spawn(use_poll=True, command=str(CLIENT_BINARY), args=args(server, holder)[1:],
                           env={**env(server), "HOME": str(tmp_path)}, encoding="utf-8", dimensions=(40, 200),
                           timeout=30)
     try:

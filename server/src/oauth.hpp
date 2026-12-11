@@ -33,6 +33,8 @@ class OAuthBrowserSignIn : public chargewire::BrowserSignInProvider {
     std::string public_origin;
     std::string authorization_endpoint;
     std::string token_endpoint;
+    // CAs (PEM) trusted for the token endpoint in addition to the system's.
+    std::string ca_file;
     // Signs the user in with the provider's ID token (the authenticator's token_exchange).
     std::function<chargewire::Principal(std::string_view id_token)> sign_in;
   };

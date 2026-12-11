@@ -244,6 +244,18 @@ struct AlterOwnerCommand {
   Grantee new_owner;
 };
 
+// SHOW NAME HOLDERS: the names of catalogs each server holds its own copy of that servers
+// sharing the store hold (RbacEngine::ReconcileHeldNames), and this server's conflicts.
+// RELEASE NAME TABLE | VIEW | SCHEMA catalog.schema[.name] (the administrator): forget the
+// name's records (owner, grants, policies) and its holders on every server, so its next
+// creator owns it.
+struct NameHoldersCommand {
+  bool release = false;
+  enum class Kind { kTable, kView, kSchema };
+  Kind kind = Kind::kTable;
+  QualifiedName target;
+};
+
 // SHOW GRANTS [FOR | TO] [USER | ROLE] name ; bare SHOW GRANTS = the caller.
 struct ShowGrantsCommand {
   std::optional<Grantee> principal;
@@ -256,7 +268,7 @@ using RbacCommand =
                  CreateRowPolicyCommand, DropRowPolicyCommand, CreateMaskingPolicyCommand,
                  DropMaskingPolicyCommand, SetColumnMaskCommand, ShowPoliciesCommand, TenantCommand,
                  CatalogTenantCommand, TenantDefaultCatalogCommand, ShowTenantsCommand,
-                 SetRoleCommand, GroupMappingCommand, ScopedTokenCommand>;
+                 SetRoleCommand, GroupMappingCommand, ScopedTokenCommand, NameHoldersCommand>;
 
 // True when `sql` begins like an access-control statement (GRANT, REVOKE,
 // CREATE/ALTER/DROP USER or ROLE, ALTER TABLE|VIEW ... OWNER TO, SHOW GRANTS).

@@ -1,0 +1,11 @@
+Hardcharger cluster "{{ .Release.Name }}": {{ .Values.cluster.nodes }} node(s), cluster id {{ include "hardcharger.clusterId" . }}.
+
+Clients: the Service {{ include "hardcharger.fullname" . }} on port {{ .Values.server.port }} (sessions stick to a node).
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "hardcharger.fullname" . }} {{ .Values.server.port }}
+  hardcharger --no-tls --port {{ .Values.server.port }} --username {{ .Values.auth.adminUsername }}
+The administrator's password: kubectl -n {{ .Release.Namespace }} get secret {{ .Values.auth.existingSecret | default (printf "%s-auth" (include "hardcharger.fullname" .)) }} -o jsonpath='{.data.HARDCHARGER_ADMIN_PASSWORD}' | base64 -d
+
+See the cluster:  SELECT node_name, state, alive FROM hardcharger_cluster_members();
+Check it:         SELECT * FROM hardcharger_cluster_check() WHERE status <> 'ok';
+Membership:       {{ if or .Values.rbacStore.uri .Values.rbacStore.existingSecret }}the PostgreSQL store{{ else }}the peer list of the {{ .Values.cluster.nodes }} pods (set rbacStore.uri for a store){{ end }}.
+Shared storage:   attach it in server.initSql (the nodes must see the same catalogs).

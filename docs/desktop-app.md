@@ -66,7 +66,8 @@ also closes its query-detail windows and ends their observer sessions. Cancellin
 transaction-close prompt keeps those windows open too. Closing the desktop
 dashboard still leaves the server running in the menu bar or system tray.
 On macOS, the **Window** menu lists open workspaces and query inspectors, including
-windows behind the dashboard.
+windows behind the dashboard. Clicking the Dock icon returns to the window you were
+using. With no visible window, it opens the dashboard.
 
 ## Connect other programs on this computer
 
@@ -163,10 +164,85 @@ network; it sends credentials and SQL without encryption.
 
 ## Monitor and configure the server
 
+Since Hardcharger 2.15 the desktop app can join its server to a cluster, run a small local
+cluster for trying distributed queries, and monitor any cluster. The
+[distributed query guide](distributed.md) explains clusters themselves.
+
+### Connect to an existing cluster
+
+In the SQL workspace, choose **Cluster → Connect to a cluster**. Enter a node's
+client address and sign in as an unrestricted administrator. The **Server** selector
+switches between this server and saved remote connections. This works with the desktop's
+local server stopped too. You can also save the connection under **Settings → Remote servers**.
+
+The Cluster page shows the connected node, cluster UUID, membership and node health,
+plus active statements across the nodes. It refreshes every five seconds and names nodes
+that fail to answer. Expand **Distributed fragments** on a statement to see its distribution
+details. **SQL Monitor** on an individual node retains its query history and detailed profiles.
+Membership is visible without instrumentation; active work requires instrumentation on
+the participating nodes. Monitoring opens its own session and does not use an editor's transaction.
+
+### Try a local cluster on this computer
+
+To check distributed queries without other machines, stop the local server, choose
+**Settings → Join a cluster → Local cluster on this computer (testing)**, pick 2, 3 or 4
+nodes, save and start. The desktop's server then starts that many nodes in all: itself
+(`node-1`) and worker copies of the bundled server. The workers listen on 127.0.0.1 only,
+whatever the network settings, and use a throwaway cluster certificate authority made at
+each start. Threads and memory are split evenly between the nodes. The workers stop with
+the server, including when the app quits or the server crashes. Their folders, logs,
+certificates and sample data are in `Hardcharger-local-cluster` beside the database.
+
+Open **Cluster** in the SQL workspace. Under the membership table (**Cluster · 3 of 3
+nodes alive**), the **Local cluster** panel lists the processes: **Stop worker** stops one
+and **Kill** ends it as a crash would; **Start worker** brings it back. **Create TPC-H
+sample** writes TPC-H at the chosen scale factor (0.1, 1 or 10) to a DuckLake that every
+node attaches read-only as `tpch_sf0_1`, `tpch_sf1` or `tpch_sf10`, so a query such as
+`SELECT l_returnflag, count(*) FROM tpch_sf1.lineitem GROUP BY l_returnflag` can run
+across the nodes. A local cluster checks that distributed queries work; all nodes share
+this machine, so it is not a speed test. Choose **Standalone server**, save and start to
+turn it off. A local cluster can't be combined with joining another cluster, and with
+access control on it needs a PostgreSQL access-control store.
+
+![Desktop settings with a three-node local cluster selected](assets/desktop-local-cluster-setup.png)
+
+### Join the desktop's local server to a cluster
+
+1. Stop the local server and enable **Settings → Network access**. Choose an address
+   reachable by the other nodes and complete the client-facing TLS and administrator settings.
+2. Under **Join a cluster**, select **Join an existing cluster**.
+3. Supply the existing cluster's UUID and shared key, a unique node name, a separate
+   cluster port and its advertised address. Supply the cluster CA certificate and this
+   node's certificate and private-key paths. These are separate from the client-facing
+   certificate; the node certificate must match its selected identity convention.
+4. Enter peer cluster URLs, one per line. Configure peers to discover this node too, or
+   configure the shared PostgreSQL access-control store under Server options. Nodes also
+   need access to the shared data they query.
+5. Choose the node role and distribution policy, save, and start. Open **Cluster** in
+   the workspace to verify that the node joined and its peers are alive.
+
+![Desktop cluster setup with example node addresses and certificate paths; shared key concealed](assets/desktop-cluster-setup-light.png)
+
+The shared key uses the OS credential store and is omitted from exported YAML and
+the generated server YAML. Mutual TLS is the default for node traffic. Plaintext peers
+are an explicit development option. The server validates certificate files and the full
+configuration when it starts; startup errors appear on the dashboard and in Logs.
+
+To leave, stop the server, choose **Standalone server**, save and start again. This sets
+`cluster_enabled: false` and preserves the cluster UUID, node name, ports, peers, certificate
+paths, role, distribution policy, advanced options and saved shared key. Select **Join an
+existing cluster**, save and start to reuse them. YAML import/export preserves the same
+boolean and public settings; secrets stay in the OS credential store. Existing YAML without
+the boolean keeps its previous behavior. Update other nodes' peer lists separately.
+Quitting the desktop app stops its node, and sleep can
+make it unreachable; use a managed server deployment for nodes that must stay available.
+
 The workspace includes the same administrator tabs as the server's browser-based `--web-ui`:
 
 - **SQL Monitor** shows active work, recent outcomes, timeouts, queue status and captured
   profiles. Enable `enable_instrumentation` in desktop Server options, save, and restart.
+  The editor's **Profile** control (Off, Standard, Detailed) turns profile capture on for that
+  tab's session, without a `SET`.
 - **Server Configuration** shows session and global values and allows supported runtime
   edits and resets, even without instrumentation.
 

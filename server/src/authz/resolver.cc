@@ -3,17 +3,30 @@
 
 #include <openssl/evp.h>
 
+#include <algorithm>
+
 #include <duckdb.hpp>
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/macro_catalog_entry.hpp>
+#include <duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry_retriever.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/view_catalog_entry.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/database_manager.hpp>
+#include <duckdb/parser/expression/cast_expression.hpp>
+#include <duckdb/parser/expression/function_expression.hpp>
+#include <duckdb/parser/expression/star_expression.hpp>
+#include <duckdb/parser/expression/type_expression.hpp>
+#include <duckdb/parser/parsed_expression_iterator.hpp>
+#include <duckdb/parser/query_node/select_node.hpp>
 #include <duckdb/parser/statement/select_statement.hpp>
+#include <duckdb/parser/tableref/basetableref.hpp>
+#include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/binder.hpp>
+#include <duckdb/planner/expression/bound_function_expression.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
 
 #include <duckdb/main/extension_entries.hpp>
 
@@ -90,6 +103,62 @@ arrow::Result<dd::optional_ptr<dd::CatalogEntry>> FindEntry(dd::ClientContext& c
     }
   }
   return entry;
+}
+
+// Pin built-in calls before sending a view's SELECT to another session. A
+// view-local macro, volatile scalar, or row-expanding expression stays local.
+bool QualifyViewExpression(dd::ParsedExpression& expr, dd::CatalogEntryRetriever& lookup, bool& check_overloads) {
+  using Kind = dd::ExpressionClass;
+  switch (expr.GetExpressionClass()) {
+    case Kind::COLUMN_REF:
+    case Kind::CONSTANT:
+      return true;
+    case Kind::STAR: {
+      auto& star = expr.Cast<dd::StarExpression>();
+      if (star.IsColumns() || star.Expression()) return false;
+      for (auto& [name, replacement] : star.ReplaceListMutable()) {
+        if (!QualifyViewExpression(*replacement, lookup, check_overloads)) return false;
+      }
+      return true;
+    }
+    case Kind::FUNCTION: {
+      auto& call = expr.Cast<dd::FunctionExpression>();
+      const auto name = dd::Binder::BindTableName(lookup, call.GetQualifiedName());
+      auto entry = lookup.GetEntry(dd::EntryLookupInfo(dd::CatalogType::SCALAR_FUNCTION_ENTRY, name),
+                                   dd::OnEntryNotFound::RETURN_NULL);
+      if (!entry || entry->type != dd::CatalogType::SCALAR_FUNCTION_ENTRY || !entry->ParentCatalog().IsSystemCatalog()) return false;
+      const auto& overloads = entry->Cast<dd::ScalarFunctionCatalogEntry>().functions.functions;
+      const auto consistent = std::count_if(overloads.begin(), overloads.end(), [](const auto& overload) {
+        return overload->GetStability() == dd::FunctionStability::CONSISTENT;
+      });
+      if (!consistent) return false;
+      if (static_cast<std::size_t>(consistent) < overloads.size()) check_overloads = true;
+      call.SetQualifiedName(entry->ParentSchema().GetQualifiedName(entry->name));
+      call.IsOperatorMutable() = false;  // print the qualified call even for infix operators
+      break;
+    }
+    case Kind::CAST: {
+      auto& cast = expr.Cast<dd::CastExpression>();
+      auto& target = cast.TargetTypeMutable();
+      if (!target.GetChildren().empty()) return false;
+      auto type = lookup.GetType(dd::Binder::BindTableName(lookup, target.GetQualifiedName()), dd::OnEntryNotFound::RETURN_NULL);
+      const dd::QualifiedName builtin(dd::Identifier("system"), dd::Identifier("main"), target.GetTypeName());
+      if (type.id() == dd::LogicalTypeId::INVALID || type != lookup.GetType(builtin, dd::OnEntryNotFound::RETURN_NULL)) return false;
+      target.SetQualifiedName(builtin);
+      return QualifyViewExpression(*cast.ChildMutable(), lookup, check_overloads);
+    }
+    case Kind::COMPARISON:
+    case Kind::CONJUNCTION:
+    case Kind::CASE:
+      break;
+    default:
+      return false;
+  }
+  bool safe = true;
+  dd::ParsedExpressionIterator::EnumerateChildren(expr, [&](dd::ParsedExpression& child) {
+    safe = safe && QualifyViewExpression(child, lookup, check_overloads);
+  });
+  return safe;
 }
 
 }  // namespace
@@ -186,6 +255,81 @@ arrow::Result<ObjectPath> SessionObjectResolver::ResolveSequence(const Qualified
   }));
   if (!found) return AccessControlError("sequence " + name.ToString() + " does not exist");
   return resolved;
+}
+
+std::optional<SessionObjectResolver::ScanView> SessionObjectResolver::ResolveScanView(const QualifiedName& name) {
+  std::optional<ScanView> result;
+  const auto status = InTransaction(connection_, [&]() -> arrow::Status {
+    auto& context = *connection_.context;
+    ARROW_ASSIGN_OR_RAISE(auto entry, FindEntry(context, dd::CatalogType::TABLE_ENTRY, name));
+    if (!entry || entry->internal || entry->type != dd::CatalogType::VIEW_ENTRY) return arrow::Status::OK();
+    auto& view = entry->Cast<dd::ViewCatalogEntry>();
+    if (view.security_type != dd::ViewSecurityType::REGULAR_VIEW) return arrow::Status::OK();
+    auto query = view.GetQuery().Copy();
+    auto& node = *query->Cast<dd::SelectStatement>().node;
+    if (node.type != dd::QueryNodeType::SELECT_NODE) return arrow::Status::OK();
+    auto& select = node.Cast<dd::SelectNode>();
+    if (!select.from_table || !select.modifiers.empty() || !select.cte_map.map.empty() || select.where_clause ||
+        select.having || select.qualify || select.sample || select.from_table->sample ||
+        !select.groups.grouping_sets.empty() || !select.groups.group_expressions.empty() ||
+        select.aggregate_handling != dd::AggregateHandling::STANDARD_HANDLING) return arrow::Status::OK();
+
+    // DuckDB's view binder prefers the view's schema, then its catalog even for
+    // a schema-qualified lookup. The Hardcharger scope also applies to functions.
+    auto& schema = view.ParentSchema();
+    auto& catalog = view.ParentCatalog();
+    dd::CatalogEntryRetriever lookup(context);
+    lookup.SetSearchPath({dd::CatalogSearchEntry::FromSchemaPath(catalog.GetName(), schema.GetSchemaPath()),
+                          dd::CatalogSearchEntry(catalog.GetName(), dd::Identifier(), true)});
+    lookup.SetNameScope(dd::HardchargerNameScope::Of(view, "view"));
+    bool check_overloads = false;
+    auto& from = *select.from_table;
+    if (from.type == dd::TableReferenceType::BASE_TABLE) {
+      auto& base = from.Cast<dd::BaseTableRef>();
+      auto source = lookup.GetEntry(dd::EntryLookupInfo(dd::CatalogType::TABLE_ENTRY,
+                                        dd::Binder::BindTableName(lookup, base.GetQualifiedName())), dd::OnEntryNotFound::RETURN_NULL);
+      if (!source || source->type != dd::CatalogType::TABLE_ENTRY) return arrow::Status::OK();
+      base.SetQualifiedName(source->ParentSchema().GetQualifiedName(source->name));
+    } else if (from.type == dd::TableReferenceType::TABLE_FUNCTION) {
+      auto& reader = from.Cast<dd::TableFunctionRef>();
+      if (reader.subquery || !reader.function || reader.function->GetExpressionClass() != dd::ExpressionClass::FUNCTION ||
+          reader.with_ordinality != dd::OrdinalityType::WITHOUT_ORDINALITY) return arrow::Status::OK();
+      auto& call = reader.function->Cast<dd::FunctionExpression>();
+      auto source = lookup.GetEntry(dd::EntryLookupInfo(dd::CatalogType::TABLE_FUNCTION_ENTRY,
+                                        dd::Binder::BindTableName(lookup, call.GetQualifiedName())), dd::OnEntryNotFound::RETURN_NULL);
+      if (!source || source->type != dd::CatalogType::TABLE_FUNCTION_ENTRY || !source->ParentCatalog().IsSystemCatalog()) return arrow::Status::OK();
+      call.SetQualifiedName(source->ParentSchema().GetQualifiedName(source->name));
+      for (auto& arg : call.GetArgumentsMutable()) {
+        if (!QualifyViewExpression(*arg.GetExpressionMutable(), lookup, check_overloads) || check_overloads) {
+          return arrow::Status::OK();  // reader arguments are evaluated during binding
+        }
+      }
+    } else {
+      return arrow::Status::OK();
+    }
+    for (auto& column : select.select_list) {
+      if (!QualifyViewExpression(*column, lookup, check_overloads)) return arrow::Status::OK();
+    }
+    if (check_overloads) {
+      // Some overloads of an operator depend on the session (e.g. timestamp
+      // arithmetic). Check the actual overloads before optimization can fold them.
+      auto copy = query->Copy();
+      auto bound = dd::Binder::CreateBinder(context)->Bind(*copy);
+      if (bound.plan->type != dd::LogicalOperatorType::LOGICAL_PROJECTION) return arrow::Status::OK();
+      bool safe = true;
+      for (auto& expr : bound.plan->expressions) {
+        dd::ExpressionIterator::EnumerateExpression(expr, [&](dd::Expression& child) {
+          if (child.GetExpressionClass() == dd::ExpressionClass::BOUND_FUNCTION &&
+              child.Cast<dd::BoundFunctionExpression>().Function().GetStability() != dd::FunctionStability::CONSISTENT) safe = false;
+        });
+      }
+      if (!safe) return arrow::Status::OK();
+    }
+    view.BindView(context);
+    result = ScanView{query->ToString(), ViewColumnNames(view)};
+    return arrow::Status::OK();
+  });
+  return status.ok() ? result : std::nullopt;
 }
 
 bool SessionObjectResolver::IsTableMacro(const QualifiedName& name) {

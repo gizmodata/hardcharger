@@ -70,15 +70,15 @@ class ObjectResolver {
 
   // Policy SQL tried against the real table before it is stored (a dry-run
   // bind). The defaults accept; Hardcharger's DuckDB resolver checks.
-  virtual arrow::Status CheckRowPredicate(const ResolvedObject& table,
-                                          const std::string& predicate) {
+  virtual arrow::Status CheckRowPredicate(const ResolvedObject& /*table*/,
+                                          const std::string& /*predicate*/) {
     return arrow::Status::OK();
   }
-  virtual arrow::Status CheckMaskingPolicy(const MaskingPolicyRecord& policy) {
+  virtual arrow::Status CheckMaskingPolicy(const MaskingPolicyRecord& /*policy*/) {
     return arrow::Status::OK();
   }
-  virtual arrow::Status CheckMaskBinding(const ResolvedObject& table, const std::string& column,
-                                         const MaskingPolicyRecord& policy) {
+  virtual arrow::Status CheckMaskBinding(const ResolvedObject& /*table*/, const std::string& /*column*/,
+                                         const MaskingPolicyRecord& /*policy*/) {
     return arrow::Status::OK();
   }
 };
@@ -118,9 +118,14 @@ class RbacEngine {
     std::chrono::milliseconds policy_service_timeout{2000};
     // The longest one store round trip may take (rbac_store_timeout_seconds).
     std::chrono::milliseconds store_timeout{10000};
+    // How long opening the store is retried at startup (StoreOptions::startup_timeout).
+    std::chrono::seconds store_startup_timeout{0};
     // This server's cluster_id, which the store must belong to unless store_shared.
     std::string cluster_id;
     bool store_shared = false;
+    // This server as a holder of per-server names (Snapshot::holders); empty: "local".
+    std::string server_holder;
+    bool cluster_mode = false;  // a cluster node whose membership is the store (ServerState::cluster_mode)
     // How old the snapshot may grow while the store does not answer before store users
     // are refused (rbac_max_snapshot_age_seconds); 0: no limit.
     std::chrono::seconds max_snapshot_age{0};
@@ -150,6 +155,8 @@ class RbacEngine {
 
   // The snapshot every check reads. Never null.
   std::shared_ptr<const Snapshot> snapshot() const;
+  // The store's data version, read now (a round trip).
+  arrow::Result<int64_t> StoreDataVersion() const;
 
   // Reload when the store's version moved (another replica wrote).
   arrow::Status Refresh();
@@ -194,8 +201,114 @@ class RbacEngine {
   // Object lifetime changes include grants and policy bindings, not just ownership.
   // A schema includes its descendants; a table includes its trigger owner records.
   arrow::Status ForgetObject(const ObjectPath& object, ObjectType type, ObjectAccessRecords* previous = nullptr);
+  // A schema's records, and those of what is in it, except the objects in it another
+  // principal than `actor` owns (their owner, grants, policies and triggers stay): a schema
+  // dropped by its owner who is not the administrator, on a store servers share.
+  // Whether `actor` may forget, move or rewrite a name's records: the administrator, the
+  // records' owner (a user, or a role the user holds), or anyone when nobody owns them.
+  bool MayChangeNameRecords(const Principal& actor, const ObjectPath& object, ObjectType type) const;
+  // The refusal for a statement that would take a name whose records another principal owns.
+  std::string NameHeldMessage(const ObjectPath& object, ObjectType type) const;
+  // On a store servers share: each of these schemas, tables and views (of catalogs each server
+  // holds its own copy of) that has no owner on record becomes the administrator's. They were
+  // made outside access control (init SQL, an attached file's own objects): without an owner,
+  // a user could claim the name from a server that lacks it and own this server's object. A
+  // view's record carries no definition hash, so it still reads with each reader's own rights
+  // (only a record of the view's own body makes it read with its owner's).
+  // On a store servers share, the holders registry (Snapshot::holders) for this server's
+  // own objects of catalogs each server holds its own copy of (`objects`: every schema, table
+  // and view there). Each one:
+  //  - with no owner on record becomes the administrator's (made outside access control:
+  //    init SQL, an attached file's objects), and this server holds it;
+  //  - the administrator's, or recorded before the store kept holders: this server holds it;
+  //  - another principal's that this server doesn't hold on record: a conflict (that
+  //    principal made the name on another server first). Logged as an error and listed by
+  //    SHOW NAME HOLDERS; the records don't apply here (Snapshot::Check), nothing is taken.
+  // `startup`: also stop holding names of those kinds this server no longer has (nothing
+  // else runs statements yet). A view's record carries no definition hash, so it reads with
+  // each reader's own rights.
+  // An object this server has, and the holder of its name ("" for this server: CatalogHolder).
+  struct HeldObject {
+    ObjectPath object;
+    ObjectType type = ObjectType::kTable;
+    std::string here;
+  };
+  // Every object of `listed` catalogs; `unlisted`: catalogs that could not be listed ("*":
+  // none could), whose names count as conflicts here and are never released.
+  arrow::Status ReconcileHeldNames(const std::vector<HeldObject>& objects, const std::set<std::string>& listed,
+                                   const std::set<std::string>& unlisted, bool startup);
+  // This server's object of a per-server name on a shared store: hold it (true when this
+  // server did not hold it before), or no longer hold it.
+  // What a catalog is (ClassifyCatalog) and who holds its names (CatalogHolder; "" for this
+  // server), as the plan check or the listing last saw it.
+  struct CatalogInfo {
+    CatalogClass cls = CatalogClass::kLocal;
+    std::string type;
+    std::string holder;
+  };
+  void NoteCatalog(const std::string& catalog, CatalogInfo info);
+  const std::shared_ptr<PendingAttachments>& pending_attachments() const { return store_->pending_attachments(); }
+  // This server's conflicts (Snapshot::ConflictHere), now and in every later snapshot.
+  void ApplyConflicts(std::set<std::string> keys);
+  // Rule for users' objects while several servers share the store (UsersCreateInSharedMode):
+  // refused (a "Hardcharger blocked" status) when `object` may not be made in its catalog now.
+  // A snapshot that says this server is alone is not trusted: the servers on record are read
+  // again (a server that just started).
+  arrow::Status CheckSharedCreate(const ObjectPath& object, ObjectType type, const Principal& actor);
+  // `snap` with the servers on record now when it says this server is alone on a store other
+  // servers may share (a statement that creates something: its plan check).
+  arrow::Result<std::shared_ptr<const Snapshot>> WithServersNow(std::shared_ptr<const Snapshot> snap);
+  // The holder of names in `catalog` on this server: the catalog's own (a shared database),
+  // else this server (Snapshot::local_holder).
+  std::string HolderHere(const Snapshot& snap, const std::string& catalog) const;
+  std::optional<CatalogInfo> CatalogInfoOf(const std::string& catalog) const;
+  arrow::Result<bool> AddHolder(const ObjectPath& object, ObjectType type);
+  arrow::Status RemoveHolder(const ObjectPath& object, ObjectType type);
+  // This server's object of a per-server name on a shared store is gone (a drop, a rename's
+  // source): this server no longer holds it (nor, for a schema, anything in it), and the
+  // name's records are forgotten only when no other server holds it and `actor` may change
+  // them (MayChangeNameRecords). For a schema dropped by its owner, what others own in it
+  // stays. `absent_here`: an administrator's DROP ... IF EXISTS of a name this server has no
+  // object of: servers not on record (kHoldersUnknown) count as holders too.
+  arrow::Status ReleaseHere(const ObjectPath& object, ObjectType type, const Principal& actor, bool absent_here);
+  // Whether a drop here by `actor` forgets the name's records (ReleaseHere).
+  bool DropForgets(const Principal& actor, const ObjectPath& object, ObjectType type, bool absent_here) const;
+  // The servers other than this one holding the name, for messages ("" when none).
+  std::string OtherHolders(const ObjectPath& object, ObjectType type, bool absent_here) const;
+  // RELEASE NAME (the administrator): forget a name's records and holders everywhere.
+  // SHOW NAME HOLDERS: the names on record with their holders, and this server's conflicts.
+  std::vector<std::pair<ObjectPath, ObjectType>> HeldNameConflicts() const;
+  // `held_elsewhere`: the destination is in a catalog each server holds its own copy of, on
+  // a store other servers share (ClaimPerServerName): refused when the store has records
+  // for the destination's name, which may be another server's object of that name.
   arrow::Status CopyObjectAccess(const ObjectPath& object, ObjectType type, const ObjectPath& destination,
-                                 ObjectAccessRecords* previous = nullptr);
+                                 ObjectAccessRecords* previous = nullptr, bool held_elsewhere = false);
+  // A new object's name in a catalog each server holds its own copy of (a DuckDB catalog),
+  // on a store other servers share: the store's records for the name (owner, grants,
+  // policies) may be those of another server's object of that name, so they are never
+  // forgotten, and never taken over by another principal. In one store transaction:
+  //  - no records: `owner` becomes the owner (none for a catalog_access principal,
+  //    `rules_only`), kNew;
+  //  - the records' owner is `owner` (the same user): its owner record is written again
+  //    (the view's definition hash), and `previous` gets the one it replaced, kOwn;
+  //  - `owner` is the administrator and the records are the administrator's (or nobody owns
+  //    them): every record stays as it is, kKept;
+  //  - otherwise refused ("Hardcharger blocked ...", naming the owner and DROP ... IF EXISTS,
+  //    the administrator's way to free the name), and nothing changes: a create never leaves
+  //    the new object owned by a principal other than its creator.
+  enum class PerServerName { kNew, kOwn, kKept };
+  arrow::Result<PerServerName> ClaimPerServerName(const ObjectPath& object, ObjectType type, const Principal& owner,
+                                                  bool rules_only, const std::string& definition_hash,
+                                                  std::optional<OwnerRecord>* previous, bool* held_added = nullptr);
+  // Whether other servers may share this store (RbacStore::shared_by_servers).
+  bool store_shared_by_servers() const;
+  // A drop or rename on this server whose store cleanup failed (the store did not answer):
+  // the name's records are known to be left over, so a new object of that name here
+  // forgets them first, as on a store no other server shares (ClaimPerServerName is not
+  // asked). Kept for this process's lifetime, until such a creation cleans them.
+  void NoteCleanupOwed(const ObjectPath& object, ObjectType type);
+  bool CleanupOwed(const ObjectPath& object, ObjectType type) const;
+  void CleanupDone(const ObjectPath& object, ObjectType type);
   arrow::Status RestoreObjectAccess(const ObjectPath& object, ObjectType type, const ObjectAccessRecords& records);
   // Puts an owner record back as it was.
   arrow::Status PutOwner(const OwnerRecord& record);
@@ -246,6 +359,8 @@ class RbacEngine {
   explicit RbacEngine(Options options) : options_(std::move(options)) {}
   void PollLoop();
   void Publish(std::shared_ptr<const Snapshot> snapshot);
+  // The current snapshot with the registry read again (RbacStore::BeatHolder): same version.
+  void PublishServerState(std::shared_ptr<const ServerState> state);
   // Writes one owner change (`record`, or nullptr to remove `object`'s) and publishes it:
   // applied to the snapshot in memory when the store committed it right on top of that
   // snapshot's version, else by reading the store again. A CREATE or DROP then costs a
@@ -267,6 +382,14 @@ class RbacEngine {
   std::atomic<bool> store_up_{true};
   int64_t outage_started_ns_ = 0;  // the poller's: when the store stopped answering
   int64_t outage_logged_ns_ = 0;   // ... and when that was last logged
+  int64_t last_beat_ns_ = 0;       // the poller's: when it last ran TouchHolder
+
+  mutable Mutex owed_mutex_;
+  std::vector<std::pair<ObjectPath, ObjectType>> owed_cleanups_ HC_GUARDED_BY(owed_mutex_);
+  std::vector<std::pair<ObjectPath, ObjectType>> conflicts_ HC_GUARDED_BY(owed_mutex_);  // ReconcileHeldNames
+  std::set<std::string> unlisted_catalogs_ HC_GUARDED_BY(owed_mutex_);  // ReconcileHeldNames, folded
+  mutable std::mutex catalogs_mutex_;
+  std::map<std::string, CatalogInfo> catalogs_;  // NoteCatalog, by lower-case name
 
   Mutex poll_mutex_;
   std::condition_variable poll_cv_;

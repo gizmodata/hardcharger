@@ -26,10 +26,12 @@
 #include <arrow/result.h>
 #include <arrow/status.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,6 +49,16 @@ class Connection;
 }  // namespace duckdb
 
 namespace hardcharger::authz {
+
+// The keys to reread from canonical store rows, grouped by table. A whole group is
+// invalidated for a cascading deletion when the constituent keys are not known.
+struct StoreChanges {
+  std::map<std::string, std::set<std::string>> groups;
+  void Key(const char* group, const std::string& key);
+  void All(const char* group);
+  std::string Encode() const;
+  bool Append(const std::string& encoded);
+};
 
 class StoreTransaction;
 class StoreLink;
@@ -74,10 +86,22 @@ struct StoreOptions {
   // PostgreSQL it also sets libpq's connect_timeout, TCP keepalives, tcp_user_timeout and
   // the session's statement_timeout, each unless the connection string sets it.
   std::chrono::milliseconds timeout{10000};
+  // How long Open() keeps trying while the store can't be reached yet
+  // (rbac_store_startup_timeout_seconds): attempts 0.5 s, 1 s, 2 s, ... (at most 10 s) apart,
+  // each logged. Only errors that waiting can fix are retried (StoreOpenIsRetryable). 0: one
+  // attempt. Nothing after Open() retries: statements fail after `timeout`.
+  std::chrono::milliseconds startup_timeout{0};
   // This server's cluster (cluster_id), or empty. The store records the first cluster
   // that opens it and refuses another one, unless `shared`.
   std::string cluster_id;
   bool shared = false;  // rbac_store_shared: several clusters share users, roles and grants
+  // This server as a holder of per-server names (Snapshot::holders, Snapshot::local_holder).
+  std::string holder = "local";
+  // This process (ServerState::local_instance): tells this server's holder row from another
+  // process's under the same holder id.
+  std::string instance;
+  // A cluster node whose membership is this store (ServerState::cluster_mode).
+  bool cluster_mode = false;
   // Open for reading only (hardcharger-server --verify-credentials): the store is attached
   // read-only, its schema is neither created nor upgraded (a store without one is refused
   // as not initialized), it is not claimed for cluster_id (another cluster's store is still
@@ -95,6 +119,12 @@ inline constexpr const char* kStoreUnavailable = "access control store unavailab
 // Whether `status` says the store did not answer (timed out or unreachable), as opposed
 // to refusing a statement.
 bool IsStoreUnavailable(const arrow::Status& status);
+
+// Whether a failure to open the store may go away by itself, so opening it again later can
+// work: the store unreachable or timing out, PostgreSQL starting up, shutting down or in
+// recovery, too many connections. Never an authentication failure, a missing database or
+// role, a refused pg_hba entry, a store that isn't initialized, or any other error.
+bool StoreOpenIsRetryable(const arrow::Status& status);
 
 // A PostgreSQL store's connection string as the store connects with it: with libpq's
 // connect_timeout, keepalives, tcp_user_timeout and statement_timeout (from `timeout`)
@@ -118,11 +148,13 @@ class RbacStore {
   static std::string DuckDBFile(const std::string& uri);
   ~RbacStore();
 
-  // Read everything into a snapshot.
+  // Read a consistent snapshot, reusing committed rows while the change history covers them.
   arrow::Result<std::shared_ptr<const Snapshot>> Load();
 
   // The store's data version (cheap; replicas poll it).
   arrow::Result<int64_t> CurrentVersion();
+  // The store format this server keeps the store in (meta.schema_version once it opened).
+  static std::string FormatVersion();
 
   // Run `fn` in one store transaction. The data version is bumped first (so
   // concurrent writers on any replica serialize), `fn` receives a snapshot read
@@ -142,6 +174,28 @@ class RbacStore {
   // than 2.14 created has no table for them until a 2.14 server opens it (reads then return
   // nothing, and writes fail).
   arrow::Status AppendLoginEvents(const std::vector<LoginEventRecord>& events);
+  // This server (StoreOptions::holder, as process StoreOptions::instance) starts: a versioned
+  // write, so every other server reloads and sees it (Snapshot::SharedMode). When another
+  // process said it runs under the same holder id within Snapshot::kHolderLeaseMs, waits that
+  // long for it to say so again: a crashed predecessor doesn't (the row is taken over); a live
+  // one does, and the start is refused (two servers with one identity: a copied database
+  // file, one cluster node name twice).
+  arrow::Status RegisterHolder();
+  // This server still runs (every Snapshot::kHolderBeatMs; no version bump): the beat, then the
+  // registry as it stands. A beat that finds the row taken by another process marks the
+  // identity lost (ServerState::identity_lost) for good.
+  arrow::Result<std::shared_ptr<const ServerState>> BeatHolder();
+  // This server stops cleanly (versioned): it holds the names of its in-memory objects no more.
+  arrow::Status StopHolder();
+  // The servers on record now (no write): RbacEngine::CheckSharedCreate.
+  arrow::Result<std::shared_ptr<const ServerState>> ReadServers();
+  bool identity_lost() const { return identity_lost_.load(); }
+  // Snapshot::ConflictHere for every snapshot loaded from now on.
+  void SetLocalConflicts(std::set<std::string> conflicts) {
+    std::lock_guard<std::mutex> lock(conflicts_mutex_);
+    conflicts_ = std::make_shared<const std::set<std::string>>(std::move(conflicts));
+  }
+  const std::shared_ptr<PendingAttachments>& pending_attachments() const { return pending_attachments_; }
   // Every record at or after `since_ms`, oldest first.
   arrow::Result<std::vector<LoginEventRecord>> LoginEventsSince(int64_t since_ms);
   // Drops failure and clear records before `failures_before_ms`, success records before
@@ -163,6 +217,10 @@ class RbacStore {
   const std::string& file_path() const { return file_path_; }
   // The cluster the store belongs to (its first cluster_id), or empty.
   const std::string& cluster_id() const { return cluster_id_; }
+  // Whether other servers may read and write this store too: a PostgreSQL store (the
+  // replicas of a cluster, the nodes of a distributed one). A DuckDB file or memory store
+  // is this server's alone.
+  bool shared_by_servers() const { return !connect_uri_.empty(); }
   std::chrono::milliseconds timeout() const { return options_.timeout; }
   bool read_only() const { return options_.read_only; }
 
@@ -181,7 +239,12 @@ class RbacStore {
   // read-only, has none; a damaged table is reported in the log). Never fails for that.
   arrow::Status ProbeSystemAdmins();
   void CheckpointFile();
-  arrow::Result<std::shared_ptr<const Snapshot>> LoadLocked();
+  arrow::Result<int64_t> VersionLocked();
+  arrow::Result<std::shared_ptr<const Snapshot>> CommittedLocked(int64_t version);
+  arrow::Result<std::shared_ptr<const Snapshot>> LoadLocked(int64_t version, const Snapshot* base,
+                                                            const StoreChanges& changes);
+  // Accessed only while holding a StoreTurn. An uncommitted snapshot never goes here.
+  std::shared_ptr<const Snapshot> cached_;
   // One store transaction: BEGIN, the data version bumped (and read into `version`, when
   // given), `body`, COMMIT; a conflict with another replica is retried.
   arrow::Status Transact(const std::function<arrow::Status(StoreTransaction&)>& body, int64_t* version);
@@ -199,6 +262,12 @@ class RbacStore {
   }
 
   StoreOptions options_;
+  std::atomic<bool> identity_lost_{false};
+  // The registry read into a ServerState (in a transaction or not).
+  arrow::Result<std::shared_ptr<const ServerState>> ReadServerState(StoreLink& conn);
+  std::mutex conflicts_mutex_;
+  std::shared_ptr<PendingAttachments> pending_attachments_ = std::make_shared<PendingAttachments>();
+  std::shared_ptr<const std::set<std::string>> conflicts_;
   std::string connect_uri_;  // options_.uri with the timeouts libpq takes added
   std::shared_ptr<StoreLink> link_;
   // Turns at link_ (Lock): tickets in the order asked, the one being served, and tickets
@@ -273,6 +342,25 @@ class StoreTransaction {
   arrow::Status UpsertSystemAdmin(const SystemAdminRecord& record);
   arrow::Status DeleteSystemAdmin(PrincipalKind kind, const std::string& principal_id);
   arrow::Status DeleteOwner(const ObjectPath& object, ObjectType type);
+  // Snapshot::holders: `server` holds (or no longer holds) an object of the name; or nobody.
+  arrow::Status AddHolder(const ObjectPath& object, ObjectType type, const std::string& server);
+  arrow::Status RemoveHolder(const ObjectPath& object, ObjectType type, const std::string& server);
+  arrow::Status ForgetHolders(const ObjectPath& object, ObjectType type);
+  // Many at once, a few statements in all (RbacEngine::ReconcileHeldNames): System owner
+  // records for `owned` (none of which has a record), and `server` as a holder of `held`
+  // (none of which it holds yet); and `server` no longer holding `released`.
+  arrow::Status AdoptNames(const std::vector<std::pair<ObjectPath, ObjectType>>& owned,
+                           const std::vector<std::pair<ObjectPath, ObjectType>>& held, const std::string& server);
+  arrow::Status ReleaseHolders(const std::vector<std::pair<ObjectPath, ObjectType>>& released,
+                               const std::string& server);
+  // What the store has now for these keys (OwnerKey): whether each has an owner record, its
+  // kind, and its holders. A few statements, whatever the number of keys.
+  struct NameState {
+    bool owned = false;
+    OwnerKind owner_kind = OwnerKind::kSystem;
+    std::set<std::string> holders;
+  };
+  arrow::Result<std::map<std::string, NameState>> ReadNameState(const std::vector<std::string>& keys);
 
   // A fresh random id (UUID v4 text).
   static std::string NewId();
@@ -281,9 +369,13 @@ class StoreTransaction {
   arrow::Result<std::shared_ptr<const Snapshot>> Reload();
 
  private:
-  StoreTransaction(RbacStore& store, StoreLink& conn) : store_(store), conn_(conn) {}
+  StoreTransaction(RbacStore& store, StoreLink& conn, int64_t version)
+      : store_(store), conn_(conn), version_(version) {}
   RbacStore& store_;
   StoreLink& conn_;
+  int64_t version_;
+  StoreChanges changes_;
+  std::shared_ptr<const Snapshot> before_;
   friend class RbacStore;
 };
 

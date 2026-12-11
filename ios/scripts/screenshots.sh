@@ -23,6 +23,11 @@ for pair in "iphone:$IPHONE" "ipad:$IPAD"; do
   [ -n "$device" ] || { echo "no simulator named ${pair#*:}" >&2; exit 1; }
   xcrun simctl boot "$device" 2>/dev/null || true
   xcrun simctl bootstatus "$device" -b >/dev/null
+  # Fresh screenshot simulators must not put the keyboard's introductory sheet over the app.
+  for key in DidShowContinuousPathIntroduction DidShowGestureKeyboardIntroduction; do
+    xcrun simctl spawn "$device" defaults write com.apple.keyboard.preferences "$key" -bool true
+  done
+  xcrun simctl spawn "$device" defaults write com.apple.keyboard.preferences KeyboardContinuousPathEnabled -bool false
   xcrun simctl status_bar "$device" override --time 9:41 --batteryState charged --batteryLevel 100 \
     --wifiBars 3 --cellularBars 4 --dataNetwork wifi
   for appearance in light dark; do

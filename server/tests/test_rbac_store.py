@@ -124,7 +124,7 @@ def test_the_store_lives_in_its_own_schema_and_no_session_can_reach_it(launcher,
 def test_fresh_host_installs_only_the_store_extension_when_needed(launcher, store, tmp_path):
     # The file store needs no runtime module. PostgreSQL explicitly installs its signed
     # scanner into a fresh server cache; it is no longer part of the native executable.
-    # The unshipped TSan fixture instead instruments and links the scanner into DuckDB.
+    # The linux-arm64-tsan SDK instruments the scanner and links it into DuckDB.
     home = tmp_path / "fresh-home"
     home.mkdir()
     uri = store.new_database()

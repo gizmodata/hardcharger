@@ -362,8 +362,12 @@ def test_replicas_on_one_store_share_failures_and_locks(launcher, pg_store):
 
 # ---- --verify-credentials (GizmoData Cloud's auto-resume verifier) ----
 
-def verify(store_uri: str, credential: dict, admin_password: str) -> tuple[int, dict]:
-    run = subprocess.run(args=[str(BINARY), "--verify-credentials"],
+def verify(store_uri: str, credential: dict, admin_password: str,
+           store_timeout: int | None = None) -> tuple[int, dict]:
+    args = [str(BINARY), "--verify-credentials"]
+    if store_timeout is not None:
+        args += ["--rbac-store-timeout-seconds", str(store_timeout)]
+    run = subprocess.run(args=args,
                          env={**clean_environment(), "HARDCHARGER_ADMIN_USERNAME": "admin",
                               "HARDCHARGER_ADMIN_PASSWORD": admin_password, "HARDCHARGER_RBAC_STORE_URI": store_uri,
                               "HARDCHARGER_SECRET_KEY": SECRET_KEY, **DEFAULTS},
@@ -431,7 +435,13 @@ def test_overlapping_verifiers_check_no_more_than_the_threshold_and_record_every
     server.running.stop()
     credentials = [joe_credential(password=f"wrong-password-{i}", address="203.0.113.9") for i in range(10)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(credentials)) as pool:
-        answers = list(pool.map(lambda c: verify(store_uri=uri, credential=c, admin_password=password), credentials))
+        # Ten processes serialize their checks against this store. Keep the normal 10 s wait
+        # on release builds and account for the instrumented processes' slower turns.
+        def check(credential):
+            return verify(store_uri=uri, credential=credential, admin_password=password,
+                          store_timeout=round(number=10 * TIMEOUT_SCALE))
+
+        answers = list(pool.map(check, credentials))
     reasons = [answer.get("reason") for _, answer in answers]
     assert reasons.count("invalid_credentials") <= 5, answers
     # The rest were refused unchecked (or, waiting too long for their turn, undecided: exit 2).

@@ -175,7 +175,7 @@ void ConfigureLogging(std::string_view level, std::string_view format, const std
   if (file == "-") {
     destination = stdout;
   } else if (!file.empty()) {
-    destination = std::fopen(file.c_str(), "a");
+    destination = OpenFileUtf8(file, "a");
     if (destination == nullptr) throw std::invalid_argument("cannot open log_file " + file);
   }
   const bool json = format == "json";
@@ -265,6 +265,8 @@ std::shared_ptr<const MaskedSql> MaskedOf(std::string_view sql) {
 }
 
 std::string LoggableSql(std::string_view sql) { return MaskedOf(sql)->text; }
+
+std::string LoggableSql(std::string_view sql, std::size_t limit) { return MaskSql(sql, limit).text; }
 
 bool IsCredentialStatement(std::string_view sql) {
   const auto masked = MaskedOf(sql);

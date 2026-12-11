@@ -1,3 +1,4 @@
+import { useClusterConnection } from "../lib/useClusterConnection";
 import {
   Binary,
   Braces,
@@ -121,6 +122,7 @@ interface TreeServer {
 
 export function DataExplorer() {
   const session = useSession();
+  const localCluster = useClusterConnection(session.localServer ? localServerId : undefined);
   const active = useActiveTab();
   const snapshot = useServers(session.servers);
   // This server starts open (as the tree did before servers had a node).
@@ -145,7 +147,7 @@ export function DataExplorer() {
     if (session.localServer) {
       out.push({
         id: localServerId,
-        label: "This server",
+        label: localCluster ? "This cluster" : "This server",
         tls: window.location.protocol === "https:" ? "verified" : "plaintext",
         version: session.identity.version,
         connected: true,
@@ -168,7 +170,7 @@ export function DataExplorer() {
       }
     }
     return out;
-  }, [session.localServer, session.identity.version, snapshot]);
+  }, [localCluster, session.localServer, session.identity.version, snapshot]);
   const serverOf = useCallback((id: string) => servers.find((s) => s.id === id), [servers]);
 
   // This server lists what the active tab's role may see; another server, all its user may.

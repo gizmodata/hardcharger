@@ -334,7 +334,7 @@ def test_connect_from_a_read_only_shell_stays_read_only(launcher, recorder_for, 
         assert result.returncode == (1 if read_only else 0), result.stderr
         assert (READ_ONLY_REFUSAL in result.stderr) == read_only, result.stderr
     else:
-        child = pexpect.spawn(command=args[0], args=args[1:], env=env, encoding="utf-8", dimensions=(40, 200),
+        child = pexpect.spawn(use_poll=True, command=args[0], args=args[1:], env=env, encoding="utf-8", dimensions=(40, 200),
                               timeout=30 * TIMEOUT_SCALE)
         try:
             child.expect(PROMPT)

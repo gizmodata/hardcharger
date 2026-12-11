@@ -25,6 +25,7 @@ class FakeOpa:
         # The latest requests (arrival, action, mode, seconds to answer): an
         # unexpected "no answer" then says whether the request arrived, and how it fared.
         self.requests: list[dict] = []
+        self.hosts: set[str] = set()  # every request's Host header
         opa = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -38,6 +39,7 @@ class FakeOpa:
                          "took": None}
                 with opa.lock:
                     opa.requests = [*opa.requests[-19:], entry]
+                    opa.hosts.add(self.headers.get("Host", ""))
                 decision = opa.decide(path=self.path, input_=body.get("input", {}))
                 entry["took"] = time.monotonic() - arrived
                 if decision is None:
@@ -153,6 +155,14 @@ def test_the_service_sees_what_an_allowed_statement_touches(server, opa):
     assert len(seen["objects"]) == 1, seen
     assert {key: seen["objects"][0][key] for key in ("name", "schema", "type", "privilege", "columns")} == \
         {"name": "orders", "schema": "main", "type": "table", "privilege": "SELECT", "columns": ["id"]}
+
+
+def test_the_service_is_asked_with_its_port_in_host(server, opa):
+    # The service listens on a port other than 80: a reverse proxy that routes by Host
+    # needs the port there too (RFC 9110 section 7.2).
+    assert error(client=server.user(name="ann"), sql="SELECT id FROM orders") == ""
+    with opa.lock:
+        assert opa.hosts == {f"127.0.0.1:{opa.port}"}, opa.hosts
 
 
 def test_the_service_can_refuse_what_grants_allow(server):

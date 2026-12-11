@@ -19,6 +19,8 @@
 #endif
 
 #include "client_config.hpp"
+#include "cluster_cert.hpp"
+#include "cluster_local.hpp"
 #include "command_processor.hpp"
 #include "options.hpp"
 #include "output_renderer.hpp"
@@ -63,6 +65,9 @@ int main(int argc, char** argv) {
   SetConsoleCP(CP_UTF8);
 #endif
   EnableTerminalColors();
+  // hardcharger cluster-cert ...: a tool of its own, with its own options (cluster_cert.hpp).
+  if (argc >= 2 && std::string_view(argv[1]) == "cluster-cert") return ClusterCertMain(argc - 1, argv + 1);
+  if (argc >= 2 && std::string_view(argv[1]) == "cluster") return ClusterMain(argc - 1, argv + 1);
 
   // Subcommands: `hardcharger ui` serves the web UI on its own. Anything else is the SQL
   // client's own flags, as before (a word that isn't a subcommand is its positional URI).
@@ -125,6 +130,10 @@ int main(int argc, char** argv) {
          "auto-resume), sending each request again as it asks (env: HARDCHARGER_RESUME_TIMEOUT; default 600; "
          "0: don't wait)",
          &config.resume_timeout);
+  cl.Flag("follow-locations", 0,
+          "Read a result's partitions where the servers hold them: a cluster's nodes then send a scan's shares "
+          "straight here (env: HARDCHARGER_FOLLOW_LOCATIONS)",
+          &config.follow_locations);
   cl.Section("Output modes");
   cl.Flag("csv", 0, "Set output mode to CSV", &csv);
   cl.Flag("json", 0, "Set output mode to JSON", &json);
@@ -160,6 +169,8 @@ int main(int argc, char** argv) {
                  "  hardcharger --username admin             localhost:31337, over TLS (the default)\n"
                  "  hardcharger --no-tls --username admin    a server without TLS (plain HTTP)\n"
                  "  hardcharger hardcharger://db.example.com:31337 --username admin -c \"SELECT 1\"\n"
+                 "  hardcharger cluster init --dir ./lab     a cluster on this machine (then: cluster up)\n"
+                 "  hardcharger cluster-cert --help          certificates for a cluster's nodes\n"
               << std::endl;
     std::cout << "Hardcharger Client Options" << std::endl;
     cl.PrintHelp(std::cout);

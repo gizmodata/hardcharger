@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <boost/json.hpp>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -20,12 +21,14 @@
 #include <set>
 #include <string_view>
 #include <thread>
+#include <tuple>
 
 #include "authz/authz.hpp"
 #include "authz/duckdb_internal.hpp"
 #include "authz/store_link.hpp"
 #include "logging.hpp"
 #include "redact.hpp"
+#include "../platform.hpp"
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -118,14 +121,15 @@ arrow::Status Exec(StoreLink& conn, const std::string& sql) {
 // CREATE TABLE loaded twice).
 class StoreRows {
  public:
+  StoreRows() = default;  // a snapshot group that did not change
   explicit StoreRows(dd::unique_ptr<dd::QueryResult> result)
       : result_(std::move(result)), rows_(result_->Collection().GetRows()) {}
-  dd::idx_t size() const { return rows_.size(); }
-  dd::Value GetValue(dd::idx_t col, dd::idx_t row) const { return rows_.GetValue(col, row); }
+  dd::idx_t size() const { return rows_ ? rows_->size() : 0; }
+  dd::Value GetValue(dd::idx_t col, dd::idx_t row) const { return rows_->GetValue(col, row); }
 
  private:
   dd::unique_ptr<dd::QueryResult> result_;
-  dd::ColumnDataRowCollection rows_;
+  std::optional<dd::ColumnDataRowCollection> rows_;
 };
 
 dd::idx_t RowCount(const StoreRows& rows) { return rows.size(); }
@@ -398,19 +402,19 @@ arrow::Status CheckPrivate(const std::filesystem::path& file) {
 arrow::Result<std::string> PrepareStoreFile(const std::string& given) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  fs::path file = fs::absolute(fs::path(given), ec);
+  fs::path file = fs::absolute(PathFromUtf8(given), ec);
   if (ec) return arrow::Status::Invalid("Hardcharger access control: no DuckDB store file '", given, "'");
   file = file.lexically_normal();
   if (!fs::is_directory(file.parent_path(), ec)) {
     return arrow::Status::Invalid("Hardcharger access control: the DuckDB store's directory ",
-                                  file.parent_path().string(), " does not exist");
+                                  Utf8NativePath(file.parent_path()), " does not exist");
   }
 #ifndef _WIN32
   for (const char* suffix : {"", ".wal", ".wal.checkpoint", ".wal.recovery"}) {
     ARROW_RETURN_NOT_OK(CheckPrivate(fs::path(file.string() + suffix)));
   }
 #endif
-  return file.string();
+  return Utf8NativePath(file);
 }
 
 }  // namespace
@@ -439,12 +443,58 @@ std::string RbacStore::DuckDBFile(const std::string& uri) {
   return {};
 }
 
+bool StoreOpenIsRetryable(const arrow::Status& status) {
+  if (status.ok()) return false;
+  const std::string& message = status.message();
+  // What waiting can't fix, even inside a "connection to server ... failed" message.
+  for (const char* text : {"password authentication failed", "authentication failed", "no pg_hba.conf entry",
+                           "does not exist", "has not been initialized", "permission denied", "is in use by another process",
+                           "invalid connection option", "invalid URI", "missing \"=\"", "SSL is not enabled",
+                           "server does not support SSL"}) {
+    if (message.find(text) != std::string::npos) return false;
+  }
+  for (const char* text : {"the database system is starting up", "the database system is shutting down",
+                           "the database system is in recovery mode", "the database system is not yet accepting",
+                           "too many clients already", "too many connections", "remaining connection slots are reserved"}) {
+    if (message.find(text) != std::string::npos) return true;
+  }
+  return IsStoreUnavailable(status);
+}
+
 arrow::Result<std::unique_ptr<RbacStore>> RbacStore::Open(const StoreOptions& options) {
-  std::unique_ptr<RbacStore> store(new RbacStore());
-  store->options_ = options;
-  if (store->options_.timeout.count() <= 0) store->options_.timeout = std::chrono::milliseconds(10000);
-  ARROW_RETURN_NOT_OK(store->Redacted(store->OpenStore()));
-  return store;
+  const auto started = std::chrono::steady_clock::now();
+  const auto give_up = started + std::max(options.startup_timeout, std::chrono::milliseconds(0));
+  auto wait = std::chrono::milliseconds(500);
+  for (int attempt = 1;; ++attempt) {
+    // A fresh instance each time: nothing of a failed attempt is reused.
+    std::unique_ptr<RbacStore> store(new RbacStore());
+    store->options_ = options;
+    if (store->options_.timeout.count() <= 0) store->options_.timeout = std::chrono::milliseconds(10000);
+    const arrow::Status opened = store->Redacted(store->OpenStore());
+    if (opened.ok()) {
+      if (attempt > 1) {
+        Log(LogLevel::kInfo, "the access control store answered; startup goes on",
+            {{"attempt", std::to_string(attempt)}});
+      }
+      return store;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!StoreOpenIsRetryable(opened) || now >= give_up) {
+      if (attempt == 1) return opened;
+      return arrow::Status(opened.code(), opened.message() + " (gave up after " + std::to_string(attempt) +
+                                              " attempts in " +
+                                              std::to_string(std::chrono::duration_cast<std::chrono::seconds>(now - started).count()) +
+                                              " s, rbac_store_startup_timeout_seconds)");
+    }
+    const auto pause = std::min(wait, std::chrono::duration_cast<std::chrono::milliseconds>(give_up - now));
+    Log(LogLevel::kWarning, "the access control store can't be reached yet; trying again",
+        {{"attempt", std::to_string(attempt)},
+         {"retry_in_seconds", std::to_string(static_cast<double>(pause.count()) / 1000.0).substr(0, 4)},
+         {"error", opened.message()}});
+    store.reset();  // its DuckDB instance and secret directory go before the wait
+    std::this_thread::sleep_for(pause);
+    wait = std::min(wait * 2, std::chrono::milliseconds(10000));
+  }
 }
 
 arrow::Status RbacStore::OpenStore() {
@@ -490,7 +540,7 @@ arrow::Status RbacStore::OpenStore() {
     ARROW_RETURN_NOT_OK(Exec(conn, "ATTACH ':memory:' AS rbac_store"));
   } else if (duckdb_file) {
     description_ = "DuckDB file " + file_path_ + " (one server only)";
-    if (options_.read_only && !std::filesystem::exists(file_path_, ec)) {
+    if (options_.read_only && !std::filesystem::exists(PathFromUtf8(file_path_), ec)) {
       return arrow::Status::Invalid("Hardcharger access control: the access control store has not been initialized: "
                                     "the DuckDB store file ", file_path_, " does not exist");
     }
@@ -798,6 +848,16 @@ arrow::Status RbacStore::InitializeSchema() {
           "owner_kind VARCHAR NOT NULL, owner_id VARCHAR NOT NULL, definition_hash "
           "VARCHAR NOT "
           "NULL)",
+      // Which servers hold an object of a name in a catalog each server holds its own copy of
+      // (Snapshot::holders), on a store servers share. 2.15.
+      "CREATE TABLE IF NOT EXISTS " + T("name_holders") +
+          " (object_key VARCHAR NOT NULL, catalog_name VARCHAR NOT NULL, schema_path VARCHAR NOT NULL, "
+          "object_name VARCHAR NOT NULL, object_type VARCHAR NOT NULL, server VARCHAR NOT NULL)",
+      // When each holder last said it runs (RbacStore::BeatHolder); seen_ms 0: it stopped.
+      // seen_at is the store's own clock at the beat (servers' clocks may disagree): what
+      // "still running" is read from. Written without bumping the data version.
+      "CREATE TABLE IF NOT EXISTS " + T("name_holder_servers") +
+          " (server VARCHAR PRIMARY KEY, seen_ms BIGINT NOT NULL, instance VARCHAR, seen_at TIMESTAMPTZ)",
       "CREATE TABLE IF NOT EXISTS " + T("tenants") +
           " (tenant_id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, name_key VARCHAR NOT "
           "NULL "
@@ -879,11 +939,21 @@ arrow::Status RbacStore::InitializeSchema() {
   for (const auto& sql : ddl) ARROW_RETURN_NOT_OK(Exec(conn, sql));
   ARROW_RETURN_NOT_OK(UpgradeUserColumns());
   if (!connect_uri_.empty()) {
+    // A rolling window of committed versions and the keys changed by each. An older
+    // writer advances data_version without a journal entry, forcing a full read.
+    ARROW_RETURN_NOT_OK(Exec(conn, "CREATE TABLE IF NOT EXISTS " + T("snapshot_changes") +
+                                       " (version BIGINT PRIMARY KEY, changed_keys VARCHAR NOT NULL)"));
+    ARROW_RETURN_NOT_OK(Exec(conn,
+                             "CALL postgres_execute('rbac_store', 'CREATE INDEX IF NOT EXISTS "
+                             "name_holders_object_key ON hardcharger_rbac.name_holders (object_key)')"));
     // Every replica reads the newest sign-in records about once a second: in PostgreSQL by
     // an index (DuckDB can't create one through the attachment; a missing index only costs
     // time, so a failure here is not one).
     (void)Query(conn, "CALL postgres_execute('rbac_store', 'CREATE INDEX IF NOT EXISTS login_events_at ON " +
                           std::string("hardcharger_rbac.login_events (at_ms)')"));
+    // A store an earlier 2.15 build made has no seen_at yet.
+    ARROW_RETURN_NOT_OK(Exec(conn, "CALL postgres_execute('rbac_store', 'ALTER TABLE hardcharger_rbac.name_holder_servers "
+                                   "ADD COLUMN IF NOT EXISTS seen_at TIMESTAMPTZ')"));
   }
   ARROW_RETURN_NOT_OK(Run(conn, "INSERT INTO " + T("meta") +
                                     " (key, value) SELECT 'data_version', '1' WHERE NOT EXISTS (SELECT 1 FROM " +
@@ -912,6 +982,22 @@ arrow::Status RbacStore::InitializeSchema() {
       Run(conn, "INSERT INTO " + T("meta") +
                     " (key, value) SELECT 'storage_privileges_split', '1' WHERE NOT EXISTS (SELECT 1 FROM " +
                     T("meta") + " WHERE key = 'storage_privileges_split')")
+          .status());
+  // Before 2.15 the store kept no holders: on a store servers share, every name with an owner
+  // on record is held by servers not on record (kHoldersUnknown), once, so that no drop
+  // takes it as free.
+  if (shared_by_servers()) ARROW_RETURN_NOT_OK(
+      Run(conn, "INSERT INTO " + T("name_holders") +
+                    " (object_key, catalog_name, schema_path, object_name, object_type, server) SELECT o.object_key, "
+                    "o.catalog_name, o.schema_path, o.object_name, o.object_type, '" + std::string(kHoldersUnknown) +
+                    "' FROM " + T("owners") + " o WHERE NOT EXISTS (SELECT 1 FROM " + T("meta") +
+                    " WHERE key = 'name_holders') AND NOT EXISTS (SELECT 1 FROM " + T("name_holders") +
+                    " h WHERE h.object_key = o.object_key AND h.server = '" + std::string(kHoldersUnknown) + "')")
+          .status());
+  ARROW_RETURN_NOT_OK(
+      Run(conn, "INSERT INTO " + T("meta") +
+                    " (key, value) SELECT 'name_holders', '1' WHERE NOT EXISTS (SELECT 1 FROM " + T("meta") +
+                    " WHERE key = 'name_holders')")
           .status());
   ARROW_RETURN_NOT_OK(
       Run(conn,
@@ -942,32 +1028,256 @@ arrow::Status RbacStore::InitializeSchema() {
   return arrow::Status::OK();
 }
 
+std::string RbacStore::FormatVersion() { return kRbacFormat.Text(); }
+
 arrow::Result<int64_t> RbacStore::CurrentVersion() {
   StoreTurn turn;
   ARROW_RETURN_NOT_OK(Lock(turn));
-  auto result = Run(*link_, "SELECT value FROM " + T("meta") + " WHERE key = 'data_version'");
-  if (!result.ok()) return Redacted(result.status());
-  if (RowCount(**result) != 1) return StoreError("corrupt store", "no data version");
-  return std::stoll(GetString(**result, 0, 0));
+  return Redacted(VersionLocked());
+}
+
+arrow::Result<int64_t> RbacStore::VersionLocked() {
+  ARROW_ASSIGN_OR_RAISE(auto result, Run(*link_, "SELECT value FROM " + T("meta") + " WHERE key = 'data_version'"));
+  if (RowCount(*result) != 1) return StoreError("corrupt store", "no data version");
+  const auto text = GetString(*result, 0, 0);
+  int64_t version = 0;
+  const auto end = text.data() + text.size();
+  const auto parsed = std::from_chars(text.data(), end, version);
+  if (parsed.ec != std::errc{} || parsed.ptr != end || version < 1)
+    return StoreError("corrupt store", "invalid data version");
+  return version;
+}
+
+void StoreChanges::Key(const char* group, const std::string& key) {
+  auto [it, added] = groups.try_emplace(group);
+  if (added || !it->second.empty()) it->second.insert(key);
+}
+
+void StoreChanges::All(const char* group) { groups[group].clear(); }
+
+std::string StoreChanges::Encode() const {
+  boost::json::object result;
+  for (const auto& [group, keys] : groups) {
+    boost::json::array values;
+    for (const auto& key : keys) values.emplace_back(key);
+    result[group] = std::move(values);
+  }
+  return boost::json::serialize(result);
+}
+
+bool StoreChanges::Append(const std::string& encoded) {
+  boost::system::error_code ec;
+  auto parsed = boost::json::parse(encoded, ec);
+  if (ec || !parsed.is_object()) return false;
+  for (const auto& [name, values] : parsed.as_object()) {
+    // An unfamiliar journal format must not advance a cache past a change it cannot interpret.
+    static const std::set<std::string> known{"users",          "roles",         "memberships",       "object_grants",
+                                             "names",          "privileges",    "row_policies",      "masking_policies",
+                                             "mask_bindings",  "tenants",       "principal_tenants", "catalog_tenants",
+                                             "group_mappings", "scoped_tokens", "system_admins"};
+    const std::string group(name);
+    if (!known.contains(group) || !values.is_array()) return false;
+    if (values.as_array().empty()) All(group.c_str());
+    for (const auto& value : values.as_array()) {
+      if (!value.is_string()) return false;
+      Key(group.c_str(), std::string(value.as_string()));
+    }
+  }
+  return true;
 }
 
 arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::Load() {
   StoreTurn turn;
   ARROW_RETURN_NOT_OK(Lock(turn));
-  return Redacted(LoadLocked());
+  if (options_.read_only || !shared_by_servers()) {
+    ARROW_ASSIGN_OR_RAISE(auto version, Redacted(VersionLocked()));
+    return Redacted(LoadLocked(version, nullptr, {}));
+  }
+  // Pin one PostgreSQL MVCC snapshot across the version, journal and canonical rows.
+  auto& conn = *link_;
+  ARROW_RETURN_NOT_OK(Redacted(Exec(conn, "BEGIN TRANSACTION")));
+  auto read = [&]() -> arrow::Result<std::shared_ptr<const Snapshot>> {
+    ARROW_ASSIGN_OR_RAISE(auto version, VersionLocked());
+    ARROW_ASSIGN_OR_RAISE(auto snap, CommittedLocked(version));
+    ARROW_RETURN_NOT_OK(Exec(conn, "COMMIT"));
+    return snap;
+  }();
+  if (!read.ok()) {
+    // StoreLink rolls back a call that outlives its deadline. A synchronous connection
+    // failure or PostgreSQL statement timeout still leaves our DuckDB transaction open.
+    if (read.status().message().find("timed out after") == std::string::npos) (void)Query(conn, "ROLLBACK");
+    return Redacted(read.status());
+  }
+  cached_ = *read;
+  return read;
 }
 
-arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
-  auto& conn = *link_;
-  ARROW_ASSIGN_OR_RAISE(auto version_result, Run(conn, "SELECT value FROM " + T("meta") +
-                                                           " WHERE key = 'data_version'"));
-  if (RowCount(*version_result) != 1) {
-    return StoreError("corrupt store", "no data version");
+arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::CommittedLocked(int64_t version) {
+  const Snapshot* base = nullptr;
+  StoreChanges changes;
+  if (cached_ && cached_->version() > version)
+    return StoreError("cannot refresh", "the store data version went backwards");
+  if (cached_) {
+    base = cached_.get();
+    const auto from = base->version();
+    if (from < version) {
+      ARROW_ASSIGN_OR_RAISE(auto rows, Run(*link_,
+                                           "SELECT version, changed_keys FROM " + T("snapshot_changes") +
+                                               " WHERE version > $1 AND version <= $2 ORDER BY version",
+                                           {BigInt(from), BigInt(version)}));
+      if (RowCount(*rows) != static_cast<uint64_t>(version - from)) base = nullptr;
+      for (dd::idx_t r = 0; base && r < RowCount(*rows); ++r) {
+        if (rows->GetValue(0, r).GetValue<int64_t>() != from + static_cast<int64_t>(r) + 1 ||
+            !changes.Append(GetString(*rows, 1, r)))
+          base = nullptr;
+      }
+    }
   }
-  const int64_t version = std::stoll(GetString(*version_result, 0, 0));
+  return LoadLocked(version, base, changes);
+}
 
-  std::vector<UserRecord> users;
-  std::vector<PasswordResetRecord> password_resets;
+namespace {
+// Select changed groups directly in PostgreSQL. Version gaps and first reads use
+// all canonical rows. Identifiers below are fixed by the caller. Values are PostgreSQL
+// escape string literals even if the store disabled standard_conforming_strings.
+std::string PgValue(const std::string& value) {
+  std::string literal = "E'";
+  for (char ch : value) {
+    if (ch == '\\' || ch == '\'') literal += '\\';
+    literal += ch;
+  }
+  return literal + "'";
+}
+
+class SnapshotReader {
+ public:
+  SnapshotReader(StoreLink& conn, const Snapshot* base, const StoreChanges& changes)
+      : conn_(conn), base_(base), changes_(changes) {}
+
+  arrow::Result<std::unique_ptr<StoreRows>> Read(const char* group, const char* table, const char* key_column,
+                                                 const std::string& columns, const std::string& order = {}) const {
+    const std::string suffix = order.empty() ? "" : " ORDER BY " + order;
+    if (!base_) return Run(conn_, "SELECT " + columns + " FROM " + T(table) + suffix);
+    auto it = changes_.groups.find(group);
+    if (it == changes_.groups.end()) return std::make_unique<StoreRows>();
+    std::string where;
+    if (!it->second.empty()) {
+      std::string keys;
+      for (const auto& key : it->second) {
+        if (!keys.empty()) keys += ", ";
+        keys += PgValue(key);
+      }
+      where = " WHERE " + std::string(key_column) + " IN (" + keys + ")";
+    }
+    const std::string sql = "SELECT " + columns + " FROM hardcharger_rbac." + table + where + suffix;
+    return Run(conn_, "SELECT * FROM postgres_query('rbac_store', " + Quote(sql) + ")");
+  }
+
+  template <typename T, typename Member, typename Key>
+  std::vector<T> Retain(const char* group, Member member, Key key) const {
+    std::vector<T> retained;
+    if (!base_) return retained;
+    const auto it = changes_.groups.find(group);
+    const auto& before = (base_->*member)();
+    if (it == changes_.groups.end()) return before;
+    if (it->second.empty()) return retained;
+    retained.reserve(before.size());
+    for (const auto& record : before) {
+      if (!it->second.contains(key(record))) retained.push_back(record);
+    }
+    return retained;
+  }
+
+  // A filtered read returns a sorted tail after the retained rows. Restore the order of
+  // the original full query before exposing rows through the snapshot or its indexes.
+  template <typename T, typename Key>
+  void RestoreOrder(const char* group, std::vector<T>& records, Key key) const {
+    if (base_ && changes_.groups.contains(group)) std::ranges::stable_sort(records, {}, key);
+  }
+
+ private:
+  StoreLink& conn_;
+  const Snapshot* base_;
+  const StoreChanges& changes_;
+};
+}  // namespace
+
+arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked(int64_t version, const Snapshot* base,
+                                                                     const StoreChanges& changes) {
+  auto& conn = *link_;
+  auto set_context = [&](Snapshot& snapshot) -> arrow::Status {
+    snapshot.SetPendingAttachments(pending_attachments_);
+    {
+      std::lock_guard<std::mutex> lock(conflicts_mutex_);
+      snapshot.SetConflicts(conflicts_);
+    }
+    // Beats and local conflicts do not advance the data version. Recheck them even
+    // when every canonical row still comes from the cached snapshot.
+    auto state = ReadServerState(conn);
+    if (!state.ok() && !options_.read_only) return state.status();
+    if (state.ok()) snapshot.SetServerState(std::move(*state));
+    return arrow::Status::OK();
+  };
+  if (base && changes.groups.empty()) {
+    auto snapshot = base->WithVersion(version);
+    ARROW_RETURN_NOT_OK(set_context(*snapshot));
+    return snapshot;
+  }
+  const SnapshotReader reader(conn, base, changes);
+  const bool reuse_names = base && !changes.groups.contains("names");
+  auto owners = reuse_names ? std::vector<OwnerRecord>()
+                            : reader.Retain<OwnerRecord>("names", &Snapshot::owners,
+                                                         [](const auto& r) { return OwnerKey(r.type, r.object); });
+  ARROW_ASSIGN_OR_RAISE(
+      auto o,
+      reader.Read("names", "owners", "object_key",
+                  "catalog_name, schema_path, object_name, object_type, owner_kind, owner_id, definition_hash"));
+  for (dd::idx_t r = 0; r < RowCount(*o); ++r) {
+    OwnerRecord owner;
+    owner.object.catalog = GetString(*o, 0, r);
+    owner.object.schema_path = FromJson(GetString(*o, 1, r));
+    owner.object.object_name = GetString(*o, 2, r);
+    owner.type = ObjectTypeFrom(GetString(*o, 3, r));
+    owner.owner_kind = OwnerKindFrom(GetString(*o, 4, r));
+    owner.owner_id = GetString(*o, 5, r);
+    owner.definition_hash = GetString(*o, 6, r);
+    owners.push_back(std::move(owner));
+  }
+
+  std::map<std::string, NameHolders> holders;
+  if (base && !reuse_names) {
+    const auto it = changes.groups.find("names");
+    if (!it->second.empty()) {
+      for (const auto& [key, h] : base->holders()) {
+        if (!it->second.contains(key)) holders.emplace(key, h);
+      }
+    }
+  }
+  // A store opened read-only may predate these tables (2.14): none on record.
+  auto h_rows = reader.Read("names", "name_holders", "object_key",
+                            "object_key, catalog_name, schema_path, object_name, object_type, server");
+  if (!h_rows.ok() && !options_.read_only) return h_rows.status();
+  for (dd::idx_t r = 0; h_rows.ok() && r < RowCount(**h_rows); ++r) {
+    const auto& h = *h_rows;
+    auto& entry = holders[GetString(*h, 0, r)];
+    entry.object.catalog = GetString(*h, 1, r);
+    entry.object.schema_path = FromJson(GetString(*h, 2, r));
+    entry.object.object_name = GetString(*h, 3, r);
+    entry.type = ObjectTypeFrom(GetString(*h, 4, r));
+    entry.servers.insert(GetString(*h, 5, r));
+  }
+
+  if (base && changes.groups.size() == 1 && changes.groups.contains("names")) {
+    auto snapshot = base->WithVersion(version);
+    snapshot->SetOwners(std::move(owners));
+    snapshot->SetHolders(std::move(holders));
+    ARROW_RETURN_NOT_OK(set_context(*snapshot));
+    return snapshot;
+  }
+
+  auto users = reader.Retain<UserRecord>("users", &Snapshot::users, [](const auto& r) { return r.id; });
+  auto password_resets =
+      reader.Retain<PasswordResetRecord>("users", &Snapshot::password_resets, [](const auto& r) { return r.user_id; });
   std::set<std::string> columns;
   if (options_.read_only) {
     ARROW_ASSIGN_OR_RAISE(columns, UserColumns(conn));
@@ -983,7 +1293,7 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
     projection += ", ";
     projection += !options_.read_only || columns.contains(col.name) ? col.name : "NULL";
   }
-  ARROW_ASSIGN_OR_RAISE(auto u, Run(conn, "SELECT " + projection + " FROM " + T("users") + " ORDER BY name_key"));
+  ARROW_ASSIGN_OR_RAISE(auto u, reader.Read("users", "users", "user_id", projection, "name_key"));
   for (dd::idx_t r = 0; r < RowCount(*u); ++r) {
     UserRecord user{GetString(*u, 0, r), GetString(*u, 1, r), GetOptString(*u, 2, r), GetBool(*u, 3, r), {},
                     std::nullopt};
@@ -998,8 +1308,7 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
     }
     users.push_back(std::move(user));
   }
-  ARROW_ASSIGN_OR_RAISE(auto ua,
-                        Run(conn, "SELECT user_id, attribute, value FROM " + T("user_attributes")));
+  ARROW_ASSIGN_OR_RAISE(auto ua, reader.Read("users", "user_attributes", "user_id", "user_id, attribute, value"));
   for (dd::idx_t r = 0; r < RowCount(*ua); ++r) {
     const std::string id = GetString(*ua, 0, r);
     for (auto& user : users) {
@@ -1007,30 +1316,28 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
     }
   }
 
-  std::vector<RoleRecord> roles;
-  ARROW_ASSIGN_OR_RAISE(auto ro, Run(conn, "SELECT role_id, name, builtin FROM " + T("roles") +
-                                               " ORDER BY name_key"));
+  auto roles = reader.Retain<RoleRecord>("roles", &Snapshot::roles, [](const auto& r) { return r.id; });
+  ARROW_ASSIGN_OR_RAISE(auto ro, reader.Read("roles", "roles", "role_id", "role_id, name, builtin", "name_key"));
   for (dd::idx_t r = 0; r < RowCount(*ro); ++r) {
     roles.push_back({GetString(*ro, 0, r), GetString(*ro, 1, r), GetBool(*ro, 2, r)});
   }
 
-  std::vector<MembershipRecord> memberships;
-  ARROW_ASSIGN_OR_RAISE(auto m, Run(conn,
-                                    "SELECT member_kind, member_id, role_id, admin_option, "
-                                    "granted_by FROM " +
-                                        T("memberships")));
+  auto memberships =
+      reader.Retain<MembershipRecord>("memberships", &Snapshot::memberships, [](const auto& r) { return r.member_id; });
+  ARROW_ASSIGN_OR_RAISE(auto m, reader.Read("memberships", "memberships", "member_id",
+                                            "member_kind, member_id, role_id, admin_option, granted_by"));
   for (dd::idx_t r = 0; r < RowCount(*m); ++r) {
     memberships.push_back(
         {GetString(*m, 0, r) == "role" ? PrincipalKind::kRole : PrincipalKind::kUser,
          GetString(*m, 1, r), GetString(*m, 2, r), GetBool(*m, 3, r), GetString(*m, 4, r)});
   }
 
-  std::vector<ObjectGrantRecord> grants;
-  ARROW_ASSIGN_OR_RAISE(
-      auto g, Run(conn,
-                  "SELECT grant_id, role_id, scope, catalog_name, schema_path, object_name, "
-                  "privilege, columns, grant_option, granted_by FROM " +
-                      T("object_grants") + " ORDER BY grant_id"));
+  auto grants =
+      reader.Retain<ObjectGrantRecord>("object_grants", &Snapshot::grants, [](const auto& r) { return r.id; });
+  ARROW_ASSIGN_OR_RAISE(auto g, reader.Read("object_grants", "object_grants", "grant_id",
+                                            "grant_id, role_id, scope, catalog_name, schema_path, object_name, "
+                                            "privilege, columns, grant_option, granted_by",
+                                            "grant_id"));
   for (dd::idx_t r = 0; r < RowCount(*g); ++r) {
     auto privilege = PrivilegeFrom(GetString(*g, 6, r));
     if (!privilege) continue;  // written by a newer version; never widens access
@@ -1048,37 +1355,20 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
     grants.push_back(std::move(grant));
   }
 
-  std::vector<OwnerRecord> owners;
+  auto system_privileges = reader.Retain<SystemPrivilegeRecord>("privileges", &Snapshot::system_privileges,
+                                                                [](const auto& r) { return r.role_id; });
   ARROW_ASSIGN_OR_RAISE(
-      auto o, Run(conn,
-                  "SELECT catalog_name, schema_path, object_name, object_type, owner_kind, "
-                  "owner_id, definition_hash FROM " +
-                      T("owners")));
-  for (dd::idx_t r = 0; r < RowCount(*o); ++r) {
-    OwnerRecord owner;
-    owner.object.catalog = GetString(*o, 0, r);
-    owner.object.schema_path = FromJson(GetString(*o, 1, r));
-    owner.object.object_name = GetString(*o, 2, r);
-    owner.type = ObjectTypeFrom(GetString(*o, 3, r));
-    owner.owner_kind = OwnerKindFrom(GetString(*o, 4, r));
-    owner.owner_id = GetString(*o, 5, r);
-    owner.definition_hash = GetString(*o, 6, r);
-    owners.push_back(std::move(owner));
-  }
-
-  std::vector<SystemPrivilegeRecord> system_privileges;
-  ARROW_ASSIGN_OR_RAISE(
-      auto sp, Run(conn, "SELECT role_id, privilege, admin_option, granted_by FROM " +
-                             T("system_privileges") + " ORDER BY role_id, privilege, granted_by"));
+      auto sp, reader.Read("privileges", "system_privileges", "role_id", "role_id, privilege, admin_option, granted_by",
+                           "role_id, privilege, granted_by"));
   for (dd::idx_t r = 0; r < RowCount(*sp); ++r) {
     auto privilege = SystemPrivilegeFromName(GetString(*sp, 1, r));
     if (!privilege) return StoreError("corrupt store", "unknown system privilege");
     system_privileges.push_back(
         {GetString(*sp, 0, r), *privilege, GetBool(*sp, 2, r), GetString(*sp, 3, r)});
   }
-  ARROW_ASSIGN_OR_RAISE(
-      auto stp, Run(conn, "SELECT role_id, privilege, location, admin_option, granted_by FROM " +
-                              T("storage_privileges") + " ORDER BY role_id, privilege, location, granted_by"));
+  ARROW_ASSIGN_OR_RAISE(auto stp, reader.Read("privileges", "storage_privileges", "role_id",
+                                              "role_id, privilege, location, admin_option, granted_by",
+                                              "role_id, privilege, location, granted_by"));
   for (dd::idx_t r = 0; r < RowCount(*stp); ++r) {
     // A privilege a later Hardcharger added: this server doesn't know it, so nobody holds it.
     auto privilege = SystemPrivilegeFromName(GetString(*stp, 1, r));
@@ -1096,12 +1386,12 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
                                  GetString(*stp, 2, r)});
   }
 
-  std::vector<RowPolicyRecord> row_policies;
-  ARROW_ASSIGN_OR_RAISE(auto rp,
-                        Run(conn,
-                            "SELECT policy_id, name, catalog_name, schema_path, object_name, "
-                            "permissive, role_ids, predicate FROM " +
-                                T("row_policies") + " ORDER BY policy_id"));
+  auto row_policies =
+      reader.Retain<RowPolicyRecord>("row_policies", &Snapshot::row_policies, [](const auto& r) { return r.id; });
+  ARROW_ASSIGN_OR_RAISE(
+      auto rp, reader.Read("row_policies", "row_policies", "policy_id",
+                           "policy_id, name, catalog_name, schema_path, object_name, permissive, role_ids, predicate",
+                           "policy_id"));
   for (dd::idx_t r = 0; r < RowCount(*rp); ++r) {
     RowPolicyRecord p;
     p.id = GetString(*rp, 0, r);
@@ -1112,20 +1402,21 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
     p.predicate = GetString(*rp, 7, r);
     row_policies.push_back(std::move(p));
   }
-  std::vector<MaskingPolicyRecord> masking_policies;
-  ARROW_ASSIGN_OR_RAISE(auto mp, Run(conn,
-                                     "SELECT policy_id, name, parameter, parameter_type, "
-                                     "return_type, body FROM " +
-                                         T("masking_policies") + " ORDER BY name_key"));
+  auto masking_policies = reader.Retain<MaskingPolicyRecord>("masking_policies", &Snapshot::masking_policies,
+                                                             [](const auto& r) { return r.id; });
+  ARROW_ASSIGN_OR_RAISE(auto mp,
+                        reader.Read("masking_policies", "masking_policies", "policy_id",
+                                    "policy_id, name, parameter, parameter_type, return_type, body", "name_key"));
   for (dd::idx_t r = 0; r < RowCount(*mp); ++r) {
     masking_policies.push_back({GetString(*mp, 0, r), GetString(*mp, 1, r), GetString(*mp, 2, r),
                                 GetString(*mp, 3, r), GetString(*mp, 4, r), GetString(*mp, 5, r)});
   }
-  std::vector<MaskBindingRecord> mask_bindings;
-  ARROW_ASSIGN_OR_RAISE(auto mb, Run(conn,
-                                     "SELECT catalog_name, schema_path, object_name, "
-                                     "column_name, policy_id, exempt_role_ids FROM " +
-                                         T("mask_bindings") + " ORDER BY table_key, column_key"));
+  auto mask_bindings = reader.Retain<MaskBindingRecord>("mask_bindings", &Snapshot::mask_bindings,
+                                                        [](const auto& r) { return ObjectKey(r.table); });
+  ARROW_ASSIGN_OR_RAISE(auto mb,
+                        reader.Read("mask_bindings", "mask_bindings", "table_key",
+                                    "catalog_name, schema_path, object_name, column_name, policy_id, exempt_role_ids",
+                                    "table_key, column_key"));
   for (dd::idx_t r = 0; r < RowCount(*mb); ++r) {
     mask_bindings.push_back(
         {{GetString(*mb, 0, r), FromJson(GetString(*mb, 1, r)), GetString(*mb, 2, r)},
@@ -1134,41 +1425,44 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
          FromJson(GetString(*mb, 5, r))});
   }
 
-  std::vector<TenantRecord> tenants;
-  ARROW_ASSIGN_OR_RAISE(auto tn, Run(conn, "SELECT tenant_id, name, default_catalog FROM " +
-                                               T("tenants") + " ORDER BY name_key"));
+  auto tenants = reader.Retain<TenantRecord>("tenants", &Snapshot::tenants, [](const auto& r) { return r.id; });
+  ARROW_ASSIGN_OR_RAISE(auto tn,
+                        reader.Read("tenants", "tenants", "tenant_id", "tenant_id, name, default_catalog", "name_key"));
   for (dd::idx_t r = 0; r < RowCount(*tn); ++r) {
     tenants.push_back({GetString(*tn, 0, r), GetString(*tn, 1, r), GetString(*tn, 2, r)});
   }
-  std::vector<PrincipalTenantRecord> principal_tenants;
-  ARROW_ASSIGN_OR_RAISE(auto pt, Run(conn, "SELECT principal_kind, principal_id, tenant_id FROM " +
-                                               T("principal_tenants")));
+  auto principal_tenants = reader.Retain<PrincipalTenantRecord>("principal_tenants", &Snapshot::principal_tenants,
+                                                                [](const auto& r) { return r.principal_id; });
+  ARROW_ASSIGN_OR_RAISE(auto pt, reader.Read("principal_tenants", "principal_tenants", "principal_id",
+                                             "principal_kind, principal_id, tenant_id"));
   for (dd::idx_t r = 0; r < RowCount(*pt); ++r) {
     principal_tenants.push_back(
         {GetString(*pt, 0, r) == "role" ? PrincipalKind::kRole : PrincipalKind::kUser,
          GetString(*pt, 1, r), GetString(*pt, 2, r)});
   }
-  std::vector<CatalogTenantRecord> catalog_tenants;
-  ARROW_ASSIGN_OR_RAISE(auto ct, Run(conn, "SELECT catalog_name, tenant_id FROM " +
-                                               T("catalog_tenants") + " ORDER BY catalog_key"));
+  auto catalog_tenants = reader.Retain<CatalogTenantRecord>("catalog_tenants", &Snapshot::catalog_tenants,
+                                                            [](const auto& r) { return FoldIdentifier(r.catalog); });
+  ARROW_ASSIGN_OR_RAISE(auto ct, reader.Read("catalog_tenants", "catalog_tenants", "catalog_key",
+                                             "catalog_name, tenant_id", "catalog_key"));
   for (dd::idx_t r = 0; r < RowCount(*ct); ++r) {
     catalog_tenants.push_back({GetString(*ct, 0, r), GetString(*ct, 1, r)});
   }
 
-  std::vector<GroupMappingRecord> group_mappings;
-  ARROW_ASSIGN_OR_RAISE(
-      auto gm, Run(conn, "SELECT mapping_id, issuer, group_name, role_id FROM " +
-                             T("group_mappings") + " ORDER BY group_name, issuer, role_id"));
+  auto group_mappings = reader.Retain<GroupMappingRecord>("group_mappings", &Snapshot::group_mappings,
+                                                          [](const auto& r) { return r.id; });
+  ARROW_ASSIGN_OR_RAISE(auto gm, reader.Read("group_mappings", "group_mappings", "mapping_id",
+                                             "mapping_id, issuer, group_name, role_id", "group_name, issuer, role_id"));
   for (dd::idx_t r = 0; r < RowCount(*gm); ++r) {
     group_mappings.push_back(
         {GetString(*gm, 0, r), GetString(*gm, 1, r), GetString(*gm, 2, r), GetString(*gm, 3, r)});
   }
 
-  std::vector<ScopedTokenRecord> scoped_tokens;
-  ARROW_ASSIGN_OR_RAISE(auto st, Run(conn,
-                                     "SELECT token_id, name, user_id, parent_id, privileges, "
-                                     "catalogs, expires_at, created_by FROM " +
-                                         T("scoped_tokens") + " ORDER BY user_id, name_key"));
+  auto scoped_tokens =
+      reader.Retain<ScopedTokenRecord>("scoped_tokens", &Snapshot::scoped_tokens, [](const auto& r) { return r.id; });
+  ARROW_ASSIGN_OR_RAISE(auto st,
+                        reader.Read("scoped_tokens", "scoped_tokens", "token_id",
+                                    "token_id, name, user_id, parent_id, privileges, catalogs, expires_at, created_by",
+                                    "user_id, name_key"));
   for (dd::idx_t r = 0; r < RowCount(*st); ++r) {
     ScopedTokenRecord t;
     t.id = GetString(*st, 0, r);
@@ -1188,10 +1482,12 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
   // writes, when the store was opened (ProbeSystemAdmins). The administrator is the way
   // back in when it wasn't, so that never stops the server, a sign-in or another
   // access-control change: nobody holds SYSTEM ADMIN, and the log says why.
-  std::vector<SystemAdminRecord> system_admins;
+  auto system_admins = reader.Retain<SystemAdminRecord>("system_admins", &Snapshot::system_admins,
+                                                        [](const auto& r) { return r.principal_id; });
   if (system_admins_readable_) {
-    ARROW_ASSIGN_OR_RAISE(auto sa, Run(conn, "SELECT principal_kind, principal_id, granted_by FROM " +
-                                                 T("system_admins") + " ORDER BY principal_kind, principal_id"));
+    ARROW_ASSIGN_OR_RAISE(auto sa,
+                          reader.Read("system_admins", "system_admins", "principal_id",
+                                      "principal_kind, principal_id, granted_by", "principal_kind, principal_id"));
     for (dd::idx_t r = 0; r < RowCount(*sa); ++r) {
       const std::string kind = GetString(*sa, 0, r);
       const std::string id = GetString(*sa, 1, r);
@@ -1202,20 +1498,101 @@ arrow::Result<std::shared_ptr<const Snapshot>> RbacStore::LoadLocked() {
     }
   }
 
-  return std::make_shared<const Snapshot>(
+  const auto by_name = [](const auto& r) { return FoldIdentifier(r.name); };
+  reader.RestoreOrder("users", users, by_name);
+  reader.RestoreOrder("roles", roles, by_name);
+  reader.RestoreOrder("tenants", tenants, by_name);
+  reader.RestoreOrder("object_grants", grants, [](const auto& r) { return r.id; });
+  reader.RestoreOrder("privileges", system_privileges, [](const auto& r) {
+    const bool storage_table = !r.location.empty() || !IsOriginalSystemPrivilege(r.privilege);
+    return std::make_tuple(storage_table, r.role_id, SystemPrivilegeName(r.privilege), r.location, r.granted_by);
+  });
+  reader.RestoreOrder("row_policies", row_policies, [](const auto& r) { return r.id; });
+  reader.RestoreOrder("masking_policies", masking_policies, by_name);
+  reader.RestoreOrder("mask_bindings", mask_bindings,
+                      [](const auto& r) { return std::make_pair(ObjectKey(r.table), FoldIdentifier(r.column)); });
+  reader.RestoreOrder("catalog_tenants", catalog_tenants, [](const auto& r) { return FoldIdentifier(r.catalog); });
+  reader.RestoreOrder("group_mappings", group_mappings,
+                      [](const auto& r) { return std::tie(r.group, r.issuer, r.role_id); });
+  reader.RestoreOrder("scoped_tokens", scoped_tokens,
+                      [](const auto& r) { return std::make_pair(r.user_id, FoldIdentifier(r.name)); });
+  reader.RestoreOrder("system_admins", system_admins,
+                      [](const auto& r) { return std::make_pair(r.kind == PrincipalKind::kUser, r.principal_id); });
+
+  auto snapshot = std::make_shared<Snapshot>(
       version, std::move(users), std::move(roles), std::move(memberships), std::move(grants),
       std::move(owners), std::move(system_privileges), std::move(row_policies),
       std::move(masking_policies), std::move(mask_bindings), std::move(tenants),
       std::move(principal_tenants), std::move(catalog_tenants), std::move(group_mappings),
       std::move(scoped_tokens), std::move(system_admins), std::move(password_resets));
+  if (reuse_names) {
+    snapshot->ReuseNames(*base);
+  } else {
+    snapshot->SetHolders(std::move(holders));
+  }
+  snapshot->SetLocalHolder(options_.holder);
+  ARROW_RETURN_NOT_OK(set_context(*snapshot));
+  return snapshot;
+}
+
+namespace {
+int64_t WallMsNow() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// Times in the server registry are the store's (PostgreSQL's clock_timestamp()), never a
+// server's own clock: two servers whose clocks disagree must still agree on who runs.
+constexpr const char* kStoreNowMs = "(extract(epoch from clock_timestamp()) * 1000)::bigint";
+
+// The rows of `sql` run in the store's PostgreSQL itself (in the current transaction).
+std::string InStore(const std::string& sql) { return "SELECT * FROM postgres_query('rbac_store', " + Quote(sql) + ")"; }
+std::string ExecInStore(const std::string& sql) { return "CALL postgres_execute('rbac_store', " + Quote(sql) + ")"; }
+
+arrow::Result<int64_t> StoreNowMs(StoreLink& conn) {
+  ARROW_ASSIGN_OR_RAISE(auto now, Run(conn, InStore(std::string("SELECT CAST(") + kStoreNowMs + " AS VARCHAR)")));
+  if (RowCount(*now) != 1) return arrow::Status::IOError("the access-control store did not say what time it is");
+  return std::stoll(GetString(*now, 0, 0));
+}
+}  // namespace
+
+arrow::Result<std::shared_ptr<const ServerState>> RbacStore::ReadServerState(StoreLink& conn) {
+  auto state = std::make_shared<ServerState>();
+  state->shared_store = shared_by_servers();
+  state->cluster_mode = options_.cluster_mode;
+  state->identity_lost = identity_lost_.load();
+  state->local_instance = options_.instance;
+  if (shared_by_servers()) {
+    // seen_ms 0: stopped; otherwise the beat's store time (seen_at), compared with the store's
+    // time now (loaded_at_ms).
+    ARROW_ASSIGN_OR_RAISE(
+        auto hs, Run(conn, InStore(std::string("SELECT server, CAST(CASE WHEN seen_ms = 0 THEN 0 WHEN seen_at IS NULL "
+                                               "THEN 1 ELSE (extract(epoch from seen_at) * 1000)::bigint END AS VARCHAR), "
+                                               "coalesce(instance, ''), CAST(") +
+                                   kStoreNowMs + " AS VARCHAR) FROM hardcharger_rbac.name_holder_servers")));
+    for (dd::idx_t r = 0; r < RowCount(*hs); ++r) {
+      state->servers[GetString(*hs, 0, r)] = ServerBeat{std::stoll(GetString(*hs, 1, r)), GetString(*hs, 2, r)};
+    }
+    if (RowCount(*hs) > 0) {
+      state->loaded_at_ms = std::stoll(GetString(*hs, 3, 0));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(state->loaded_at_ms, StoreNowMs(conn));
+    }
+  } else {
+    state->loaded_at_ms = WallMsNow();
+  }
+  return std::shared_ptr<const ServerState>(std::move(state));
 }
 
 arrow::Status RbacStore::Mutate(
     const std::function<arrow::Status(StoreTransaction&, const Snapshot&)>& fn) {
   return Transact(
       [&](StoreTransaction& txn) -> arrow::Status {
-        ARROW_ASSIGN_OR_RAISE(auto snapshot, LoadLocked());
-        return fn(txn, *snapshot);
+        ARROW_ASSIGN_OR_RAISE(txn.before_, CommittedLocked(txn.version_ - 1));
+        // This is the preceding committed version, read before any canonical row is written.
+        // The follow-up load needs only this transaction's own change keys after commit.
+        if (shared_by_servers()) cached_ = txn.before_;
+        return fn(txn, *txn.before_);
       },
       nullptr);
 }
@@ -1242,6 +1619,7 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
   thread_local std::minstd_rand jitter(std::random_device{}());
   constexpr int kAttempts = 40;
   for (int attempt = 0; attempt < kAttempts; ++attempt) {
+    const auto began = std::chrono::steady_clock::now();
     ARROW_RETURN_NOT_OK(Redacted(Exec(conn, "BEGIN TRANSACTION")));
     auto body = [&]() -> arrow::Status {
       // Bump the version first: the row lock serializes writers on every replica.
@@ -1249,14 +1627,22 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
                                         " SET value = CAST(CAST(value AS BIGINT) + 1 AS VARCHAR) "
                                         "WHERE key = 'data_version'")
                               .status());
-      if (version) {
-        ARROW_ASSIGN_OR_RAISE(auto bumped,
-                              Run(conn, "SELECT value FROM " + T("meta") + " WHERE key = 'data_version'"));
-        if (RowCount(*bumped) != 1) return StoreError("corrupt store", "no data version");
-        *version = std::stoll(GetString(*bumped, 0, 0));
-      }
-      StoreTransaction txn(*this, conn);
+      ARROW_ASSIGN_OR_RAISE(auto bumped, VersionLocked());
+      if (version) *version = bumped;
+      StoreTransaction txn(*this, conn, bumped);
       ARROW_RETURN_NOT_OK(fn(txn));
+      if (shared_by_servers()) {
+        ARROW_RETURN_NOT_OK(Run(conn,
+                                "INSERT INTO " + T("snapshot_changes") + " (version, changed_keys) VALUES ($1, $2)",
+                                {BigInt(bumped), Text(txn.changes_.Encode())})
+                                .status());
+        // A lagging reader can always reload. Bound journal growth without a prune per write.
+        if (bumped % 64 == 0) {
+          ARROW_RETURN_NOT_OK(
+              Run(conn, "DELETE FROM " + T("snapshot_changes") + " WHERE version < $1", {BigInt(bumped - 128)})
+                  .status());
+        }
+      }
       auto commit = Exec(conn, "COMMIT");
       if (!commit.ok() && commit.message().find("timed out after") != std::string::npos) {
         return arrow::Status::IOError(commit.message(),
@@ -1274,6 +1660,11 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
     if (last.message().find("timed out after") != std::string::npos) return last;
     (void)Query(conn, "ROLLBACK");
     if (IsStoreUnavailable(last) || !IsRetryableConflict(last.message())) return last;
+    // An attempt that waited on another writer's row lock fails only once that writer has
+    // committed: the row is free, so retry at once (a writer taking turns quickly, such as a
+    // first start's chunks, would otherwise take it again during the backoff). Conflicts found
+    // without waiting (DuckDB's, or two retries in step) back off with jitter.
+    if (std::chrono::steady_clock::now() - began >= std::chrono::milliseconds(50)) continue;
     const int backoff_ms = std::min(10 * (attempt + 1), 200) + static_cast<int>(jitter() % 25);
     std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
   }
@@ -1281,6 +1672,116 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
 }
 
 // ---- Sign-in records ----
+
+arrow::Status RbacStore::RegisterHolder() {
+  if (options_.read_only || !shared_by_servers()) return arrow::Status::OK();
+  // The other process under this holder id, as first seen: (seen_ms, instance).
+  std::optional<std::pair<int64_t, std::string>> other;
+  for (;;) {
+    std::optional<std::pair<int64_t, std::string>> found;
+    int64_t found_age_ms = 0;
+    bool taken = false;
+    ARROW_RETURN_NOT_OK(Write([&](StoreTransaction& txn) -> arrow::Status {
+                          found.reset();
+                          found_age_ms = 0;
+                          taken = false;
+                          // Ages by the store's clock (seen_at; a row without one counts as old).
+                          ARROW_ASSIGN_OR_RAISE(
+                              auto row,
+                              Run(txn.conn_,
+                                  InStore(std::string("SELECT CAST(seen_ms AS VARCHAR), coalesce(instance, ''), CAST(CASE "
+                                                      "WHEN seen_at IS NULL THEN 0 ELSE (extract(epoch from seen_at) * "
+                                                      "1000)::bigint END AS VARCHAR), CAST(") +
+                                          kStoreNowMs + " AS VARCHAR) FROM hardcharger_rbac.name_holder_servers WHERE server = " +
+                                          Quote(options_.holder))));
+                          if (RowCount(*row) == 1) {
+                            const int64_t seen_ms = std::stoll(GetString(*row, 0, 0));
+                            const std::string instance = GetString(*row, 1, 0);
+                            const int64_t seen_at = std::stoll(GetString(*row, 2, 0));
+                            const int64_t now = std::stoll(GetString(*row, 3, 0));
+                            if (seen_ms > 0 && instance != options_.instance && seen_at > now - Snapshot::kHolderLeaseMs) {
+                              found = std::make_pair(seen_at, instance);
+                              found_age_ms = now - seen_at;
+                              return arrow::Status::OK();
+                            }
+                          }
+                          ARROW_RETURN_NOT_OK(Run(txn.conn_, "DELETE FROM " + T("name_holder_servers") + " WHERE server = $1",
+                                                  {Text(options_.holder)})
+                                                  .status());
+                          ARROW_RETURN_NOT_OK(Exec(txn.conn_, ExecInStore(
+                                                                  "INSERT INTO hardcharger_rbac.name_holder_servers (server, "
+                                                                  "seen_ms, instance, seen_at) VALUES (" +
+                                                                  Quote(options_.holder) + ", " + std::string(kStoreNowMs) +
+                                                                  ", " + Quote(options_.instance) + ", clock_timestamp())")));
+                          taken = true;
+                          return arrow::Status::OK();
+                        })
+                            .status());
+    if (taken) return arrow::Status::OK();
+    if (!found) return arrow::Status::OK();
+    if (other && (found->second != other->second || found->first > other->first)) {
+      return arrow::Status::Invalid(
+          "Hardcharger access control: another running server uses this server's identity in the access-control "
+          "store (", options_.holder,
+          "): two servers may not share one. A copy of this server's database file serves elsewhere (delete its "
+          "<database>.holder-id on the copy so it gets its own), or two servers have one cluster node name in one "
+          "cluster");
+    }
+    if (!other) {
+      other = found;
+      Log(LogLevel::kWarning,
+          "another process said it runs under this server's identity in the access-control store moments ago; "
+          "waiting to tell a crashed predecessor from a second server with the same identity",
+          {{"holder", options_.holder}});
+    }
+    const int64_t wait_ms = Snapshot::kHolderLeaseMs - found_age_ms;
+    std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp<int64_t>(wait_ms, 200, Snapshot::kHolderBeatMs)));
+  }
+}
+
+arrow::Result<std::shared_ptr<const ServerState>> RbacStore::BeatHolder() {
+  if (options_.read_only || !shared_by_servers()) return std::shared_ptr<const ServerState>();
+  StoreTurn turn;
+  ARROW_RETURN_NOT_OK(Lock(turn));
+  auto& conn = *link_;
+  if (!identity_lost_.load()) {
+    ARROW_ASSIGN_OR_RAISE(auto updated, Run(conn,
+                                            "UPDATE " + T("name_holder_servers") +
+                                                " SET seen_ms = $1 WHERE server = $2 AND instance = $3",
+                                            {BigInt(WallMsNow()), Text(options_.holder), Text(options_.instance)}));
+    // seen_at, what "still running" is read from, by the store's own clock (ReadServerState).
+    ARROW_RETURN_NOT_OK(Exec(conn, ExecInStore("UPDATE hardcharger_rbac.name_holder_servers SET seen_at = "
+                                               "clock_timestamp() WHERE server = " + Quote(options_.holder) +
+                                               " AND instance = " + Quote(options_.instance) + " AND seen_ms > 0")));
+    if (RowCount(*updated) == 1 && std::stoll(GetString(*updated, 0, 0)) == 0) {
+      identity_lost_.store(true);
+      Log(LogLevel::kError,
+          "another process took this server's identity in the access-control store: two servers share it (a copied "
+          "database file, one cluster node name twice). Until this server restarts, users' records don't apply to "
+          "objects in its own catalogs and users create none there",
+          {{"holder", options_.holder}});
+    }
+  }
+  return ReadServerState(conn);
+}
+
+arrow::Result<std::shared_ptr<const ServerState>> RbacStore::ReadServers() {
+  if (!shared_by_servers()) return std::shared_ptr<const ServerState>();
+  StoreTurn turn;
+  ARROW_RETURN_NOT_OK(Lock(turn));
+  return ReadServerState(*link_);
+}
+
+arrow::Status RbacStore::StopHolder() {
+  if (options_.read_only || !shared_by_servers() || identity_lost_.load()) return arrow::Status::OK();
+  return Write([&](StoreTransaction& txn) -> arrow::Status {
+           return Run(txn.conn_,
+                      "UPDATE " + T("name_holder_servers") + " SET seen_ms = 0 WHERE server = $1 AND instance = $2",
+                      {Text(options_.holder), Text(options_.instance)})
+               .status();
+         })
+      .status();
+}
 
 arrow::Status RbacStore::AppendLoginEvents(const std::vector<LoginEventRecord>& events) {
   if (events.empty()) return arrow::Status::OK();
@@ -1458,6 +1959,8 @@ std::string StoreTransaction::NewId() {
 }
 
 arrow::Status StoreTransaction::InsertUser(const UserRecord& user) {
+  changes_.Key("users", user.id);
+  changes_.Key("system_admins", user.id);
   return Run(conn_,
              "INSERT INTO " + T("users") +
                  " (user_id, name, name_key, password_hash, enabled) VALUES ($1, $2, $3, $4, $5)",
@@ -1467,6 +1970,7 @@ arrow::Status StoreTransaction::InsertUser(const UserRecord& user) {
 }
 
 arrow::Status StoreTransaction::LinkIdentity(const std::string& user_id, const ProviderIdentity& identity) {
+  changes_.Key("users", user_id);
   if (identity.issuer.empty() || identity.subject.empty())
     return arrow::Status::Invalid("SSO requires both issuer and subject");
   return Run(conn_, "UPDATE " + T("users") + " SET idp_issuer = $2, idp_subject = $3 WHERE user_id = $1",
@@ -1475,12 +1979,14 @@ arrow::Status StoreTransaction::LinkIdentity(const std::string& user_id, const P
 }
 
 arrow::Status StoreTransaction::UnlinkIdentity(const std::string& user_id) {
+  changes_.Key("users", user_id);
   return Run(conn_, "UPDATE " + T("users") + " SET idp_issuer = NULL, idp_subject = NULL WHERE user_id = $1",
              {Text(user_id)})
       .status();
 }
 
 arrow::Status StoreTransaction::UpdateUser(const UserRecord& user) {
+  changes_.Key("users", user.id);
   return Run(conn_,
              "UPDATE " + T("users") + " SET password_hash = $2, enabled = $3 WHERE user_id = $1",
              {Text(user.id), OptText(user.password_hash), Bool(user.enabled)})
@@ -1490,6 +1996,7 @@ arrow::Status StoreTransaction::UpdateUser(const UserRecord& user) {
 arrow::Status StoreTransaction::SetUserAttribute(const std::string& user_id,
                                                  const std::string& attribute,
                                                  const std::optional<std::string>& value) {
+  changes_.Key("users", user_id);
   ARROW_RETURN_NOT_OK(
       Run(conn_, "DELETE FROM " + T("user_attributes") + " WHERE user_id = $1 AND attribute = $2",
           {Text(user_id), Text(attribute)})
@@ -1501,12 +2008,14 @@ arrow::Status StoreTransaction::SetUserAttribute(const std::string& user_id,
 }
 
 arrow::Status StoreTransaction::SetPasswordChangedAt(const std::string& user_id, std::optional<int64_t> at_ms) {
+  changes_.Key("users", user_id);
   return Run(conn_, "UPDATE " + T("users") + " SET password_changed_at_ms = $2 WHERE user_id = $1",
              {Text(user_id), at_ms ? BigInt(*at_ms) : dd::Value(dd::LogicalType::BIGINT)})
       .status();
 }
 
 arrow::Status StoreTransaction::UpsertTenant(const TenantRecord& t) {
+  changes_.Key("tenants", t.id);
   ARROW_RETURN_NOT_OK(
       Run(conn_, "DELETE FROM " + T("tenants") + " WHERE tenant_id = $1", {Text(t.id)}).status());
   return Run(conn_,
@@ -1516,6 +2025,11 @@ arrow::Status StoreTransaction::UpsertTenant(const TenantRecord& t) {
 }
 
 arrow::Status StoreTransaction::DeleteTenant(const std::string& tenant_id) {
+  changes_.Key("tenants", tenant_id);
+  changes_.All("principal_tenants");
+  changes_.All("catalog_tenants");
+  changes_.All("privileges");
+  changes_.All("system_admins");
   ARROW_RETURN_NOT_OK(
       Run(conn_, "DELETE FROM " + T("catalog_tenants") + " WHERE tenant_id = $1", {Text(tenant_id)})
           .status());
@@ -1528,6 +2042,9 @@ arrow::Status StoreTransaction::DeleteTenant(const std::string& tenant_id) {
 
 arrow::Status StoreTransaction::SetPrincipalTenant(PrincipalKind kind, const std::string& id,
                                                    const std::string& tenant_id) {
+  changes_.Key("principal_tenants", id);
+  changes_.All("privileges");
+  changes_.All("system_admins");
   const std::string kind_name = kind == PrincipalKind::kRole ? "role" : "user";
   ARROW_RETURN_NOT_OK(Run(conn_,
                           "DELETE FROM " + T("principal_tenants") +
@@ -1543,6 +2060,7 @@ arrow::Status StoreTransaction::SetPrincipalTenant(PrincipalKind kind, const std
 
 arrow::Status StoreTransaction::SetCatalogTenant(const std::string& catalog,
                                                  const std::string& tenant_id) {
+  changes_.Key("catalog_tenants", FoldIdentifier(catalog));
   ARROW_RETURN_NOT_OK(Run(conn_, "DELETE FROM " + T("catalog_tenants") + " WHERE catalog_key = $1",
                           {Text(FoldIdentifier(catalog))})
                           .status());
@@ -1554,6 +2072,7 @@ arrow::Status StoreTransaction::SetCatalogTenant(const std::string& catalog,
 }
 
 arrow::Status StoreTransaction::InsertScopedToken(const ScopedTokenRecord& t) {
+  changes_.Key("scoped_tokens", t.id);
   std::vector<std::string> privileges;
   for (auto p : t.privileges) privileges.push_back(PrivilegeName(p));
   return Run(conn_,
@@ -1567,11 +2086,13 @@ arrow::Status StoreTransaction::InsertScopedToken(const ScopedTokenRecord& t) {
 }
 
 arrow::Status StoreTransaction::DeleteScopedToken(const std::string& token_id) {
+  changes_.Key("scoped_tokens", token_id);
   return Run(conn_, "DELETE FROM " + T("scoped_tokens") + " WHERE token_id = $1", {Text(token_id)})
       .status();
 }
 
 arrow::Status StoreTransaction::InsertGroupMapping(const GroupMappingRecord& m) {
+  changes_.Key("group_mappings", m.id);
   return Run(conn_,
              "INSERT INTO " + T("group_mappings") +
                  " (mapping_id, issuer, group_name, role_id) VALUES ($1, $2, $3, $4)",
@@ -1580,6 +2101,7 @@ arrow::Status StoreTransaction::InsertGroupMapping(const GroupMappingRecord& m) 
 }
 
 arrow::Status StoreTransaction::DeleteGroupMapping(const std::string& mapping_id) {
+  changes_.Key("group_mappings", mapping_id);
   return Run(conn_, "DELETE FROM " + T("group_mappings") + " WHERE mapping_id = $1",
              {Text(mapping_id)})
       .status();
@@ -1598,11 +2120,13 @@ arrow::Status StoreTransaction::UpsertRowPolicy(const RowPolicyRecord& p) {
 }
 
 arrow::Status StoreTransaction::DeleteRowPolicy(const std::string& policy_id) {
+  changes_.Key("row_policies", policy_id);
   return Run(conn_, "DELETE FROM " + T("row_policies") + " WHERE policy_id = $1", {Text(policy_id)})
       .status();
 }
 
 arrow::Status StoreTransaction::UpsertMaskingPolicy(const MaskingPolicyRecord& m) {
+  changes_.Key("masking_policies", m.id);
   ARROW_RETURN_NOT_OK(
       Run(conn_, "DELETE FROM " + T("masking_policies") + " WHERE policy_id = $1", {Text(m.id)})
           .status());
@@ -1616,6 +2140,8 @@ arrow::Status StoreTransaction::UpsertMaskingPolicy(const MaskingPolicyRecord& m
 }
 
 arrow::Status StoreTransaction::DeleteMaskingPolicy(const std::string& policy_id) {
+  changes_.Key("masking_policies", policy_id);
+  changes_.All("mask_bindings");
   ARROW_RETURN_NOT_OK(
       Run(conn_, "DELETE FROM " + T("mask_bindings") + " WHERE policy_id = $1", {Text(policy_id)})
           .status());
@@ -1625,6 +2151,7 @@ arrow::Status StoreTransaction::DeleteMaskingPolicy(const std::string& policy_id
 }
 
 arrow::Status StoreTransaction::SetMaskBinding(const MaskBindingRecord& b, bool remove) {
+  changes_.Key("mask_bindings", ObjectKey(b.table));
   ARROW_RETURN_NOT_OK(
       Run(conn_, "DELETE FROM " + T("mask_bindings") + " WHERE table_key = $1 AND column_key = $2",
           {Text(ObjectKey(b.table)), Text(FoldIdentifier(b.column))})
@@ -1641,6 +2168,9 @@ arrow::Status StoreTransaction::SetMaskBinding(const MaskBindingRecord& b, bool 
 }
 
 arrow::Status StoreTransaction::DeleteUser(const std::string& user_id) {
+  changes_.Key("users", user_id);
+  changes_.Key("memberships", user_id);
+  changes_.All("scoped_tokens");
   ARROW_RETURN_NOT_OK(
       Run(conn_,
           "DELETE FROM " + T("memberships") + " WHERE member_kind = 'user' AND member_id = $1",
@@ -1657,12 +2187,20 @@ arrow::Status StoreTransaction::DeleteUser(const std::string& user_id) {
 }
 
 arrow::Status StoreTransaction::InsertRole(const RoleRecord& role) {
+  changes_.Key("roles", role.id);
+  changes_.Key("privileges", role.id);
+  changes_.Key("system_admins", role.id);
   return Run(conn_, "INSERT INTO " + T("roles") + " (role_id, name, name_key, builtin) VALUES ($1, $2, $3, $4)",
              {Text(role.id), Text(role.name), Text(FoldIdentifier(role.name)), Bool(role.builtin)})
       .status();
 }
 
 arrow::Status StoreTransaction::DeleteRole(const std::string& role_id) {
+  changes_.Key("roles", role_id);
+  changes_.All("memberships");
+  changes_.All("object_grants");
+  changes_.Key("privileges", role_id);
+  changes_.All("group_mappings");
   ARROW_RETURN_NOT_OK(Run(conn_,
                           "DELETE FROM " + T("memberships") +
                               " WHERE role_id = $1 OR (member_kind = 'role' AND member_id = $1)",
@@ -1686,6 +2224,7 @@ arrow::Status StoreTransaction::DeleteRole(const std::string& role_id) {
 }
 
 arrow::Status StoreTransaction::InsertMembership(const MembershipRecord& m) {
+  changes_.Key("memberships", m.member_id);
   return Run(conn_,
              "INSERT INTO " + T("memberships") +
                  " (member_kind, member_id, role_id, admin_option, granted_by) VALUES ($1, $2, $3, $4, $5)",
@@ -1697,6 +2236,7 @@ arrow::Status StoreTransaction::InsertMembership(const MembershipRecord& m) {
 arrow::Status StoreTransaction::DeleteMembership(PrincipalKind member_kind,
                                                  const std::string& member_id,
                                                  const std::string& role_id) {
+  changes_.Key("memberships", member_id);
   return Run(conn_,
              "DELETE FROM " + T("memberships") +
                  " WHERE member_kind = $1 AND member_id = $2 AND role_id = $3",
@@ -1706,6 +2246,7 @@ arrow::Status StoreTransaction::DeleteMembership(PrincipalKind member_kind,
 }
 
 arrow::Status StoreTransaction::InsertGrant(const ObjectGrantRecord& g) {
+  changes_.Key("object_grants", g.id);
   return Run(conn_,
              "INSERT INTO " + T("object_grants") +
                  " (grant_id, role_id, scope, catalog_name, schema_path, object_name, privilege, columns, "
@@ -1717,6 +2258,7 @@ arrow::Status StoreTransaction::InsertGrant(const ObjectGrantRecord& g) {
 }
 
 arrow::Status StoreTransaction::UpdateGrant(const ObjectGrantRecord& g) {
+  changes_.Key("object_grants", g.id);
   return Run(conn_,
              "UPDATE " + T("object_grants") +
                  " SET columns = $2, grant_option = $3, granted_by = $4 WHERE grant_id = "
@@ -1726,7 +2268,203 @@ arrow::Status StoreTransaction::UpdateGrant(const ObjectGrantRecord& g) {
 }
 
 arrow::Status StoreTransaction::DeleteGrant(const std::string& grant_id) {
+  changes_.Key("object_grants", grant_id);
   return Run(conn_, "DELETE FROM " + T("object_grants") + " WHERE grant_id = $1", {Text(grant_id)})
+      .status();
+}
+
+arrow::Status StoreTransaction::AddHolder(const ObjectPath& object, ObjectType type, const std::string& server) {
+  changes_.Key("names", OwnerKey(type, object));
+  const std::string key = OwnerKey(type, object);
+  ARROW_RETURN_NOT_OK(
+      Run(conn_, "DELETE FROM " + T("name_holders") + " WHERE object_key = $1 AND server = $2", {Text(key), Text(server)})
+          .status());
+  return Run(conn_,
+             "INSERT INTO " + T("name_holders") +
+                 " (object_key, catalog_name, schema_path, object_name, object_type, server) VALUES ($1, $2, $3, $4, $5, $6)",
+             {Text(key), Text(object.catalog), Text(ToJson(object.schema_path)), Text(object.object_name),
+              Text(ObjectTypeName(type)), Text(server)})
+      .status();
+}
+
+namespace {
+// Rows per multi-row statement: a few hundred parameters each.
+constexpr std::size_t kRowsPerStatement = 64;
+
+}  // namespace
+
+// Rows inserted in one statement, a list of values per column: PostgreSQL gets them in one
+// write (a chunk of a first start's names was 64 statements, and its time holding the
+// store's version row was theirs).
+static arrow::Status InsertColumns(StoreLink& conn, const std::string& table, const std::vector<std::string>& names,
+                            std::vector<dd::vector<dd::Value>> columns) {
+  // unnest() zips the lists row by row only while they are equally long (a shorter one would
+  // fill with NULLs): every column has a value per row, or nothing is written.
+  if (columns.size() != names.size()) {
+    return arrow::Status::Invalid("access-control store: ", columns.size(), " columns of values for ", names.size(),
+                                  " names into ", table);
+  }
+  for (const auto& column : columns) {
+    if (column.size() != columns.front().size()) {
+      return arrow::Status::Invalid("access-control store: columns of ", columns.front().size(), " and ",
+                                    column.size(), " values into ", table);
+    }
+  }
+  if (columns.empty() || columns.front().empty()) return arrow::Status::OK();
+  std::string list, select;
+  dd::vector<dd::Value> params;
+  for (std::size_t c = 0; c < names.size(); ++c) {
+    list += (c ? ", " : "") + names[c];
+    select += (c ? ", unnest($" : "unnest($") + std::to_string(c + 1) + "::VARCHAR[])";
+    params.push_back(dd::Value::LIST(dd::LogicalType::VARCHAR, std::move(columns[c])));
+  }
+  return Run(conn, "INSERT INTO " + table + " (" + list + ") SELECT " + select, std::move(params)).status();
+}
+
+arrow::Status StoreTransaction::AdoptNames(const std::vector<std::pair<ObjectPath, ObjectType>>& owned,
+                                           const std::vector<std::pair<ObjectPath, ObjectType>>& held,
+                                           const std::string& server) {
+  if (owned.empty() && held.empty()) return arrow::Status::OK();
+  if (store_.shared_by_servers()) {
+    // One remote command under the existing version-row lock. For the usual
+    // first start the holder rows are exactly the newly inserted owner rows.
+    const auto same = [](const auto& a, const auto& b) {
+      return a.second == b.second && a.first.catalog == b.first.catalog && a.first.schema_path == b.first.schema_path &&
+             a.first.object_name == b.first.object_name;
+    };
+    const bool hold_inserted = std::ranges::equal(owned, held, same);
+    auto encode = [&](const auto& names) {
+      boost::json::array rows;
+      rows.reserve(names.size());
+      for (const auto& [object, type] : names) {
+        const std::string key = OwnerKey(type, object);
+        changes_.Key("names", key);
+        rows.emplace_back(boost::json::array{key, object.catalog, ToJson(object.schema_path),
+                                             object.object_name, ObjectTypeName(type)});
+      }
+      return Text(boost::json::serialize(rows));
+    };
+    const std::string columns = "object_key, catalog_name, schema_path, object_name, object_type";
+    const std::string fields = "row_data->>0, row_data->>1, row_data->>2, row_data->>3, row_data->>4";
+    std::string sql = "WITH adopted AS (INSERT INTO hardcharger_rbac.owners (" + columns +
+                      ", owner_kind, owner_id, definition_hash) SELECT " + fields +
+                      ", 'system', '', '' FROM jsonb_array_elements($1::text::jsonb) AS rows(row_data) RETURNING " +
+                      columns + ") INSERT INTO hardcharger_rbac.name_holders (" + columns + ", server) SELECT ";
+    dd::vector<dd::Value> params{encode(owned), Text(server)};
+    std::string bindings = "row($1::VARCHAR, $2::VARCHAR";
+    if (hold_inserted) {
+      sql += columns + ", $2::text FROM adopted";
+    } else {
+      // Already owned names can need a holder without changing their owner.
+      sql += fields + ", $2::text FROM jsonb_array_elements($3::text::jsonb) AS rows(row_data) "
+                      "CROSS JOIN (SELECT count(*) FROM adopted) AS owners_written";
+      params.push_back(encode(held));
+      bindings += ", $3::VARCHAR";
+    }
+    return Run(conn_, "CALL postgres_execute('rbac_store', " + Quote(sql) + ", params := " + bindings +
+                          "), use_transaction := true)", std::move(params)).status();
+  }
+  {
+    std::vector<dd::vector<dd::Value>> columns(8);
+    for (const auto& [object, type] : owned) {
+      changes_.Key("names", OwnerKey(type, object));
+      std::size_t c = 0;
+      for (auto v : {Text(OwnerKey(type, object)), Text(object.catalog), Text(ToJson(object.schema_path)),
+                     Text(object.object_name), Text(ObjectTypeName(type)), Text(OwnerKindName(OwnerKind::kSystem)),
+                     Text(""), Text("")}) {
+        columns[c++].push_back(std::move(v));
+      }
+    }
+    ARROW_RETURN_NOT_OK(InsertColumns(conn_, T("owners"),
+                                      {"object_key", "catalog_name", "schema_path", "object_name", "object_type",
+                                       "owner_kind", "owner_id", "definition_hash"},
+                                      std::move(columns)));
+  }
+  std::vector<dd::vector<dd::Value>> columns(6);
+  for (const auto& [object, type] : held) {
+    changes_.Key("names", OwnerKey(type, object));
+    std::size_t c = 0;
+    for (auto v : {Text(OwnerKey(type, object)), Text(object.catalog), Text(ToJson(object.schema_path)),
+                   Text(object.object_name), Text(ObjectTypeName(type)), Text(server)}) {
+      columns[c++].push_back(std::move(v));
+    }
+  }
+  return InsertColumns(conn_, T("name_holders"),
+                       {"object_key", "catalog_name", "schema_path", "object_name", "object_type", "server"},
+                       std::move(columns));
+}
+
+arrow::Status StoreTransaction::ReleaseHolders(const std::vector<std::pair<ObjectPath, ObjectType>>& released,
+                                               const std::string& server) {
+  for (std::size_t from = 0; from < released.size(); from += kRowsPerStatement) {
+    const std::size_t rows = std::min(kRowsPerStatement, released.size() - from);
+    dd::vector<dd::Value> params{Text(server)};
+    std::string keys;
+    for (std::size_t i = from; i < from + rows; ++i) {
+      changes_.Key("names", OwnerKey(released[i].second, released[i].first));
+      keys += (i == from ? "$" : ", $") + std::to_string(params.size() + 1);
+      params.push_back(Text(OwnerKey(released[i].second, released[i].first)));
+    }
+    ARROW_RETURN_NOT_OK(Run(conn_,
+                            "DELETE FROM " + T("name_holders") + " WHERE server = $1 AND object_key IN (" + keys + ")",
+                            std::move(params))
+                            .status());
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Result<std::map<std::string, StoreTransaction::NameState>> StoreTransaction::ReadNameState(
+    const std::vector<std::string>& keys) {
+  std::map<std::string, NameState> out;
+  if (keys.empty()) return out;
+  // Filter in the store holding the names. A local join to unnest over an attached
+  // PostgreSQL table transfers every existing owner and holder for each startup chunk.
+  const bool postgres = store_.shared_by_servers();
+  std::string wanted;
+  dd::Value param;
+  if (postgres) {
+    // postgres_query binds scalar parameters. Encode the list as one text value.
+    wanted = "SELECT json_array_elements_text($1::json)";
+    param = Text(ToJson(keys));
+  } else {
+    wanted = "SELECT unnest($1::VARCHAR[])";
+    dd::vector<dd::Value> list;
+    for (const auto& key : keys) list.push_back(Text(key));
+    param = dd::Value::LIST(dd::LogicalType::VARCHAR, std::move(list));
+  }
+  const std::string matches = " WHERE object_key IN (SELECT object_key FROM wanted)";
+  const std::string schema = postgres ? "hardcharger_rbac" : kSchema;
+  std::string sql = "WITH wanted(object_key) AS (" + wanted + ") SELECT object_key, true AS owned, owner_kind FROM " +
+                    schema + ".owners" + matches + " UNION ALL SELECT object_key, false, server FROM " +
+                    schema + ".name_holders" + matches;
+  if (postgres) {
+    sql = "SELECT * FROM postgres_query('rbac_store', " + Quote(sql) +
+          ", params := row($1::VARCHAR), use_transaction := true)";
+  }
+  ARROW_ASSIGN_OR_RAISE(auto rows, Run(conn_, sql, {std::move(param)}));
+  for (dd::idx_t r = 0; r < RowCount(*rows); ++r) {
+    auto& state = out[GetString(*rows, 0, r)];
+    const std::string value = GetString(*rows, 2, r);
+    if (GetBool(*rows, 1, r)) {
+      state.owned = true;
+      state.owner_kind = value == "user" ? OwnerKind::kUser : value == "role" ? OwnerKind::kRole : OwnerKind::kSystem;
+    } else {
+      state.holders.insert(value);
+    }
+  }
+  return out;
+}
+
+arrow::Status StoreTransaction::RemoveHolder(const ObjectPath& object, ObjectType type, const std::string& server) {
+  changes_.Key("names", OwnerKey(type, object));
+  return Run(conn_, "DELETE FROM " + T("name_holders") + " WHERE object_key = $1 AND server = $2",
+             {Text(OwnerKey(type, object)), Text(server)})
+      .status();
+}
+
+arrow::Status StoreTransaction::ForgetHolders(const ObjectPath& object, ObjectType type) {
+  changes_.Key("names", OwnerKey(type, object));
+  return Run(conn_, "DELETE FROM " + T("name_holders") + " WHERE object_key = $1", {Text(OwnerKey(type, object))})
       .status();
 }
 
@@ -1769,6 +2507,7 @@ arrow::Status StoreTransaction::UpsertSystemPrivilege(const SystemPrivilegeRecor
 }
 
 arrow::Status StoreTransaction::DeleteSystemPrivilege(const SystemPrivilegeRecord& r) {
+  changes_.Key("privileges", r.role_id);
   if (InStorageTable(r)) {
     return Run(conn_,
                "DELETE FROM " + T("storage_privileges") +
@@ -1785,6 +2524,7 @@ arrow::Status StoreTransaction::DeleteSystemPrivilege(const SystemPrivilegeRecor
 
 arrow::Status StoreTransaction::SetPasswordReset(const std::string& user_id,
                                                  const std::optional<PasswordResetRecord>& record) {
+  changes_.Key("users", user_id);
   if (!record) {
     return Run(conn_,
                "UPDATE " + T("users") +
@@ -1815,6 +2555,7 @@ arrow::Status StoreTransaction::UpsertSystemAdmin(const SystemAdminRecord& r) {
 }
 
 arrow::Status StoreTransaction::DeleteSystemAdmin(PrincipalKind kind, const std::string& principal_id) {
+  changes_.Key("system_admins", principal_id);
   // Nothing is read from a table that could not be read, so there is nothing to take away
   // (and DROP USER / DROP ROLE, which come through here, must go on working).
   if (!store_.system_admins_readable_) return arrow::Status::OK();
@@ -1824,10 +2565,11 @@ arrow::Status StoreTransaction::DeleteSystemAdmin(PrincipalKind kind, const std:
 }
 
 arrow::Result<std::shared_ptr<const Snapshot>> StoreTransaction::Reload() {
-  return store_.LoadLocked();
+  return store_.LoadLocked(version_, store_.shared_by_servers() ? before_.get() : nullptr, changes_);
 }
 
 arrow::Status StoreTransaction::DeleteOwner(const ObjectPath& object, ObjectType type) {
+  changes_.Key("names", OwnerKey(type, object));
   return Run(conn_, "DELETE FROM " + T("owners") + " WHERE object_key = $1",
              {Text(OwnerKey(type, object))})
       .status();

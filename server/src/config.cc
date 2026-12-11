@@ -12,11 +12,17 @@
 #include <map>
 #include <optional>
 #include <regex>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "authz/authz.hpp"
 #include "chargewire/server.hpp"
+#include "local_cluster.hpp"
 
 namespace hardcharger {
 
@@ -214,6 +220,11 @@ const std::vector<Option>& Options() {
        LIST(token_authorized_emails)},
       {"token_jwks_uri", Kind::kString,
        "JWKS of the identity provider whose ID tokens sign users in", TEXT(token_jwks_uri)},
+      {"token_issuer_ca_file", Kind::kString,
+       "PEM file of CA certificates trusted, in addition to the system's, for the HTTPS calls to "
+       "the identity provider (OpenID discovery, JWKS, the OAuth token endpoint) and nothing else: "
+       "a provider whose certificate a private CA issued",
+       TEXT(token_issuer_ca_file)},
       {"token_auto_provision_users", Kind::kBool,
        "under access control, a verified sign-in token from token_auto_provision_issuer whose "
        "user the store lacks creates it on first sign-in (no password, no grants; the token's "
@@ -350,6 +361,15 @@ const std::vector<Option>& Options() {
        "connect_timeout, TCP keepalives, tcp_user_timeout and the session's statement_timeout, each "
        "unless the connection string sets it",
        NUMBER(rbac_store_timeout_seconds)},
+      {"rbac_store_startup_timeout_seconds", Kind::kInt,
+       "at startup, how long to keep trying to open the access-control store when it can't be reached "
+       "yet (PostgreSQL still starting, a failover, a refused or timed-out connection, too many "
+       "connections), from 0 to 3600: the server waits 0.5 s, 1 s, 2 s and so on, up to 10 s, between "
+       "attempts and logs each, then exits with the last error. Errors a retry can't fix (a wrong "
+       "password, a missing database, a bad connection string) end startup at once. Only startup "
+       "waits: a statement that needs the store still fails after rbac_store_timeout_seconds. "
+       "0: one attempt",
+       NUMBER(rbac_store_startup_timeout_seconds)},
       {"rbac_max_snapshot_age_seconds", Kind::kInt,
        "while the store does not answer, sign-ins and statements go on with the last users, roles and "
        "grants it gave (a warning is logged, and hardcharger_rbac_snapshot_age_seconds says how old they "
@@ -385,6 +405,106 @@ const std::vector<Option>& Options() {
        "refuse SET allow_unredacted_secrets, even for admins", FLAG(block_unredacted_secrets)},
       {"cluster_id", Kind::kString,
        "UUID shared by the replicas of one cluster", TEXT(cluster_id)},
+      {"cluster_enabled", Kind::kBool,
+       "enable the configured cluster listener and membership; false keeps cluster settings dormant (restart required)",
+       FLAG(cluster_enabled)},
+      {"cluster_node_name", Kind::kString,
+       "this node's stable name in the cluster, as its node certificate names it (empty: the host name)",
+       TEXT(cluster_node_name)},
+      {"cluster_port", Kind::kInt,
+       "port of the node-to-node listener, through which the cluster's nodes see each other (0: none)",
+       NUMBER(cluster_port)},
+      {"cluster_advertise_url", Kind::kString,
+       "the URL peers reach this node's cluster port at (empty: https://<host name>:<cluster_port>)",
+       TEXT(cluster_advertise_url)},
+      {"cluster_client_url", Kind::kString,
+       "the base URL clients reach this node's client port at (https://host:port/chargewire): a client that asks "
+       "reads this node's share of a distributed scan straight from it (empty: through the coordinator)",
+       TEXT(cluster_client_url)},
+      {"cluster_ca_cert", Kind::kString,
+       "CA (PEM) every node certificate chains to; the cluster port accepts nothing else",
+       TEXT(cluster_ca_cert)},
+      {"cluster_cert", Kind::kString,
+       "this node's certificate chain (PEM), with the SAN URI hardcharger://<cluster_id>/<node name>",
+       TEXT(cluster_cert)},
+      {"cluster_key", Kind::kString, "this node's private key (PEM)", TEXT(cluster_key)},
+      {"cluster_identity_source", Kind::kString,
+       "where a node certificate carries the node's identity: san_uri (hardcharger://<cluster_id>/<node>) or "
+       "subject_cn (the node's name as the certificate's CN)",
+       TEXT(cluster_identity_source)},
+      {"cluster_crl_file", Kind::kString,
+       "PEM CRLs for node certificates, reloaded when the file changes (empty: none)",
+       TEXT(cluster_crl_file)},
+      {"cluster_insecure_peers", Kind::kBool,
+       "development only: a plaintext cluster port, nodes trusted on the shared secret_key alone",
+       FLAG(cluster_insecure_peers)},
+      {"cluster_peers", Kind::kList,
+       "the other nodes' cluster URLs (comma-separated), for a cluster without a PostgreSQL store",
+       LIST(cluster_peers)},
+      {"local_cluster", Kind::kInt,
+       "start a cluster of this many nodes on this machine for trying distributed queries: this server and "
+       "N-1 workers it runs as child processes on 127.0.0.1, with a throwaway cluster CA (0: off; 2 to 8)",
+       NUMBER(local_cluster)},
+      {"local_cluster_directory", Kind::kString,
+       "where a local cluster keeps its certificates, workers' files and sample data (empty: "
+       "<database>-local-cluster beside the database, or the temp directory for an in-memory database)",
+       TEXT(local_cluster_directory)},
+      {"cluster_role", Kind::kString,
+       "what this node does for the cluster: coordinator (takes clients), worker (runs fragments) or both",
+       TEXT(cluster_role)},
+      {"cluster_heartbeat_seconds", Kind::kInt,
+       "how often a node records itself in the cluster and reads the others (1-60)",
+       NUMBER(cluster_heartbeat_seconds)},
+      {"cluster_exchange_port", Kind::kInt,
+       "the port of this node's exchange connections (node-to-node rows of distributed statements, mutual TLS "
+       "with the cluster's node certificates); 0: any free port, which the nodes tell each other",
+       NUMBER(cluster_exchange_port)},
+      {"cluster_exchange_mode", Kind::kString,
+       "how exchanged rows travel between nodes: direct (node-to-node connections on the exchange port), "
+       "object_store (through cluster_exchange_location; nodes never connect to each other) or auto "
+       "(object_store when a node can't reach another's exchange port)",
+       TEXT(cluster_exchange_mode)},
+      {"cluster_exchange_location", Kind::kString,
+       "where object_store exchanges write: an s3://, gs:// or azure:// URL prefix (the server's own DuckDB "
+       "secrets give the credentials) or a local directory every node shares; the same on every node",
+       TEXT(cluster_exchange_location)},
+      {"cluster_exchange_object_wait_seconds", Kind::kInt,
+       "how long a consuming stage waits for the producing stage's output in object storage (1-86400)",
+       NUMBER(cluster_exchange_object_wait_seconds)},
+      {"cluster_exchange_object_retention_hours", Kind::kInt,
+       "statement prefixes in cluster_exchange_location older than this are removed by the sweeper (1-8760)",
+       NUMBER(cluster_exchange_object_retention_hours)},
+      {"cluster_distribution", Kind::kString,
+       "run a statement across the cluster's nodes when the planner can (auto), never (off), or fail one it "
+       "can't (force); SET hardcharger.distribution changes it per session",
+       TEXT(cluster_distribution)},
+      {"cluster_spill_directory", Kind::kString,
+       "parent directory for private distributed stage/exchange spill files (empty: server scratch); "
+       "SET GLOBAL hardcharger.cluster_spill_directory changes it while no stages are retained",
+       TEXT(cluster_spill_directory)},
+      {"cluster_stage_memory_bytes", Kind::kInt,
+       "a cap on the staged rows a node holds for distributed statements; past "
+       "it they spill to private Arrow files under cluster_spill_directory (0: no cap of their own: they live in "
+       "the engine's buffer pool, under the memory limit, and DuckDB evicts them to its temp_directory)",
+       NUMBER(cluster_stage_memory_bytes)},
+      {"cluster_stream_idle_seconds", Kind::kInt,
+       "how long a node keeps a result stream another node reads without that node taking any of it "
+       "(1-86400); a reader that is held back takes a little of each stream a quarter of that time apart, "
+       "so only the stream of a reader that is gone is dropped",
+       NUMBER(cluster_stream_idle_seconds)},
+      {"cluster_node_timeout_seconds", Kind::kInt,
+       "how long a node that other nodes wait for (its rows, its answer) may not answer on its cluster port, or "
+       "send nothing on its exchange connections, before they give it up and the statement fails or runs its part "
+       "elsewhere (2-3600); a node that computes for long still answers and is waited for",
+       NUMBER(cluster_node_timeout_seconds)},
+      {"cluster_write_orphan_lease_seconds", Kind::kInt,
+       "the files the nodes wrote for a distributed INSERT or CREATE TABLE AS that never committed (its "
+       "coordinator stopped) are removed from the lake once they are this old (2-31536000); a write that takes "
+       "longer than half of it to write its files fails rather than commit",
+       NUMBER(cluster_write_orphan_lease_seconds)},
+      {"cluster_exchange_bloom_max_bytes", Kind::kInt,
+       "Maximum bytes per exchange Bloom filter (8192 to 67108864, rounded down to a power of two).",
+       NUMBER(cluster_exchange_bloom_max_bytes)},
       // Operations
       {"log_level", Kind::kString, "debug, info, warning or error",
        TEXT(log_level)},
@@ -479,6 +599,8 @@ const std::vector<std::pair<std::string, std::string>>& Groups() {
       {"max_concurrent_statements", "Statement queue"},
       {"block_sensitive_paths", "Guards"},
       {"cluster_id", "Cluster"},
+      {"cluster_exchange_bloom_max_bytes", "Cluster"},
+      {"cluster_stage_memory_bytes", "Cluster"},
       {"log_level", "Operations"},
       {"enable_instrumentation", "Instrumentation"},
       {"enable_catalog_logging", "Catalog logging"},
@@ -500,16 +622,22 @@ const Option* FindByFlag(const std::string& flag) {
 }
 
 std::optional<std::string> Env(const std::string& name) {
-  const char* value = std::getenv(name.c_str());
-  if (value == nullptr || *value == '\0') return std::nullopt;
-  return std::string(value);
+  auto value = EnvUtf8(name.c_str());  // UTF-8 on Windows too (getenv is the ANSI code page there)
+  if (!value || value->empty()) return std::nullopt;
+  return value;
 }
 
 // YAML values as strings, keyed by canonical name; lists become comma-joined.
 std::map<std::string, std::string> ReadYaml(const std::string& path) {
   YAML::Node root;
   try {
-    root = YAML::LoadFile(path);
+    // Read here, not by YAML::LoadFile: its std::ifstream(std::string) reads the path in the
+    // ANSI code page on Windows, and the path is UTF-8.
+    std::ifstream in(PathFromUtf8(path), std::ios::binary);
+    if (!in) throw YAML::BadFile(path);
+    std::stringstream text;
+    text << in.rdbuf();
+    root = YAML::Load(text.str());
   } catch (const YAML::Exception& e) {
     throw std::invalid_argument("cannot read config file " + path + ": " + e.what());
   }
@@ -553,10 +681,11 @@ bool IsLevel(const std::string& level) {
 bool SameFile(const std::string& a, const std::string& b) {
   namespace fs = std::filesystem;
   std::error_code ec;
-  if (fs::exists(a, ec) && fs::exists(b, ec)) return fs::equivalent(a, b, ec) && !ec;
+  const fs::path pa = PathFromUtf8(a), pb = PathFromUtf8(b);
+  if (fs::exists(pa, ec) && fs::exists(pb, ec)) return fs::equivalent(pa, pb, ec) && !ec;
   auto key = [](const std::string& path) {
     std::error_code e;
-    std::string text = fs::weakly_canonical(fs::absolute(path, e), e).lexically_normal().generic_string();
+    std::string text = Utf8Path(fs::weakly_canonical(fs::absolute(PathFromUtf8(path), e), e).lexically_normal());
 #if defined(__APPLE__) || defined(_WIN32)
     text = Lower(text);
 #endif
@@ -573,7 +702,7 @@ void CheckStoreFileIsItsOwn(const Config& c) {
   if (store.empty()) return;
   const bool file_database = !c.database.empty() && c.database != ":memory:";
   const std::filesystem::path beside =
-      file_database ? std::filesystem::path(c.database).parent_path() : std::filesystem::path();
+      file_database ? PathFromUtf8(c.database).parent_path() : std::filesystem::path();
   const std::vector<std::pair<std::string, std::string>> others = {
       {"database", file_database ? c.database : ""},
       {"instrumentation_db_path", !c.instrumentation_db_path.empty()
@@ -589,6 +718,139 @@ void CheckStoreFileIsItsOwn(const Config& c) {
     }
   }
 }
+// The cluster options (config.hpp): a node-to-node listener needs an identity, a trust
+// material or the explicit development switch. Explicitly disabling the cluster keeps
+// its settings dormant; otherwise a half-configured cluster must not start silently.
+void ValidateCluster(Config& c) {
+  // A sample key left in place (a row of zeros) signs every token: refused, cluster or not.
+  if (c.secret_key.size() >= 8 && c.secret_key.find_first_not_of(c.secret_key[0]) == std::string::npos) {
+    throw std::invalid_argument("secret_key is one repeated character: generate one (openssl rand -hex 32)");
+  }
+  if (!c.cluster_enabled) return;
+  const bool certs_set = !c.cluster_ca_cert.empty() || !c.cluster_cert.empty() || !c.cluster_key.empty();
+  const bool certs_all = !c.cluster_ca_cert.empty() && !c.cluster_cert.empty() && !c.cluster_key.empty();
+  if (c.cluster_port == 0) {
+    for (const auto& [name, set] : {std::pair{"cluster_ca_cert", !c.cluster_ca_cert.empty()},
+                                    {"cluster_cert", !c.cluster_cert.empty()},
+                                    {"cluster_key", !c.cluster_key.empty()},
+                                    {"cluster_crl_file", !c.cluster_crl_file.empty()},
+                                    {"cluster_advertise_url", !c.cluster_advertise_url.empty()},
+                                    {"cluster_client_url", !c.cluster_client_url.empty()},
+                                    {"cluster_peers", !c.cluster_peers.empty()},
+                                    {"cluster_insecure_peers", c.cluster_insecure_peers}}) {
+      if (set) throw std::invalid_argument(std::string(name) + " needs cluster_port (the node-to-node listener)");
+    }
+    return;
+  }
+  if (c.cluster_port < 0 || c.cluster_port > 65535) {
+    throw std::invalid_argument("cluster_port must be from 1 to 65535");
+  }
+  if (c.cluster_id.empty()) {
+    throw std::invalid_argument("cluster_port needs cluster_id: the UUID every node of the cluster shares");
+  }
+  if (c.cluster_port == c.port || (c.health_port != 0 && c.cluster_port == c.health_port)) {
+    throw std::invalid_argument("cluster_port must differ from port and health_port");
+  }
+  if (c.secret_key.empty()) {
+    throw std::invalid_argument(
+        "cluster_port needs secret_key: the key every node shares signs the tokens any node accepts and "
+        "encrypts the cluster's object log (and, with cluster_insecure_peers, is all that identifies a node)");
+  }
+  if (c.cluster_insecure_peers) {
+    if (certs_set) {
+      throw std::invalid_argument(
+          "cluster_insecure_peers takes no cluster_ca_cert, cluster_cert or cluster_key: it is the "
+          "development mode for a cluster without node certificates");
+    }
+  } else if (!certs_all) {
+    throw std::invalid_argument(
+        "cluster_port needs cluster_ca_cert, cluster_cert and cluster_key (the node's certificate, "
+        "chained to the cluster CA), or cluster_insecure_peers for development");
+  }
+  if (!c.cluster_crl_file.empty() && c.cluster_insecure_peers) {
+    throw std::invalid_argument("cluster_crl_file needs node certificates (not cluster_insecure_peers)");
+  }
+  // Named now, not as OpenSSL's "No such file or directory" at the listener's start.
+  for (const auto& [name, path] : {std::pair{"cluster_ca_cert", c.cluster_ca_cert},
+                                   {"cluster_cert", c.cluster_cert},
+                                   {"cluster_key", c.cluster_key},
+                                   {"cluster_crl_file", c.cluster_crl_file}}) {
+    std::error_code ec;
+    if (!path.empty() && !std::filesystem::is_regular_file(PathFromUtf8(path), ec)) {
+      throw std::invalid_argument(std::string(name) + ": no such file: " + path);
+    }
+  }
+  if (c.cluster_identity_source != "san_uri" && c.cluster_identity_source != "subject_cn") {
+    throw std::invalid_argument("cluster_identity_source must be san_uri or subject_cn, not '" + c.cluster_identity_source + "'");
+  }
+  if (c.cluster_role != "coordinator" && c.cluster_role != "worker" && c.cluster_role != "both") {
+    throw std::invalid_argument("cluster_role must be coordinator, worker or both, not '" + c.cluster_role + "'");
+  }
+  if (c.cluster_heartbeat_seconds < 1 || c.cluster_heartbeat_seconds > 60) {
+    throw std::invalid_argument("cluster_heartbeat_seconds must be from 1 to 60");
+  }
+  if (c.cluster_exchange_port < 0 || c.cluster_exchange_port > 65535) {
+    throw std::invalid_argument("cluster_exchange_port must be from 0 to 65535");
+  }
+  if (!ValidBloomMaxBytes(c.cluster_exchange_bloom_max_bytes)) throw std::invalid_argument("cluster_exchange_bloom_max_bytes must be between 8192 and 67108864");
+  if (c.cluster_stage_memory_bytes < 0) throw std::invalid_argument("cluster_stage_memory_bytes must be 0 or more");
+  if (c.cluster_stream_idle_seconds < 1 || c.cluster_stream_idle_seconds > 86400) {
+    throw std::invalid_argument("cluster_stream_idle_seconds must be from 1 to 86400");
+  }
+  if (c.cluster_node_timeout_seconds < 2 || c.cluster_node_timeout_seconds > 3600) {
+    throw std::invalid_argument("cluster_node_timeout_seconds must be from 2 to 3600");
+  }
+  if (c.cluster_write_orphan_lease_seconds < 2 || c.cluster_write_orphan_lease_seconds > 31536000) {
+    throw std::invalid_argument("cluster_write_orphan_lease_seconds must be from 2 to 31536000");
+  }
+  if (c.cluster_exchange_mode != "direct" && c.cluster_exchange_mode != "object_store" && c.cluster_exchange_mode != "auto") {
+    throw std::invalid_argument("cluster_exchange_mode must be direct, object_store or auto, not '" + c.cluster_exchange_mode + "'");
+  }
+  if (c.cluster_exchange_mode == "object_store" && c.cluster_exchange_location.empty()) {
+    throw std::invalid_argument("cluster_exchange_mode object_store needs cluster_exchange_location (an s3://, gs:// or azure:// URL prefix, or a shared directory)");
+  }
+  if (!c.cluster_exchange_location.empty() && c.cluster_exchange_location.find('@') != std::string::npos &&
+      c.cluster_exchange_location.find("://") != std::string::npos) {
+    throw std::invalid_argument("cluster_exchange_location must not carry credentials: give them as DuckDB secrets");
+  }
+  if (c.cluster_exchange_object_wait_seconds < 1 || c.cluster_exchange_object_wait_seconds > 86400) {
+    throw std::invalid_argument("cluster_exchange_object_wait_seconds must be from 1 to 86400");
+  }
+  if (c.cluster_exchange_object_retention_hours < 1 || c.cluster_exchange_object_retention_hours > 8760) {
+    throw std::invalid_argument("cluster_exchange_object_retention_hours must be from 1 to 8760");
+  }
+  if (c.cluster_distribution != "auto" && c.cluster_distribution != "off" && c.cluster_distribution != "force") {
+    throw std::invalid_argument("cluster_distribution must be auto, off or force, not '" + c.cluster_distribution + "'");
+  }
+  const std::string scheme = c.cluster_insecure_peers ? "http://" : "https://";
+  for (const auto& peer : c.cluster_peers) {
+    if (!peer.starts_with(scheme)) {
+      throw std::invalid_argument("cluster_peers: '" + peer + "' must be a " + scheme +
+                                  " URL of another node's cluster port" +
+                                  (c.cluster_insecure_peers ? " (plaintext, as cluster_insecure_peers is on)"
+                                                            : " (nodes speak TLS to each other)"));
+    }
+  }
+  if (!c.cluster_advertise_url.empty() && !c.cluster_advertise_url.starts_with(scheme)) {
+    throw std::invalid_argument("cluster_advertise_url must be a " + scheme + " URL");
+  }
+  if (!c.cluster_client_url.empty()) {
+    const std::string client_scheme = c.tls_cert.empty() ? "http://" : "https://";
+    if (!c.cluster_client_url.starts_with(client_scheme)) {
+      throw std::invalid_argument("cluster_client_url must be a " + client_scheme + " URL: how clients reach this node's client port" +
+                                  (c.tls_cert.empty() ? " (plaintext, as tls_cert is not set)" : " (TLS, as tls_cert is set)"));
+    }
+    if (c.cluster_client_url.find_first_of(" \t\r\n") != std::string::npos || c.cluster_client_url.find("://", 9) != std::string::npos) {
+      throw std::invalid_argument("cluster_client_url is not a URL");
+    }
+  }
+  if (c.cluster_node_name.find_first_of("/ \t\r\n") != std::string::npos) {
+    throw std::invalid_argument("cluster_node_name must not contain '/' or whitespace");
+  }
+  // Every node validates every node's tokens: a cluster is several replicas by definition.
+  c.allow_cross_instance_tokens = true;
+}
+
 
 void Validate(Loaded& loaded) {
   Config& c = loaded.config;
@@ -679,6 +941,9 @@ void Validate(Loaded& loaded) {
         "rbac_store_uri must be a PostgreSQL connection string or a DuckDB file (memory is for tests only)");
   }
   CheckStoreFileIsItsOwn(c);
+  if (std::error_code ec; !c.token_issuer_ca_file.empty() && !std::filesystem::is_regular_file(PathFromUtf8(c.token_issuer_ca_file), ec)) {
+    throw std::invalid_argument("token_issuer_ca_file: no such file: " + c.token_issuer_ca_file);
+  }
   if (!c.token_auto_provision_issuer.empty() && !c.token_auto_provision_users) {
     throw std::invalid_argument("token_auto_provision_issuer needs token_auto_provision_users");
   }
@@ -716,6 +981,9 @@ void Validate(Loaded& loaded) {
   if (c.rbac_store_timeout_seconds < 1 || c.rbac_store_timeout_seconds > 300) {
     throw std::invalid_argument("rbac_store_timeout_seconds must be from 1 to 300");
   }
+  if (c.rbac_store_startup_timeout_seconds < 0 || c.rbac_store_startup_timeout_seconds > 3600) {
+    throw std::invalid_argument("rbac_store_startup_timeout_seconds must be from 0 to 3600");
+  }
   if (c.rbac_max_snapshot_age_seconds < 0) {
     throw std::invalid_argument("rbac_max_snapshot_age_seconds must not be negative");
   }
@@ -738,6 +1006,11 @@ void Validate(Loaded& loaded) {
   if (!c.cluster_id.empty() && !IsUuid(c.cluster_id)) {
     throw std::invalid_argument("cluster_id must be a UUID, not '" + c.cluster_id + "'");
   }
+  // One spelling everywhere: certificates' identities are read in lower case, and a UUID
+  // written in upper case (macOS uuidgen prints it so) names the same cluster.
+  std::transform(c.cluster_id.begin(), c.cluster_id.end(), c.cluster_id.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  ValidateCluster(c);
   if (c.max_header_bytes == 0) c.max_header_bytes = 16 * 1024;
   if (c.max_header_bytes < 1024) throw std::invalid_argument("max_header_bytes must be at least 1024");
   if (c.max_result_partitions < 1 || c.max_result_partitions > 256) {
@@ -898,8 +1171,36 @@ Loaded LoadConfig(int argc, char** argv) {
   if (loaded.action == Action::kVerifyAuditLog) {
     return loaded;  // checks a log file; nothing to serve
   }
+  // A local cluster fills in the cluster options (and mints its certificates) before they are
+  // checked; only a server that serves starts one.
+  if (loaded.config.local_cluster != 0 && loaded.action == Action::kServe) PrepareLocalCluster(loaded);
   Validate(loaded);
   return loaded;
+}
+
+std::vector<std::string> LocalClusterForwardedFlags(const Config& config) {
+  // Who the node is, how it is reached and trusted, and where its files are: the local
+  // cluster's own, never this server's.
+  static const std::vector<std::string> kNodeOwn = {
+      "cluster_id", "cluster_enabled", "cluster_node_name", "cluster_port", "cluster_advertise_url",
+      "cluster_client_url", "cluster_ca_cert", "cluster_cert", "cluster_key", "cluster_identity_source",
+      "cluster_crl_file", "cluster_peers", "cluster_insecure_peers", "cluster_role", "cluster_exchange_port",
+      "cluster_spill_directory"};
+  const Config defaults;
+  std::vector<std::string> out;
+  for (const auto& option : Options()) {
+    const bool tuning = option.name.starts_with("cluster_") || option.name == "allow_unsigned_extensions";
+    if (!tuning || std::find(kNodeOwn.begin(), kNodeOwn.end(), option.name) != kNodeOwn.end()) continue;
+    const std::string value = option.get(config);
+    if (value != option.get(defaults)) out.push_back(Flag(option.name) + "=" + value);
+  }
+  return out;
+}
+
+std::vector<std::string> LocalClusterOptionVariables() {
+  std::vector<std::string> out = {"HARDCHARGER_CONFIG", "HARDCHARGER_NO_BANNER"};
+  for (const auto& option : Options()) out.push_back(EnvName(option.name));
+  return out;
 }
 
 std::string Usage() {

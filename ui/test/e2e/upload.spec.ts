@@ -14,7 +14,17 @@ import { tableFromArrays, tableToIPC } from "apache-arrow";
 import { Table as WasmTable, writeParquet } from "parquet-wasm";
 
 import { buildXlsx, serial } from "../unit/workbook.ts";
-import { activeTab, editorFocused, expect, expectProblem, gridRows, signIn, test, watchPage } from "./fixtures.ts";
+import {
+  activeTab,
+  editorFocused,
+  expect,
+  expectProblem,
+  gridRows,
+  runDone,
+  signIn,
+  test,
+  watchPage,
+} from "./fixtures.ts";
 import type { HarnessState } from "./harness.ts";
 
 async function admin(harness: HarnessState): Promise<Connection> {
@@ -311,10 +321,36 @@ async function bigCsv(mb: number): Promise<{ file: string; rows: number }> {
 
 let big: Promise<{ file: string; rows: number }> | undefined;
 
+/**
+ * Holds each ingest request `ms` before it goes out. A fast machine sends 200 MB in about a
+ * second (Chromium on an M-series laptop, any server version), too quickly to see progress
+ * move or to cancel midway; paced, the upload still goes in the same pieces, in order.
+ */
+async function paceIngest(page: Page, ms: number): Promise<void> {
+  await page.route(/\/ingest(\?|$)/, async (route) => {
+    if (route.request().method() === "POST") await new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await route.fallback();
+    } catch (err) {
+      // Cancelled while held: the page aborted the request, and the route is gone with it.
+      if (!/Route is already handled|Target page, context or browser has been closed|aborted/i.test(String(err))) {
+        throw err;
+      }
+    }
+  });
+}
+
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
 test("a 200 MB CSV uploads in pieces of a few megabytes, with progress", async ({ page, harness }, testInfo) => {
   test.setTimeout(300_000);
   const { file, rows: count } = await (big ??= bigCsv(200));
   const table = tableName(testInfo, "big_csv");
+  // A run again (--repeat-each, a retry) creates the table anew.
+  await rows(harness, `DROP TABLE IF EXISTS main.${table}`);
+  await paceIngest(page, 150);
   const ingests: Promise<number>[] = [];
   page.on("requestfinished", (req) => {
     if (req.method() === "POST" && /\/ingest(\?|$)/.test(req.url())) {
@@ -323,12 +359,16 @@ test("a 200 MB CSV uploads in pieces of a few megabytes, with progress", async (
   });
   const dialog = await openUpload(page);
   await chooseFile(dialog, file, table);
+  const started = Date.now();
   await dialog.getByRole("button", { name: "Upload", exact: true }).click();
   const bar = dialog.getByRole("progressbar", { name: "Upload progress" });
   const seen = new Set<number>();
   let heapPeak = 0;
   const result = dialog.getByTestId("upload-data-result");
+  const failed = dialog.getByTestId("upload-error");
   while (!(await result.isVisible())) {
+    // A refusal or failure ends the upload: say so now, not at the test's timeout.
+    if (await failed.isVisible()) throw new Error(`The upload failed: ${await failed.textContent()}`);
     // Completion can remove the progress bar after isVisible() returned false.
     // A locator getAttribute would then wait for it to reappear until timeout.
     const now = await bar.evaluateAll((bars) => bars[0]?.getAttribute("aria-valuenow") ?? null);
@@ -350,7 +390,9 @@ test("a 200 MB CSV uploads in pieces of a few megabytes, with progress", async (
   if (testInfo.project.name === "chromium") expect(heapPeak).toBeLessThan(200 * 1024 * 1024);
   testInfo.annotations.push({
     type: "upload",
-    description: `${sizes.length} requests, largest ${Math.max(...sizes)} bytes, page heap peak ${heapPeak} bytes`,
+    description:
+      `${sizes.length} requests, largest ${Math.max(...sizes)} bytes, page heap peak ${heapPeak} bytes, ` +
+      `${seen.size} progress readings in ${Date.now() - started} ms`,
   });
   const check = await rows(
     harness,
@@ -419,6 +461,49 @@ test("a user without CREATE gets the server's permission error, and nothing is c
   await context.close();
 });
 
+test("the defaults are named as the server reads them, and a schema the tab moved to is where the table lands", async ({
+  page,
+  harness,
+}, testInfo) => {
+  // A fresh session of the same user: where "Session default" and "Default" put a table.
+  const [row] = await rows(harness, "SELECT current_database() AS c, current_schema() AS s");
+  const here = { c: String(row!["c"]), s: String(row!["s"]) };
+  let dialog = await openUpload(page);
+  // The tab names its catalog; leave it to the upload's session instead.
+  await dialog.getByLabel("Catalog").selectOption("__session_default__");
+  await expect(dialog.getByLabel("Catalog").locator("option").first()).toHaveText(`Session default (${here.c})`);
+  await expect(dialog.getByLabel("Schema").locator("option").first()).toHaveText(`Default (${here.s})`);
+  await dialog.getByLabel("Table", { exact: true }).fill("t");
+  await expect(dialog.getByTestId("upload-target")).toHaveText(`→ ${here.c}.${here.s}.t`);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+
+  // The tab moves to another schema: the dialog opens on it, and the upload lands there.
+  const schema = tableName(testInfo, "moved_here");
+  const admin_ = await admin(harness);
+  try {
+    await admin_.execute(`CREATE SCHEMA IF NOT EXISTS ${harness.catalog}.${schema}`);
+  } finally {
+    await admin_.close();
+  }
+  await runDone(page, `USE ${harness.catalog}.${schema}`);
+  dialog = await openUpload(page);
+  await expect(dialog.getByLabel("Catalog")).toHaveValue(harness.catalog);
+  await expect(dialog.getByLabel("Schema")).toHaveValue(schema);
+  await expect(dialog.getByLabel("Schema").locator("option:checked")).toHaveText(schema);
+  const file = write(testInfo, "moved.csv", "a,b\n1,x\n");
+  const table = tableName(testInfo, "moved");
+  await chooseFile(dialog, file, table);
+  await expect(dialog.getByTestId("upload-target")).toHaveText(`→ ${harness.catalog}.${schema}.${table}`);
+  await uploadAndWait(dialog);
+  expect(await rows(harness, `SELECT a, b FROM ${harness.catalog}.${schema}.${table}`)).toEqual([{ a: 1n, b: "x" }]);
+  const elsewhere = await rows(
+    harness,
+    `SELECT count(*) AS n FROM duckdb_tables() WHERE table_name = '${table}' AND schema_name <> '${schema}'`,
+  );
+  expect(Number(elsewhere[0]!["n"])).toBe(0);
+});
+
 test("a file dropped on the page, and the schema browser's Upload data…", async ({ page, harness }) => {
   const dt = await page.evaluateHandle(() => {
     const d = new DataTransfer();
@@ -453,12 +538,20 @@ test("a file dropped on the page, and the schema browser's Upload data…", asyn
 test("screenshots of the upload dialog, light and dark", async ({ page }, testInfo) => {
   test.setTimeout(300_000);
   await page.setViewportSize({ width: 1360, height: 1000 });
+  const setTheme = async (theme: "light" | "dark") => {
+    if ((await page.locator("html").getAttribute("data-theme")) === theme) return;
+    // Invoke the real theme action behind the modal so Monaco changes theme too.
+    await page
+      .getByRole("button", { name: theme === "dark" ? "Dark theme" : "Light theme", exact: true, includeHidden: true })
+      .evaluate((button) => (button as HTMLButtonElement).click());
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+  };
   const shot = async (name: string) => {
-    for (const theme of ["light", "dark"]) {
-      await page.evaluate((t) => (document.documentElement.dataset["theme"] = t), theme);
+    for (const theme of ["light", "dark"] as const) {
+      await setTheme(theme);
       await page.screenshot({ path: testInfo.outputPath(`${name}-${theme}.png`) });
     }
-    await page.evaluate(() => (document.documentElement.dataset["theme"] = "light"));
+    await setTheme("light");
   };
   const book = await buildXlsx([
     {
@@ -511,6 +604,8 @@ test("screenshots of the upload dialog, light and dark", async ({ page }, testIn
   await shot("upload-result");
   await dialog.getByRole("button", { name: "Upload another" }).click();
   const { file: bigFile } = await (big ??= bigCsv(200));
+  // Paced so the screenshot catches the bar midway and Cancel lands before the last piece.
+  await paceIngest(page, 200);
   await chooseFile(dialog, bigFile, "orders_2026");
   await dialog.getByTestId("upload-preview-toggle").click();
   await dialog.getByRole("button", { name: "Upload", exact: true }).click();

@@ -1,12 +1,17 @@
 #include "authz/enforcement.hpp"
 
 #include <algorithm>
+#include <sstream>
+#include <openssl/evp.h>
 #include <chrono>
 #include <duckdb/catalog/catalog.hpp>
+#include <duckdb/parser/statement/create_statement.hpp>
+#include <duckdb/parser/parsed_data/create_table_info.hpp>
 #include <duckdb/parser/constraints/check_constraint.hpp>
 #include <duckdb/catalog/catalog_entry_retriever.hpp>
 #include <duckdb/catalog/dependency_manager.hpp>
 #include <duckdb/catalog/catalog_search_path.hpp>
+#include <duckdb/main/client_data.hpp>
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/trigger_catalog_entry.hpp>
@@ -49,6 +54,7 @@
 #include <duckdb/planner/operator/logical_trigger.hpp>
 #include <duckdb/planner/operator/logical_delete.hpp>
 #include <duckdb/planner/operator/logical_drop.hpp>
+#include <duckdb/planner/operator/logical_explain.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/operator/logical_insert.hpp>
 #include <duckdb/planner/operator/logical_merge_into.hpp>
@@ -109,7 +115,17 @@ const std::unordered_set<std::string>& AllowedTableFunctions() {
       "hardcharger_active_connections", "hardcharger_server_info",
       "hardcharger_live_queries", "hardcharger_monitor_info", "hardcharger_server_settings", "hardcharger_session_settings", "hardcharger_grants",
       "hardcharger_role_members", "hardcharger_roles", "hardcharger_users", "hardcharger_policies",
-      "hardcharger_effective_privileges"};
+      "hardcharger_effective_privileges",
+      // The distributed planner's: a statement rewritten to run across the cluster calls
+      // these as the user. They run the user's own SQL on the other nodes as that user
+      // (a token of theirs, checked there under their privileges), and read
+      // the rows kept under the user's own name, nothing else. The administrator's views
+      // of the cluster (members, query, sessions, check, objects, stages) stay gated.
+      "hardcharger_cluster_fragments", "hardcharger_cluster_stage",
+      // A placed plan's exchange between the nodes: reads only an exchange of a stage session
+      // opened with the coordinator's claim, signed for this user's statement (RequireExchangeStage),
+      // or, where it is planned, the exchange the session itself declared.
+      "hardcharger_exchange_scan"};
   return kNames;
 }
 
@@ -146,6 +162,34 @@ std::string Lower(std::string s) {
 
 bool IsTempCatalog(const std::string& catalog) { return IdentifiersEqual(catalog, TEMP_CATALOG); }
 
+bool PlanCreates(dd::LogicalOperator& op) {
+  switch (op.type) {
+    case dd::LogicalOperatorType::LOGICAL_CREATE_TABLE:
+    case dd::LogicalOperatorType::LOGICAL_CREATE_VIEW:
+    case dd::LogicalOperatorType::LOGICAL_CREATE_SCHEMA:
+    case dd::LogicalOperatorType::LOGICAL_CREATE_SEQUENCE:
+    case dd::LogicalOperatorType::LOGICAL_CREATE_MACRO:
+    case dd::LogicalOperatorType::LOGICAL_CREATE_TYPE:
+    case dd::LogicalOperatorType::LOGICAL_CREATE_TRIGGER:
+    case dd::LogicalOperatorType::LOGICAL_ALTER:
+      return true;
+    default:
+      break;
+  }
+  for (auto& child : op.children) {
+    if (child && PlanCreates(*child)) return true;
+  }
+  return false;
+}
+
+bool HasOperator(dd::LogicalOperator& op, dd::LogicalOperatorType type) {
+  if (op.type == type) return true;
+  for (auto& child : op.children) {
+    if (child && HasOperator(*child, type)) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::optional<std::string> UngrantableTableFunction(const std::string& name_lower) {
@@ -167,6 +211,12 @@ std::optional<std::string> UngrantableTableFunction(const std::string& name_lowe
 }
 
 namespace {
+
+// Whether this session holds a distributed write's claim on exactly `path` (see AllowClaimedWrite).
+bool ClaimedWriteOf(dd::ClientContext& context, const std::string& path) {
+  auto state = context.registered_state->Get<RbacSessionState>(kRbacSessionStateName);
+  return state && state->ClaimedWrite(path);
+}
 
 std::string TableFunctionName(const dd::LogicalGet& get) {
   return compat::Str(get.function.GetName());
@@ -226,6 +276,221 @@ dd::optional_ptr<dd::CatalogEntry> LookUp(dd::ClientContext& context, dd::Catalo
                                  dd::OnEntryNotFound::RETURN_NULL);
   } catch (...) {
     return nullptr;
+  }
+}
+
+}  // namespace
+
+bool CatalogTypeHeldPerServer(std::string_view type) {
+  // An Iceberg REST catalog and MotherDuck are services: their names are the service's, the
+  // same for every server. Everything else may be local to each server: a DuckDB or SQLite
+  // file or memory, a DuckLake whose metadata is such a file, and a PostgreSQL or MySQL
+  // database too (each server may reach its own one, on localhost or a sidecar).
+  const std::string lower = dd::StringUtil::Lower(std::string(type));
+  return !(lower == "iceberg" || lower == "motherduck");
+}
+
+namespace {
+
+struct Endpoint {
+  bool parsed = false;
+  std::string host, port, database;
+};
+
+std::string Unquote(std::string v) {
+  if (v.size() >= 2 && (v.front() == '\'' || v.front() == '"') && v.back() == v.front()) v = v.substr(1, v.size() - 2);
+  return v;
+}
+
+// host, port and database of a libpq / MySQL connection string: a URI (scheme://[user[:pw]@]host[:port]/db)
+// or key=value pairs (host, hostaddr, port, dbname / database / db).
+Endpoint ParseEndpoint(std::string_view text) {
+  Endpoint e;
+  std::string s(text);
+  if (const auto scheme = s.find("://"); scheme != std::string::npos && s.find('=') > scheme) {
+    std::string rest = s.substr(scheme + 3);
+    const auto slash = rest.find('/');
+    std::string authority = rest.substr(0, slash);
+    std::string path = slash == std::string::npos ? "" : rest.substr(slash + 1);
+    if (const auto q = path.find('?'); q != std::string::npos) path.resize(q);
+    if (const auto at = authority.rfind('@'); at != std::string::npos) authority = authority.substr(at + 1);
+    if (!authority.empty() && authority.front() == '[') {
+      const auto close = authority.find(']');
+      e.host = authority.substr(1, close == std::string::npos ? std::string::npos : close - 1);
+      if (close != std::string::npos && close + 1 < authority.size() && authority[close + 1] == ':') e.port = authority.substr(close + 2);
+    } else if (const auto colon = authority.find(':'); colon != std::string::npos) {
+      e.host = authority.substr(0, colon);
+      e.port = authority.substr(colon + 1);
+    } else {
+      e.host = authority;
+    }
+    e.database = path;
+    e.parsed = true;
+    return e;
+  }
+  std::istringstream in(s);
+  std::string token;
+  while (in >> token) {
+    const auto eq = token.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = dd::StringUtil::Lower(token.substr(0, eq));
+    const std::string value = Unquote(token.substr(eq + 1));
+    if (key == "host" || key == "hostaddr") e.host = value;
+    else if (key == "port") e.port = value;
+    else if (key == "dbname" || key == "database" || key == "db") e.database = value;
+    e.parsed = true;
+  }
+  return e;
+}
+
+std::string Sha256Hex(const std::string& text) {
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  unsigned int length = 0;
+  EVP_Digest(text.data(), text.size(), digest, &length, EVP_sha256(), nullptr);
+  static const char* hex = "0123456789abcdef";
+  std::string out;
+  for (unsigned int i = 0; i < length; ++i) {
+    out += hex[digest[i] >> 4];
+    out += hex[digest[i] & 15];
+  }
+  return out;
+}
+
+// The identity of a remote database or lake behind `path` ("" when it is local or can't be told).
+std::string RemoteIdentity(std::string_view type_in, std::string_view path_in) {
+  const std::string type = dd::StringUtil::Lower(std::string(type_in));
+  std::string path(path_in);
+  std::string kind = type;
+  if (type == "ducklake") {
+    if (path.rfind("ducklake:", 0) == 0) path = path.substr(9);
+    const std::string lower = dd::StringUtil::Lower(path);
+    if (lower.rfind("shared-metadata:", 0) == 0) return "lake|meta|" + path.substr(16);  // SharedLakePath
+    for (const char* scheme : {"s3://", "s3a://", "gs://", "gcs://", "r2://", "az://", "azure://", "abfss://", "http://", "https://"}) {
+      if (lower.rfind(scheme, 0) == 0) return "lake|" + path;  // metadata on object storage
+    }
+    if (lower.rfind("postgres:", 0) == 0 || lower.rfind("postgresql:", 0) == 0) {
+      kind = "postgres";
+      path = path.substr(path.find(':') + 1);
+    } else if (lower.rfind("mysql:", 0) == 0) {
+      kind = "mysql";
+      path = path.substr(6);
+    } else {
+      return "";  // a metadata file (or a secret's name): this server's
+    }
+  } else if (type != "postgres" && type != "postgres_scanner" && type != "mysql" && type != "mysql_scanner") {
+    return "";
+  }
+  // The database is what it is wherever it is reached from: every server attaching the same
+  // host, port and database (localhost included: one database for servers on one machine) has
+  // the same one.
+  const Endpoint e = ParseEndpoint(path);
+  if (!e.parsed || e.database.empty()) return "";
+  const bool pg = kind.rfind("postgres", 0) == 0;
+  std::string host = dd::StringUtil::Lower(e.host);
+  if (host.empty() || host == "127.0.0.1" || host == "::1") host = "localhost";
+  return std::string(pg ? "postgres" : "mysql") + "|" + host + "|" +
+         (e.port.empty() ? (pg ? "5432" : "3306") : e.port) + "|" + e.database + (type == "ducklake" ? "|lake" : "");
+}
+
+}  // namespace
+
+bool LakeMetadataShared(dd::ClientContext& context, const std::string& catalog) {
+  try {
+    auto meta = dd::DatabaseManager::Get(context).GetDatabase(context, dd::Identifier("__ducklake_metadata_" + catalog));
+    if (!meta) return false;
+    auto& cat = meta->GetCatalog();
+    const std::string type = dd::StringUtil::Lower(compat::Str(cat.GetCatalogType()));
+    if (type == "postgres" || type == "postgres_scanner" || type == "mysql" || type == "mysql_scanner") return true;
+    const std::string path = cat.InMemory() ? std::string() : compat::Str(cat.GetDBPath());
+    return !RemoteIdentity("ducklake", "ducklake:" + path).empty();
+  } catch (...) {
+    return false;  // can't tell: this server's own (the stricter rules)
+  }
+}
+
+std::string SharedLakePath(const std::string& key) { return "ducklake:shared-metadata:" + key; }
+
+CatalogClass ClassifyCatalog(std::string_view name, std::string_view type_in, std::string_view path) {
+  const std::string type = dd::StringUtil::Lower(std::string(type_in));
+  if (dd::StringUtil::Lower(std::string(name)) == "temp") return CatalogClass::kSession;
+  if (type == "iceberg" || type == "motherduck") return CatalogClass::kService;
+  if (RemoteIdentity(type, path).empty()) return CatalogClass::kLocal;
+  return type == "ducklake" ? CatalogClass::kLake : CatalogClass::kNetwork;
+}
+
+std::string CatalogHolder(CatalogClass cls, std::string_view type, std::string_view path,
+                          const std::string& local_holder) {
+  switch (cls) {
+    case CatalogClass::kSession:
+    case CatalogClass::kService:
+      return "";
+    case CatalogClass::kNetwork:
+    case CatalogClass::kLake:
+      return "dbx:" + Sha256Hex(RemoteIdentity(type, path)).substr(0, 32);
+    case CatalogClass::kLocal:
+    default:
+      return local_holder;
+  }
+}
+
+bool UsersCreateInSharedMode(CatalogClass cls, std::string_view catalog_type, bool replayed_kind, bool cluster_mode) {
+  switch (cls) {
+    case CatalogClass::kSession:
+    case CatalogClass::kLake:
+    case CatalogClass::kService:
+      return true;
+    case CatalogClass::kLocal:
+      return cluster_mode && replayed_kind && dd::StringUtil::Lower(std::string(catalog_type)) == "duckdb";
+    case CatalogClass::kNetwork:
+    default:
+      return false;
+  }
+}
+
+std::string LocalCatalogRefusal(const std::string& catalog) {
+  return "catalog " + catalog +
+         " is this server's own, and several servers share this access-control store: only an administrator "
+         "creates objects in it. Use a shared catalog (DuckLake or Iceberg) or ask an administrator";
+}
+
+namespace {
+
+// The path `catalog` is classified by: a DuckLake attached through a secret (its own path
+// doesn't say where its metadata is) by its metadata catalog (LakeMetadataShared).
+std::string ClassifiedPath(dd::ClientContext& context, const std::string& catalog, const std::string& type,
+                           const std::string& path) {
+  if (dd::StringUtil::Lower(type) != "ducklake" || !RemoteIdentity(type, path).empty()) return path;
+  return LakeMetadataShared(context, catalog) ? SharedLakePath(FoldIdentifier(catalog)) : path;
+}
+
+// Marks the changes among `changes` whose catalog every server holds its own copy of
+// (PendingOwnership::per_server).
+void MarkPerServer(dd::ClientContext& context, RbacEngine* engine, std::vector<PendingOwnership>& changes) {
+  for (auto& change : changes) {
+    const auto& catalog = change.kind == PendingOwnership::Kind::kRename ? change.destination.catalog : change.object.catalog;
+    if (catalog.empty()) continue;
+    RbacEngine::CatalogInfo info;
+    try {
+      auto db = dd::DatabaseManager::Get(context).GetDatabase(context, dd::Identifier(catalog));
+      if (db) {
+        auto& cat = db->GetCatalog();
+        info.type = compat::Str(cat.GetCatalogType());
+        const std::string path =
+            ClassifiedPath(context, catalog, info.type, cat.InMemory() ? std::string() : compat::Str(cat.GetDBPath()));
+        info.cls = ClassifyCatalog(catalog, info.type, path);
+        info.holder = CatalogHolder(info.cls, info.type, path, "");
+        // A lake attached through a secret: the holder its listing found (by its data path).
+        if (info.cls == CatalogClass::kLake && engine != nullptr) {
+          if (const auto noted = engine->CatalogInfoOf(catalog); noted && noted->cls == CatalogClass::kLake) {
+            info.holder = noted->holder;
+          }
+        }
+      }
+    } catch (...) {
+      info = RbacEngine::CatalogInfo{};  // can't tell: this server's own (the stricter rules)
+    }
+    change.per_server = info.cls != CatalogClass::kService && info.cls != CatalogClass::kSession;
+    if (engine != nullptr) engine->NoteCatalog(catalog, info);
   }
 }
 
@@ -789,9 +1054,16 @@ class PlanChecker {
                                  "') is not available under access control");
           }
         }
-        RequireStorage("COPY ... TO", StorageMode::kWrite, std::vector<std::string>{copy.file_path},
-                       copy.partition_output || copy.per_thread_output || copy.rotate ||
-                           copy.file_size_bytes.IsValid());
+        // The one Parquet file a distributed write's signed claim gave this session (the
+        // coordinator checked the caller's right to write the table): no storage privilege.
+        const bool claimed = !copy.partition_output && !copy.per_thread_output && !copy.rotate &&
+                             !copy.file_size_bytes.IsValid() &&
+                             dd::StringUtil::Lower(compat::Str(copy.function.name)) == "parquet" && ClaimedWriteOf(context_, copy.file_path);
+        if (!claimed) {
+          RequireStorage("COPY ... TO", StorageMode::kWrite, std::vector<std::string>{copy.file_path},
+                         copy.partition_output || copy.per_thread_output || copy.rotate ||
+                             copy.file_size_bytes.IsValid());
+        }
         VisitChildren(op, nullptr);  // and SELECT on what it copies
         return;
       }
@@ -937,8 +1209,29 @@ class PlanChecker {
   }
 
   std::vector<PendingOwnership> TakeOwnership() { return std::move(ownership_); }
+
+  // A CREATE TABLE ... AS that DuckDB sent whole to the remote database it names (a
+  // PostgreSQL or MySQL catalog's own query): the plan has no CREATE TABLE in it, so the
+  // creation is checked, and its owner recorded, from the statement as written. The name in
+  // full only: the catalog the statement runs in is then beyond doubt.
+  // `runs`: false under a plain EXPLAIN, which makes nothing (checked, no owner recorded).
+  void CheckRemoteCreateTable(dd::CreateInfo& info, bool runs) {
+    if (PartsOf(info).size() != 3) {
+      Deny(principal_, "this CREATE TABLE ... AS runs in the remote database as one statement: write the new "
+                       "table's name in full (catalog.schema.table)");
+    }
+    const auto before = ownership_.size();
+    CheckCreate(info, ObjectType::kTable, Privilege::kCreateTable);
+    if (!runs) ownership_.erase(ownership_.begin() + static_cast<std::ptrdiff_t>(before), ownership_.end());
+  }
+  // The remote database's own query DuckDB made of such a statement (postgres_query or
+  // mysql_query on `catalog`) is that CREATE TABLE ... AS, checked as one
+  // (CheckRemoteCreateTable): it needs no EXECUTE of its own. One the user wrote in the
+  // statement is refused before binding without EXECUTE (GatedCategory), as ever.
+  void AllowRemoteCtasQuery(const std::string& catalog) { remote_ctas_catalog_ = FoldIdentifier(catalog); }
   // What the statement touches, for the policy service.
   boost::json::array TakeObjects() { return std::move(objects_); }
+  bool ReadWithOwnerRights() const { return read_with_owner_rights_; }
   std::vector<std::string> TakeAccesses() {
     return std::vector<std::string>(accesses_.begin(), accesses_.end());
   }
@@ -966,6 +1259,11 @@ class PlanChecker {
         }
       }
       if (OnlySuperusers()) return;  // in a view an administrator owns
+      if (!remote_ctas_catalog_.empty() && (name == "postgres_query" || name == "mysql_query") &&
+          !get.parameters.empty() && !get.parameters[0].IsNull() &&
+          FoldIdentifier(compat::Str(get.parameters[0].ToString())) == remote_ctas_catalog_) {
+        return;  // AllowRemoteCtasQuery
+      }
       if (ddb::IsFileReadingTableFunction(name)) {
         RequireStorage(name + "()", StorageMode::kRead, PathsOf(get));
         return;
@@ -1569,6 +1867,10 @@ class PlanChecker {
     if (owner && owner->type == ObjectType::kView && !owner->definition_hash.empty() &&
         owner->definition_hash == view.definition_hash) {
       rights_ = {Rights{OwnerPrincipal(*owner, name), name}};
+      const Principal& owner_rights = rights_.front().principal;
+      if (owner_rights.superuser || owner_rights.user_id.empty() || owner_rights.user_id != principal_.user_id) {
+        read_with_owner_rights_ = true;
+      }
       in_owned_view_ = true;
       owned_view_ = name;
       unowned_view_.clear();
@@ -1622,6 +1924,35 @@ class PlanChecker {
   // existing object changes nothing and never takes its ownership.
   //
   // Returns false when the statement creates nothing (IF NOT EXISTS of an existing object).
+  // Several servers share the store (Snapshot::SharedMode): no user creates, replaces or
+  // renames into an object in this server's own catalogs (CatalogClass::kLocal), nor in a
+  // network database one server attaches as its own; on a cluster node, macros, views and
+  // types in its DuckDB catalogs are the exception the object log makes on every node
+  // (UsersCreateInSharedMode). Alone on its store, a server is unchanged.
+  void RefuseLocalCreate(const std::string& catalog, bool replayed_kind) {
+    // A node's replay of a cluster object runs as its user: only the kinds the object log
+    // replays (views, macros, types) are made that way, never anything else.
+    if (principal_.superuser || principal_.catalog_rules || (principal_.cluster_replay && replayed_kind) ||
+        !snapshot_.SharedMode()) {
+      return;
+    }
+    std::string type, path;
+    CatalogClass cls = CatalogClass::kLocal;
+    try {
+      auto db = dd::DatabaseManager::Get(context_).GetDatabase(context_, dd::Identifier(catalog));
+      if (db) {
+        auto& cat = db->GetCatalog();
+        type = compat::Str(cat.GetCatalogType());
+        path = ClassifiedPath(context_, catalog, type, cat.InMemory() ? std::string() : compat::Str(cat.GetDBPath()));
+        cls = ClassifyCatalog(catalog, type, path);
+      }
+    } catch (...) {
+      cls = CatalogClass::kLocal;
+    }
+    const bool cluster_mode = snapshot_.server_state() != nullptr && snapshot_.server_state()->cluster_mode;
+    if (!UsersCreateInSharedMode(cls, type, replayed_kind, cluster_mode)) Deny(principal_, LocalCatalogRefusal(catalog));
+  }
+
   bool CheckCreate(dd::CreateInfo& info, ObjectType type, Privilege privilege) {
     auto parts = PartsOf(info);
     if (info.temporary || (!parts.empty() && IsTempCatalog(parts[0]))) {
@@ -1642,6 +1973,7 @@ class PlanChecker {
       existing = LookUp(context_, dd::CatalogType::TABLE_ENTRY, parts);
     }
     if (existing && info.on_conflict == dd::OnCreateConflict::IGNORE_ON_CONFLICT) return false;
+    RefuseLocalCreate(target.catalog, type == ObjectType::kView);
     if (existing && info.on_conflict == dd::OnCreateConflict::REPLACE_ON_CONFLICT) {
       CheckDropOf(*existing);
       if (type != ObjectType::kSchema) {
@@ -1650,6 +1982,7 @@ class PlanChecker {
     }
     RequireVisible(target.catalog);
     AccessRequest request{target, type, privilege, {}};
+    request.not_by_object_owner = !existing;
     if (principal_.catalog_rules) RequireRuleWrite(target.catalog);
     if (!snapshot_.Check(principal_, request).allowed) {
       // A nested schema is created in its parent: CREATE SCHEMA on the parent (ON SCHEMA
@@ -1700,6 +2033,7 @@ class PlanChecker {
     macro.object_name = parts.back();
     auto existing = LookUp(context_, info.type, parts);
     if (existing && info.on_conflict == dd::OnCreateConflict::IGNORE_ON_CONFLICT) return;
+    RefuseLocalCreate(macro.catalog, /*replayed_kind=*/true);
     RequireMacroPrivilege(macro, Privilege::kCreateMacro, "create");
     if (existing && info.on_conflict == dd::OnCreateConflict::REPLACE_ON_CONFLICT) {
       RequireMacroPrivilege(macro, Privilege::kDropMacro, "replace");
@@ -1742,6 +2076,7 @@ class PlanChecker {
     type.object_name = parts.back();
     auto existing = LookUp(context_, dd::CatalogType::TYPE_ENTRY, parts);
     if (existing && info.on_conflict == dd::OnCreateConflict::IGNORE_ON_CONFLICT) return;
+    RefuseLocalCreate(type.catalog, /*replayed_kind=*/true);
     RequireSchemaPrivilege(type, Privilege::kCreateType, "create type");
     if (existing && info.on_conflict == dd::OnCreateConflict::REPLACE_ON_CONFLICT) {
       RequireSchemaPrivilege(type, Privilege::kDropType, "replace type");
@@ -1786,6 +2121,7 @@ class PlanChecker {
     const ObjectPath table_path = PathOf(*table);
     auto existing = LookUpTrigger(context_, table->Cast<dd::TableCatalogEntry>(), trigger.object_name);
     if (existing && info.on_conflict == dd::OnCreateConflict::IGNORE_ON_CONFLICT) return;
+    RefuseLocalCreate(table_path.catalog, /*replayed_kind=*/false);
     RequireVisible(table_path.catalog);
     const OwnerRecord* owner = snapshot_.FindOwner(table_path);
     if (!owner || owner->type != ObjectType::kTable || !snapshot_.IsOwner(principal_, *owner)) {
@@ -1873,6 +2209,7 @@ class PlanChecker {
     sequence.object_name = parts.back();
     auto existing = LookUp(context_, dd::CatalogType::SEQUENCE_ENTRY, parts);
     if (existing && info.on_conflict == dd::OnCreateConflict::IGNORE_ON_CONFLICT) return;
+    RefuseLocalCreate(sequence.catalog, /*replayed_kind=*/false);
     RequireSchemaPrivilege(sequence, Privilege::kCreateSequence, "create sequence");
     if (existing && info.on_conflict == dd::OnCreateConflict::REPLACE_ON_CONFLICT) {
       RequireSchemaPrivilege(sequence, Privilege::kDropSequence, "replace sequence");
@@ -2580,6 +2917,7 @@ class PlanChecker {
         renamed = compat::Str(info.Cast<dd::RenameViewInfo>().new_view_name);
       }
       if (!renamed.empty() && !IdentifiersEqual(renamed, path.object_name)) {
+        RefuseLocalCreate(path.catalog, /*replayed_kind=*/false);  // a new name in this server's catalog
         ObjectPath destination = path;
         destination.object_name = renamed;
         if (auto refusal = TriggerNameRefusal(context_, destination)) Deny(principal_, *refusal);
@@ -2676,11 +3014,13 @@ class PlanChecker {
   // The sequences the column defaults of the table being written advance (Visit).
   std::vector<const dd::CatalogEntry*> default_sequences_;
   bool in_owned_view_ = false;
+  bool read_with_owner_rights_ = false;  // a view was read with rights other than the caller's
   std::string owned_view_;    // the innermost view read with its owner's rights
   std::string unowned_view_;  // the innermost view read with the caller's rights
   std::string creating_view_;  // checking this new view's query (CheckViewQuery)
   std::string carried_note_;   // added to a refusal of RequireCarriedRows
   std::vector<PendingOwnership> ownership_;
+  std::string remote_ctas_catalog_;  // AllowRemoteCtasQuery
   std::set<std::string> accesses_;
   boost::json::array objects_;
   std::optional<StorageAccess> storage_;  // made at the first path the statement reaches
@@ -2831,6 +3171,29 @@ void QualifyUncheckedTriggers(dd::ClientContext& context, dd::LogicalOperator& o
   }
 }
 
+// A CREATE TABLE ... AS that DuckDB sent whole to the remote database it names: its plan
+// is that database's query (postgres_query), with no CREATE TABLE in it. The gate kept the
+// statement's CreateInfo (NoteStatementCtas), found here by the statement's text.
+// Whether the plan only explains its statement (EXPLAIN without ANALYZE): nothing in it runs.
+bool OnlyExplained(const dd::LogicalOperator& plan) {
+  return plan.type == OpType::LOGICAL_EXPLAIN &&
+         plan.Cast<dd::LogicalExplain>().explain_type != dd::ExplainType::EXPLAIN_ANALYZE;
+}
+
+std::unique_ptr<dd::CreateInfo> RemoteCtasOf(dd::ClientContext& context, RbacSessionState& state,
+                                             dd::LogicalOperator* plan) {
+  // (The distributed planner optimizes statements outside any running query, only to place
+  // them: nothing it plans runs, and there is no query text to look up.)
+  if (!plan || !state.HasStatementCtas() || HasOperator(*plan, OpType::LOGICAL_CREATE_TABLE)) return nullptr;
+  std::string query;
+  try {
+    query = compat::Str(context.GetCurrentQuery());
+  } catch (const dd::InternalException&) {
+    return nullptr;
+  }
+  return state.StatementCtas(query);
+}
+
 void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalOperator>& plan) {
   auto& context = input.context;
   auto state = context.registered_state->Get<RbacSessionState>(kRbacSessionStateName);
@@ -2846,6 +3209,7 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
         "Hardcharger blocked this statement: access control is shutting down");
   }
   auto snapshot = engine->snapshot();
+  std::unique_ptr<dd::CreateInfo> remote_ctas = RemoteCtasOf(context, *state, plan.get());
   if (state->unchecked() || !plan) {
     // Superusers and Hardcharger's own statements are not checked, but what they
     // create or drop still updates ownership.
@@ -2926,8 +3290,26 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
           auto parts = PartsOf(info);
           if (info.type == dd::CatalogType::SCHEMA_ENTRY) {
             auto path = SchemaTarget(context, parts);
-            if (!path.catalog.empty() && !IsTempCatalog(path.catalog))
+            if (!path.catalog.empty() && !IsTempCatalog(path.catalog)) {
               ownership.push_back({PendingOwnership::Kind::kDrop, path, ObjectType::kSchema});
+              ownership.back().absent_here = !LookUpSchema(context, path);
+            }
+          } else if (info.type == dd::CatalogType::TRIGGER_ENTRY) {
+            // The trigger's owner record goes with it, as a user's drop forgets it; DROP TRIGGER
+            // IF EXISTS of a trigger not here frees its name (as DROP TABLE IF EXISTS does).
+            if (info.extra_drop_info && !parts.empty()) {
+              auto& extra = info.extra_drop_info->Cast<dd::ExtraDropTriggerInfo>();
+              auto table = extra.base_table ? LookUp(context, dd::CatalogType::TABLE_ENTRY,
+                                                     NameParts(extra.base_table->Cast<dd::BaseTableRef>().GetQualifiedName()))
+                                            : nullptr;
+              if (table && table->type == dd::CatalogType::TABLE_ENTRY) {
+                const ObjectPath table_path = PathOfEntry(*table);
+                if (!IsTempCatalog(table_path.catalog)) {
+                  ownership.push_back({PendingOwnership::Kind::kDrop, TriggerOwnerPath(table_path, parts.back()),
+                                       ObjectType::kTrigger});
+                }
+              }
+            }
           } else if (info.type == dd::CatalogType::TABLE_ENTRY || info.type == dd::CatalogType::VIEW_ENTRY ||
                      info.type == dd::CatalogType::SEQUENCE_ENTRY) {
             auto entry = LookUp(context, info.type, parts);
@@ -2935,13 +3317,30 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
               ownership.push_back({PendingOwnership::Kind::kDrop, PathOfEntry(*entry),
                                    info.type == dd::CatalogType::SEQUENCE_ENTRY ? ObjectType::kSequence :
                                    info.type == dd::CatalogType::VIEW_ENTRY ? ObjectType::kView : ObjectType::kTable});
-            } else if (!entry && parts.size() >= 3 && !IsTempCatalog(parts[0])) {
-              // An administrator can repair legacy stale rows by repeating a fully
-              // qualified DROP ... IF EXISTS; no phantom object needs to be created.
-              ownership.push_back({PendingOwnership::Kind::kDrop,
-                                   {parts[0], {parts.begin() + 1, parts.end() - 1}, parts.back()},
-                                   info.type == dd::CatalogType::SEQUENCE_ENTRY ? ObjectType::kSequence :
-                                   info.type == dd::CatalogType::VIEW_ENTRY ? ObjectType::kView : ObjectType::kTable});
+            } else if (!entry && !parts.empty() && !(parts.size() >= 3 && IsTempCatalog(parts[0]))) {
+              // An administrator frees a name whose object is not here (a dropped object's
+              // stale rows, another server's object, a lost in-memory catalog) with DROP ...
+              // IF EXISTS; no phantom object needs to be created. A one- or two-part name
+              // means what DuckDB would make of it: the session's catalog and schema, or
+              // catalog.name when such a catalog is attached, else schema.name.
+              const auto& where = dd::ClientData::Get(context).catalog_search_path->GetDefault();
+              std::string catalog = compat::Str(where.GetCatalog());
+              if (catalog.empty()) catalog = compat::Str(dd::DatabaseManager::GetDefaultDatabase(context));
+              std::vector<std::string> full = parts;
+              if (parts.size() == 1) {
+                full = {catalog, compat::Str(where.GetSchema()), parts[0]};
+              } else if (parts.size() == 2) {
+                const bool attached = dd::DatabaseManager::Get(context).GetDatabase(context, dd::Identifier(parts[0])) != nullptr;
+                full = attached ? std::vector<std::string>{parts[0], "main", parts[1]}
+                                : std::vector<std::string>{catalog, parts[0], parts[1]};
+              }
+              if (!IsTempCatalog(full[0])) {
+                ownership.push_back({PendingOwnership::Kind::kDrop,
+                                     {full[0], {full.begin() + 1, full.end() - 1}, full.back()},
+                                     info.type == dd::CatalogType::SEQUENCE_ENTRY ? ObjectType::kSequence :
+                                     info.type == dd::CatalogType::VIEW_ENTRY ? ObjectType::kView : ObjectType::kTable});
+                ownership.back().absent_here = true;
+              }
             }
           }
         } else if (op.type == OpType::LOGICAL_CREATE_TRIGGER) {
@@ -2979,6 +3378,15 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
       };
       collect(*plan);
       CollectRename(context, *plan, ownership);
+      if (remote_ctas && !OnlyExplained(*plan)) {
+        const auto parts = PartsOf(*remote_ctas);
+        auto existing = parts.size() == 3 ? LookUp(context, dd::CatalogType::TABLE_ENTRY, parts) : nullptr;
+        if (parts.size() == 3 && !IsTempCatalog(parts[0]) && !remote_ctas->temporary &&
+            !(existing && remote_ctas->on_conflict == dd::OnCreateConflict::IGNORE_ON_CONFLICT)) {
+          ownership.push_back({PendingOwnership::Kind::kCreate, {parts[0], {parts[1]}, parts[2]}, ObjectType::kTable,
+                               {}, false, {}, !existing});
+        }
+      }
     }
     // A user's trigger fired by this statement runs with the user's rights, not the
     // administrator's: its body is checked, and its policies applied, as the owner.
@@ -2989,11 +3397,17 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
         RemoveViewMarkers(plan);
         ApplyPolicies(context, snapshot, Principal::Superuser("administrator"), plan,
                       FindTriggerBodies(context, *snapshot, *plan, state->definer_exemptions_unverified()));
+        state->NoteDistributionBoundary("a trigger body runs with its owner's rights");
+        MarkPerServer(context, engine.get(), ownership);
         state->NoteChecked(snapshot->version(), std::move(ownership), plan->type == OpType::LOGICAL_PREPARE);
         return;
       }
     }
     RemoveViewMarkers(plan);
+    // Unchecked: the administrator, System Admin, Hardcharger's own; nothing applies to them
+    // that a node would apply differently.
+    if (plan) state->NoteDistributionBoundary("");
+    MarkPerServer(context, engine.get(), ownership);
     state->NoteChecked(snapshot->version(), std::move(ownership),
                        plan && plan->type == OpType::LOGICAL_PREPARE);
     return;
@@ -3004,9 +3418,24 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
                                   principal.user_name + " is disabled or was dropped");
   }
   RequireActiveRole(*snapshot, principal);
+  // A statement that makes something, on a store other servers may share: whether this server
+  // runs alone is asked of the store now (a server that just started), not of the snapshot.
+  if (remote_ctas || PlanCreates(*plan)) {
+    auto fresh = engine->WithServersNow(snapshot);
+    if (!fresh.ok()) {
+      throw dd::PermissionException("Hardcharger blocked this statement: access control store unavailable: it could "
+                                    "not read which servers share the store, so the owner of what it creates could "
+                                    "not be recorded (" + fresh.status().message() + ")");
+    }
+    snapshot = *fresh;
+  }
   const auto view_columns = ViewColumnsUsed(*plan);
   const auto trigger_bodies = FindTriggerBodies(context, *snapshot, *plan);
   PlanChecker checker(context, *snapshot, principal, view_columns, trigger_bodies);
+  if (remote_ctas) {
+    checker.CheckRemoteCreateTable(*remote_ctas, /*runs=*/!OnlyExplained(*plan));
+    checker.AllowRemoteCtasQuery(PartsOf(*remote_ctas)[0]);
+  }
   checker.Visit(*plan);
   // The indexes of what it reads and writes are bound (again, after a start) while it runs.
   if (auto problem = StatementIndexProblem(context, *plan); !problem.empty()) {
@@ -3037,10 +3466,24 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
   // owner's policies).
   // The audit record names each policy exemption that let the statement through.
   std::set<std::string> exemptions;
+  bool policies_applied = false;
   ApplyPolicies(context, snapshot, principal, plan,
-                FindTriggerBodies(context, *snapshot, *plan, state->definer_exemptions_unverified()), false, &exemptions);
+                FindTriggerBodies(context, *snapshot, *plan, state->definer_exemptions_unverified()), false, &exemptions,
+                &policies_applied);
+  // What the distributed planner may not run on the nodes as this caller (the reasons say
+  // nothing of which object, policy or owner).
+  if (policies_applied) {
+    state->NoteDistributionBoundary("row or masking policies apply to what it reads");
+  } else if (checker.ReadWithOwnerRights()) {
+    state->NoteDistributionBoundary("it reads a view with its owner's rights");
+  } else if (HasDefinerBody(trigger_bodies)) {
+    state->NoteDistributionBoundary("a trigger body runs with its owner's rights");
+  } else {
+    state->NoteDistributionBoundary("");
+  }
   auto ownership = checker.TakeOwnership();
   CollectRename(context, *plan, ownership);
+  MarkPerServer(context, engine.get(), ownership);
   auto accesses = checker.TakeAccesses();
   accesses.insert(accesses.end(), exemptions.begin(), exemptions.end());
   state->NoteChecked(snapshot->version(), std::move(ownership),
@@ -3071,6 +3514,11 @@ void PostBind(dd::PlannerExtensionInput& input, dd::BoundStatement& statement) {
   const auto view_columns = ViewColumnsUsed(*statement.plan);
   const auto trigger_bodies = FindTriggerBodies(input.context, *snapshot, *statement.plan);
   PlanChecker checker(input.context, *snapshot, principal, view_columns, trigger_bodies);
+  // (The plan check before optimizing records its owner: PreOptimize.)
+  if (const auto remote_ctas = RemoteCtasOf(input.context, *state, statement.plan.get())) {
+    checker.CheckRemoteCreateTable(*remote_ctas, /*runs=*/false);
+    checker.AllowRemoteCtasQuery(PartsOf(*remote_ctas)[0]);
+  }
   checker.Visit(*statement.plan);
   if (auto problem = StatementIndexProblem(input.context, *statement.plan); !problem.empty()) {
     ::hardcharger::authz::Deny(principal, problem);
@@ -3152,11 +3600,87 @@ void RbacSessionState::NoteChecked(int64_t snapshot_version,
   for (auto& o : ownership) planned_ownership_.push_back(std::move(o));
 }
 
+namespace {
+constexpr const char* kBoundaryUnknown = "access control did not check the plan it made";
+}  // namespace
+
+void RbacSessionState::BeginDistributionCheck() {
+  std::lock_guard<std::mutex> lock(boundary_mutex_);
+  distribution_boundary_ = kBoundaryUnknown;
+}
+
+void RbacSessionState::NoteDistributionBoundary(std::string why) {
+  std::lock_guard<std::mutex> lock(boundary_mutex_);
+  distribution_boundary_ = std::move(why);
+}
+
+std::string RbacSessionState::DistributionBoundary() const {
+  std::lock_guard<std::mutex> lock(boundary_mutex_);
+  return distribution_boundary_;
+}
+
+void RbacSessionState::AllowClaimedWrite(std::string path, int64_t expires) {
+  std::lock_guard<std::mutex> lock(boundary_mutex_);
+  claimed_write_path_ = std::move(path);
+  claimed_write_expires_ = expires;
+}
+
+bool RbacSessionState::ClaimedWrite(const std::string& path) const {
+  std::lock_guard<std::mutex> lock(boundary_mutex_);
+  const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  return !claimed_write_path_.empty() && path == claimed_write_path_ && now < claimed_write_expires_;
+}
+
+bool AllowClaimedWrite(dd::ClientContext& context, const std::string& path, int64_t expires) {
+  auto state = context.registered_state->Get<RbacSessionState>(kRbacSessionStateName);
+  if (!state) return false;
+  state->AllowClaimedWrite(path, expires);
+  return true;
+}
+
+bool HoldsClaimedWrite(dd::ClientContext& context, const std::string& path) { return ClaimedWriteOf(context, path); }
+
+void BeginDistributionCheck(dd::ClientContext& context) {
+  auto state = context.registered_state->Get<RbacSessionState>(kRbacSessionStateName);
+  if (state) state->BeginDistributionCheck();
+}
+
+std::string DistributionBoundaryAfterPlanning(dd::ClientContext& context) {
+  auto state = context.registered_state->Get<RbacSessionState>(kRbacSessionStateName);
+  return state ? state->DistributionBoundary() : std::string();
+}
+
 std::vector<std::string> RbacSessionState::TakeAccesses() {
   MutexLock lock(mutex_);
   std::vector<std::string> taken;
   taken.swap(last_accesses_);
   return taken;
+}
+
+void RbacSessionState::NoteStatementCtas(std::vector<std::pair<std::string, std::unique_ptr<duckdb::CreateInfo>>> ctas) {
+  MutexLock lock(mutex_);
+  statement_ctas_ = std::move(ctas);
+}
+
+bool RbacSessionState::HasStatementCtas() {
+  MutexLock lock(mutex_);
+  return !statement_ctas_.empty();
+}
+
+std::unique_ptr<duckdb::CreateInfo> RbacSessionState::StatementCtas(const std::string& query) {
+  MutexLock lock(mutex_);
+  auto trim = [](std::string_view v) {
+    while (!v.empty() && (std::isspace(static_cast<unsigned char>(v.front())) != 0)) v.remove_prefix(1);
+    while (!v.empty() && (std::isspace(static_cast<unsigned char>(v.back())) != 0 || v.back() == ';')) v.remove_suffix(1);
+    return v;
+  };
+  for (const auto& [text, info] : statement_ctas_) {
+    if (trim(text) == trim(query)) {
+      auto copy = info->Copy();
+      return std::unique_ptr<duckdb::CreateInfo>(copy.release());
+    }
+  }
+  return nullptr;
 }
 
 std::vector<PendingOwnership> RbacSessionState::TakePreparedOwnership() {
@@ -3184,12 +3708,36 @@ dd::RebindQueryInfo RbacSessionState::OnFinalizePrepare(dd::ClientContext&,
   bool runs_now = false;
   dd::RebindQueryInfo rebind;
   std::vector<PendingOwnership> to_record;
+  std::vector<PendingOwnership> absent_drops;
   {
     MutexLock lock(mutex_);
     rebind = FinalizePrepareLocked(prepared, mode, runs_now);
     if (runs_now) {
       for (const auto& o : pending_ownership_) {
         if (o.kind != PendingOwnership::Kind::kDrop && !o.recorded) to_record.push_back(o);
+        if (o.kind == PendingOwnership::Kind::kDrop && o.absent_here && o.per_server) absent_drops.push_back(o);
+      }
+    }
+  }
+  // An administrator's DROP ... IF EXISTS of a name this server has no object of frees the
+  // name only when no other server holds it: otherwise another server's live object would be
+  // left with no records, for the next creator to take (RbacEngine::ReleaseHere).
+  if (!absent_drops.empty()) {
+    if (auto engine = engine_.lock(); engine && engine->store_shared_by_servers()) {
+      for (const auto& d : absent_drops) {
+        const std::string others = engine->OtherHolders(d.object, d.type, /*absent_here=*/true);
+        if (others.empty()) continue;
+        {
+          MutexLock lock(mutex_);
+          pending_ownership_.clear();
+        }
+        const std::string kind = d.type == ObjectType::kSchema ? "SCHEMA" : d.type == ObjectType::kView ? "VIEW" : "TABLE";
+        throw dd::PermissionException(
+            "Hardcharger blocked this statement: " + d.object.ToString() +
+            " is not on this server, and other servers sharing this access-control store hold an object of that "
+            "name (" + others + "): dropping it here would not free the name. Drop it on those servers; for "
+            "servers that no longer run (or not on record), free the name with RELEASE NAME " + kind + " " +
+            d.object.ToString());
       }
     }
   }
@@ -3206,6 +3754,8 @@ dd::RebindQueryInfo RbacSessionState::OnFinalizePrepare(dd::ClientContext&,
   for (auto& u : undo) recorded_ownership_.push_back(std::move(u));
   if (!status.ok()) {
     pending_ownership_.clear();
+    // A name another principal's object holds (ClaimPerServerName): a refusal, not a failure.
+    if (status.message().rfind("Hardcharger blocked", 0) == 0) throw dd::PermissionException(status.message());
     throw dd::IOException(
         "Hardcharger did not run this statement: the owner of what it creates could not be recorded (" +
         status.message() + ")");
@@ -3325,7 +3875,14 @@ arrow::Status RbacSessionState::RecordOwnership(std::vector<PendingOwnership>& c
   auto engine = engine_.lock();
   if (!engine) return arrow::Status::Invalid("access control is shutting down");
   MetadataUpdate updating(updating_metadata_);
-  return RecordCreatedOwners(*engine, principal(), changes, undo);
+  // A node replaying another node's statement: the shared store has that node's records
+  // already, and grants made since. Writing them again here would forget those grants (a
+  // fresh name drops what an earlier object left) and make a user's object the system's.
+  if (const Principal who = principal(); who.cluster_replay || (who.superuser && who.cluster_node)) {
+    for (auto& p : changes) p.recorded = true;
+    return arrow::Status::OK();
+  }
+  return RecordCreatedOwners(*engine, principal(), changes, undo, &transaction_ownership_);
 }
 
 void RbacSessionState::CompleteOwnership(dd::ClientContext& context,
@@ -3333,11 +3890,14 @@ void RbacSessionState::CompleteOwnership(dd::ClientContext& context,
                                          const std::vector<RecordedOwnership>& recorded) {
   auto engine = engine_.lock();
   if (!engine) return;
+  if (const Principal who = principal(); who.cluster_replay || (who.superuser && who.cluster_node)) return;  // see RecordOwnership
   MetadataUpdate updating(updating_metadata_);
   if (context.transaction.HasActiveTransaction()) {
     for (const auto& change : pending) {
       if (change.kind == PendingOwnership::Kind::kRename) {
-        transaction_ownership_.push_back({PendingOwnership::Kind::kDrop, change.object, change.type});
+        PendingOwnership source{PendingOwnership::Kind::kDrop, change.object, change.type};
+        source.per_server = change.per_server;  // the rule for its records (DropForgetsRecords)
+        transaction_ownership_.push_back(source);
         transaction_ownership_.push_back({PendingOwnership::Kind::kCreate, change.destination,
                                           change.type, {}, true});
       } else {
@@ -3371,6 +3931,26 @@ bool IsAllowedTableFunction(const std::string& name_lower) {
   return AllowedTableFunctions().contains(name_lower);
 }
 
+// THE rule for a name in a catalog each server holds its own copy of, on a store servers
+// share (the name is one object for every server, its records those of every server's
+// object of that name): what forgets, moves or rewrites the name's records (a drop, a
+// rename's source, a create over an existing owner, a schema drop's cascade) may do so only
+// when the one doing it owns those records or is the administrator
+// (RbacEngine::MayChangeNameRecords), and only once no other server holds the name
+// (Snapshot::holders, RbacEngine::ReleaseHere). Otherwise the change to this server's object goes
+// ahead and the records stay (a drop, a rename's source), or the statement is refused where
+// keeping them would leave them wrong (a create or replace over them: ClaimPerServerName,
+// RecordCreatedOwners). Every caller of ForgetObject, ForgetOwner, RecordOwner and
+// CopyObjectAccess for a statement's objects goes through here or RecordCreatedOwners.
+bool SharedName(RbacEngine& engine, const PendingOwnership& change) {
+  return change.per_server && engine.store_shared_by_servers();
+}
+
+// Whether `drop` (or a rename's source) by `principal` forgets the name's records.
+bool DropForgetsRecords(RbacEngine& engine, const Principal& principal, const PendingOwnership& drop) {
+  return !SharedName(engine, drop) || engine.DropForgets(principal, drop.object, drop.type, drop.absent_here);
+}
+
 void ApplyOwnership(RbacEngine& engine, const Principal& principal,
                     const std::vector<PendingOwnership>& changes) {
   for (size_t index = 0; index < changes.size(); ++index) {
@@ -3390,6 +3970,22 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
     // any record left by an earlier object of that name): a view it creates reads with
     // each reader's own rights, its creator's included, and fails when those don't reach
     // what the view reads.
+    // On a shared name this server no longer holds it, and the records go only when no other
+    // server holds it and the one dropping may change them (RbacEngine::ReleaseHere).
+    if (p.kind != PendingOwnership::Kind::kCreate && SharedName(engine, p)) {
+      if (auto status = engine.ReleaseHere(p.object, p.type, principal, p.absent_here); !status.ok()) {
+        engine.NoteCleanupOwed(p.object, p.type);
+        Log(LogLevel::kWarning, "an object's access-control records could not be updated",
+            {{"object", p.object.ToString()}, {"change", "drop"}, {"error", status.message()}});
+      }
+      continue;
+    }
+    if (p.kind == PendingOwnership::Kind::kCreate && SharedName(engine, p) &&
+        !engine.MayChangeNameRecords(principal, p.object, p.type)) {
+      Log(LogLevel::kWarning, "an object's access-control records are kept for their owner",
+          {{"object", p.object.ToString()}});
+      continue;
+    }
     arrow::Status status;
     if (p.kind == PendingOwnership::Kind::kRename || p.kind == PendingOwnership::Kind::kDrop) {
       status = engine.ForgetObject(p.object, p.type);
@@ -3398,7 +3994,11 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
     } else {
       status = engine.RecordOwner(p.object, p.type, principal, p.definition_hash);
     }
+    if (status.ok() && p.kind == PendingOwnership::Kind::kCreate && SharedName(engine, p)) {
+      status = engine.AddHolder(p.object, p.type).status();
+    }
     if (!status.ok()) {
+      if (p.kind != PendingOwnership::Kind::kCreate) engine.NoteCleanupOwed(p.object, p.type);
       Log(LogLevel::kWarning, "an object's access-control records could not be updated",
           {{"object", p.object.ToString()},
            {"change", p.kind == PendingOwnership::Kind::kDrop ? "drop" :
@@ -3410,13 +4010,42 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
 
 arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal,
                                   std::vector<PendingOwnership>& changes,
-                                  std::vector<RecordedOwnership>& undo) {
+                                  std::vector<RecordedOwnership>& undo,
+                                  const std::vector<PendingOwnership>* dropped_here) {
   const std::size_t first = undo.size();
+  // The object, or a schema it is in, dropped earlier in this transaction on this server by a
+  // drop that forgets the name's records at the commit (DropForgetsRecords), the object's own
+  // included (a schema's owner forgets only what she owns in it).
+  auto dropped_earlier = [&](const ObjectPath& object, ObjectType type) {
+    if (dropped_here == nullptr || !engine.MayChangeNameRecords(principal, object, type)) return false;
+    return std::any_of(dropped_here->begin(), dropped_here->end(), [&](const PendingOwnership& d) {
+      if (d.kind != PendingOwnership::Kind::kDrop || d.object.catalog != object.catalog) return false;
+      if (!DropForgetsRecords(engine, principal, d)) return false;
+      if (d.object.ToString() == object.ToString()) return true;
+      return d.type == ObjectType::kSchema && object.schema_path.size() >= d.object.schema_path.size() &&
+             std::equal(d.object.schema_path.begin(), d.object.schema_path.end(), object.schema_path.begin());
+    });
+  };
   for (auto& p : changes) {
     if (p.kind == PendingOwnership::Kind::kDrop || p.recorded) continue;
+    // Several servers on the store: no user's object in this server's own catalogs (checked
+    // with the servers on record now, whatever the plan check's snapshot said).
+    if (p.per_server) {
+      const ObjectPath& made = p.kind == PendingOwnership::Kind::kRename ? p.destination : p.object;
+      if (auto status = engine.CheckSharedCreate(made, p.type, principal); !status.ok()) {
+        std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
+        UndoRecordedOwners(engine, mine);
+        undo.resize(first);
+        return status;
+      }
+    }
+    // A catalog each server holds its own copy of, on a store other servers share: the
+    // store's records for a name this server's catalog lacks may be another server's
+    // object of that name (ClaimPerServerName), so they are neither forgotten nor taken.
+    const bool held_elsewhere = p.per_server && engine.store_shared_by_servers();
     if (p.kind == PendingOwnership::Kind::kRename) {
       ObjectAccessRecords previous_access;
-      auto status = engine.CopyObjectAccess(p.object, p.type, p.destination, &previous_access);
+      auto status = engine.CopyObjectAccess(p.object, p.type, p.destination, &previous_access, held_elsewhere);
       if (!status.ok()) {
         std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
         UndoRecordedOwners(engine, mine);
@@ -3425,6 +4054,16 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
       }
       p.recorded = true;
       undo.push_back({p.destination, p.type, std::nullopt, std::move(previous_access)});
+      if (held_elsewhere) {
+        auto held = engine.AddHolder(p.destination, p.type);
+        if (!held.ok()) {
+          std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
+          UndoRecordedOwners(engine, mine);
+          undo.resize(first);
+          return held.status();
+        }
+        undo.back().held = *held;
+      }
       continue;
     }
     bool seen = false;  // the same object twice in one statement (a re-plan)
@@ -3433,6 +4072,45 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
       p.recorded = true;
       continue;
     }
+    // See ApplyOwnership: a catalog_access principal's creations get no owner.
+    const bool rules_only = principal.catalog_rules && !principal.superuser;
+    // The records may go only by the rule above: an owed cleanup (a drop or rename here whose
+    // store write failed) or a drop earlier in this transaction counts only for one who may.
+    const bool may_change = engine.MayChangeNameRecords(principal, p.object, p.type);
+    if (p.fresh && held_elsewhere &&
+        !((engine.CleanupOwed(p.object, p.type) && engine.DropForgets(principal, p.object, p.type, false)) ||
+          dropped_earlier(p.object, p.type))) {
+      std::optional<OwnerRecord> previous;
+      bool held = false;
+      auto claimed =
+          engine.ClaimPerServerName(p.object, p.type, principal, rules_only, p.definition_hash, &previous, &held);
+      if (!claimed.ok()) {
+        std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
+        UndoRecordedOwners(engine, mine);
+        undo.resize(first);
+        return claimed.status();
+      }
+      // kKept wrote nothing, so there is nothing to put back.
+      if (*claimed != RbacEngine::PerServerName::kKept) undo.push_back({p.object, p.type, std::move(previous), std::nullopt});
+      if (held) {
+        if (*claimed == RbacEngine::PerServerName::kKept) {
+          undo.push_back({p.object, p.type, std::nullopt, std::nullopt, true});
+          undo.back().keep_records = true;
+        } else {
+          undo.back().held = true;
+        }
+      }
+      p.recorded = true;
+      continue;
+    }
+    // A create over this server's existing object (CREATE OR REPLACE) rewrites the name's
+    // owner: on a shared name, only by its owner or the administrator.
+    if (!p.fresh && held_elsewhere && !may_change) {
+      std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
+      UndoRecordedOwners(engine, mine);
+      undo.resize(first);
+      return arrow::Status::Invalid(engine.NameHeldMessage(p.object, p.type));
+    }
     // A new name is a new object, including after an earlier drop whose store write
     // failed or before upgrading from a server that left stale grants. Fail closed:
     // without a successful cleanup, no new object is created under those grants.
@@ -3440,6 +4118,7 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
     if (p.fresh) {
       previous_access.emplace();
       auto status = engine.ForgetObject(p.object, p.type, &*previous_access);
+      if (status.ok()) engine.CleanupDone(p.object, p.type);
       if (!status.ok()) {
         std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
         UndoRecordedOwners(engine, mine);
@@ -3453,11 +4132,14 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
                                                                  : snapshot->FindOwner(p.object)) {
       previous = *record;
     }
-    // See ApplyOwnership: a catalog_access principal's creations get no owner.
-    const bool rules_only = principal.catalog_rules && !principal.superuser;
     undo.push_back({p.object, p.type, std::move(previous), std::move(previous_access)});
     auto status = rules_only ? engine.ForgetOwner(p.object, p.type)
                              : engine.RecordOwner(p.object, p.type, principal, p.definition_hash);
+    if (status.ok() && held_elsewhere) {
+      auto held = engine.AddHolder(p.object, p.type);
+      status = held.status();
+      if (held.ok()) undo.back().held = *held;
+    }
     if (!status.ok()) {
       std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
       UndoRecordedOwners(engine, mine);
@@ -3471,6 +4153,13 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
 
 void UndoRecordedOwners(RbacEngine& engine, const std::vector<RecordedOwnership>& undo) {
   for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+    if (it->held) {
+      if (auto status = engine.RemoveHolder(it->object, it->type); !status.ok()) {
+        Log(LogLevel::kWarning, "a failed statement's object could not be taken off this server's held names",
+            {{"object", it->object.ToString()}, {"error", status.message()}});
+      }
+    }
+    if (it->keep_records) continue;
     auto status = it->previous_access ? engine.RestoreObjectAccess(it->object, it->type, *it->previous_access)
                   : it->previous ? engine.PutOwner(*it->previous) : engine.ForgetOwner(it->object, it->type);
     if (!status.ok()) {
