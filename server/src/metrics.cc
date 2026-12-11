@@ -120,7 +120,7 @@ FamilyInfo Family(std::string_view name) {
       {"hardcharger_metrics_last_collection_success_seconds",
        {"gauge", "Unix time of the last successful collection."}},
       {"hardcharger_duckdb_memory_limit_bytes", {"gauge", "DuckDB memory_limit in bytes."}},
-      {"hardcharger_duckdb_memory_usage_bytes", {"gauge", "Memory DuckDB's buffer manager holds."}},
+      {"hardcharger_duckdb_memory_usage_bytes", {"gauge", "Bytes charged to DuckDB's buffer pool, including pending reservations."}},
       {"hardcharger_duckdb_threads", {"gauge", "DuckDB threads setting."}},
       {"hardcharger_duckdb_temp_storage_bytes",
        {"gauge", "Temporary storage DuckDB holds for evicted buffers, from duckdb_memory()."}},

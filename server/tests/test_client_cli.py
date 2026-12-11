@@ -782,7 +782,7 @@ def test_help_aligns_its_columns_and_wraps_off_a_terminal(server):
 
 @pytest.mark.pty
 def test_help_wraps_at_the_terminal_width(server, home):
-    child = pexpect.spawn(command=binary(), args=[*conn_args(server)], env=client_env(server=server, home=home),
+    child = pexpect.spawn(use_poll=True, command=binary(), args=[*conn_args(server)], env=client_env(server=server, home=home),
                           encoding="utf-8", dimensions=(60, 60), timeout=30)
     child.expect(PROMPT)
     enter(child, ".help")
@@ -812,7 +812,7 @@ def test_sign_in_errors_show_the_servers_refusal(server):
 
 
 def spawn(server, home: pathlib.Path, *args: str, env: dict[str, str] | None = None) -> pexpect.spawn:
-    child = pexpect.spawn(command=binary(), args=[*conn_args(server), *args],
+    child = pexpect.spawn(use_poll=True, command=binary(), args=[*conn_args(server), *args],
                           env=env or client_env(server=server, home=home), encoding="utf-8",
                           dimensions=(40, 160), timeout=30)
     return child
@@ -946,7 +946,7 @@ def test_interactive_password_prompt(server, home):
 
 @pytest.mark.pty
 def test_interactive_without_a_server_starts_disconnected(home):
-    child = pexpect.spawn(command=binary(), args=[], env=client_env(home=home), encoding="utf-8",
+    child = pexpect.spawn(use_poll=True, command=binary(), args=[], env=client_env(home=home), encoding="utf-8",
                           dimensions=(40, 160), timeout=30)
     child.expect(re.escape("Not connected. Use '.connect HOST PORT USERNAME' (add --no-tls for a server without "
                            "TLS) or '.connect URI' to connect."))
@@ -1202,10 +1202,12 @@ def plain_http_hint(host: str, port: int) -> str:
 class RecordingProxy:
     """Forwards 127.0.0.1:<port> to a server and keeps every byte the client sends."""
 
-    def __init__(self, target_port: int):
+    def __init__(self, target_port: int, drop_on: bytes | None = None, before_drop=None):
         import socket
         import threading
         self.target_port = target_port
+        self.drop_on = drop_on
+        self.before_drop = before_drop
         self.sent: list[bytes] = []  # per client connection, everything it sent
         self.lock = threading.Lock()
         self.sock = socket.socket()
@@ -1227,12 +1229,17 @@ class RecordingProxy:
                 index = len(self.sent)
                 self.sent.append(b"")
 
-            def pump(src, dst, record):
+            def pump(src, dst, record, index=index):
                 try:
                     while data := src.recv(65536):
                         if record:
                             with self.lock:
                                 self.sent[index] += data
+                                drop = self.drop_on and self.drop_on in self.sent[index]
+                            if drop:
+                                if self.before_drop:
+                                    self.before_drop()
+                                return
                         dst.sendall(data)
                 except OSError:
                     pass

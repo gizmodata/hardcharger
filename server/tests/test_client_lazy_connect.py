@@ -65,7 +65,7 @@ def env(server, password: str | None = None) -> dict[str, str]:
 
 
 def spawn(server, holder: Holder, tmp_path, *more: str, password: str | None = None) -> pexpect.spawn:
-    return pexpect.spawn(command=str(CLIENT_BINARY), args=args(server, holder, *more)[1:],
+    return pexpect.spawn(use_poll=True, command=str(CLIENT_BINARY), args=args(server, holder, *more)[1:],
                          env={**env(server, password=password), "HOME": str(tmp_path)}, encoding="utf-8",
                          dimensions=(40, 200), timeout=30)
 

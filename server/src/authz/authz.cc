@@ -1,4 +1,5 @@
 #include "authz/authz.hpp"
+#include "sql_text.hpp"
 #include <charconv>
 #include <iterator>
 #include <set>
@@ -9,9 +10,12 @@
 #include <openssl/evp.h>
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 
 #include <duckdb.hpp>
+#include <duckdb/catalog/catalog.hpp>
+#include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
 #include <duckdb/function/macro_function.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/parser/qualified_name.hpp>
@@ -19,8 +23,14 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/main/database_manager.hpp>
+#include <duckdb/main/database_path_and_type.hpp>
+#include <duckdb/main/secret/secret_manager.hpp>
+#include <duckdb/parser/parsed_data/attach_info.hpp>
+#include <duckdb/catalog/catalog_transaction.hpp>
+#include <duckdb/transaction/meta_transaction.hpp>
 #include <duckdb/parser/parsed_data/create_type_info.hpp>
 #include <duckdb/parser/statement/create_statement.hpp>
+#include <duckdb/parser/parsed_data/create_table_info.hpp>
 #include <duckdb/parser/statement/execute_statement.hpp>
 #include <duckdb/parser/statement/explain_statement.hpp>
 #include <duckdb/parser/statement/prepare_statement.hpp>
@@ -338,9 +348,12 @@ AccessControl::AccessControl(const Options& options)
   password_max_age_days_ = options.password_max_age_days;
   password_temporary_max_age_hours_ = options.password_temporary_max_age_hours;
   engine_options.store_timeout = options.store_timeout;
+  engine_options.store_startup_timeout = options.store_startup_timeout;
   if (!catalog_rules_only_) {
     engine_options.cluster_id = options.cluster_id;
     engine_options.store_shared = options.store_shared;
+    engine_options.server_holder = options.server_holder;
+    engine_options.cluster_mode = options.cluster_mode;
     engine_options.max_snapshot_age = options.max_snapshot_age;
   }
   auto engine = RbacEngine::Create(engine_options);
@@ -365,6 +378,14 @@ const std::string& AccessControl::store_file() const { return engine_->store_fil
 
 const std::string& AccessControl::store_cluster_id() const { return engine_->store_cluster_id(); }
 
+AccessControl::StoreVersions AccessControl::store_versions() const {
+  StoreVersions versions;
+  versions.schema_version = RbacStore::FormatVersion();
+  if (auto data = engine_->StoreDataVersion(); data.ok()) versions.data_version = *data;
+  versions.loaded_data_version = engine_->snapshot()->version();
+  return versions;
+}
+
 AccessControl::StoreHealth AccessControl::store_health() const {
   return {engine_->store_up(), engine_->SnapshotAgeSeconds()};
 }
@@ -387,6 +408,297 @@ void AccessControl::InstallEnforcement(duckdb_v2_instance_handle instance) {
 void AccessControl::SetScopedTokenSigner(ScopedTokenSigner signer) { signer_ = std::move(signer); }
 
 void AccessControl::SetHiddenCatalogs(std::vector<std::string> catalogs) { hidden_catalogs_ = std::move(catalogs); }
+
+
+namespace {
+// QueryText that fails loudly: a listing that could not be read is never taken as empty.
+std::string QueryTextStrict(duckdb_v2_connection_handle connection, const std::string& sql) {
+  auto table = chargewire_duckdb::QueryArrow(connection, sql)->ToTable();
+  if (!table.ok()) throw std::runtime_error(table.status().message());
+  if ((*table)->num_rows() == 0) return {};
+  auto scalar = (*table)->column(0)->GetScalar(0);
+  if (!scalar.ok()) throw std::runtime_error(scalar.status().message());
+  return (*scalar)->is_valid ? (*scalar)->ToString() : std::string();
+}
+
+}  // namespace
+
+CatalogAdoption::CatalogAdoption(std::shared_ptr<RbacEngine> engine, std::string alias, std::string metadata,
+                                 std::vector<std::string> hidden)
+    : engine_(std::move(engine)), alias_(std::move(alias)), metadata_(std::move(metadata)), hidden_(std::move(hidden)),
+      token_(engine_->pending_attachments()->Begin(alias_, metadata_)) {}
+
+CatalogAdoption::~CatalogAdoption() { engine_->pending_attachments()->End(token_); }
+
+CatalogMutation::CatalogMutation(AccessControl& access, std::shared_ptr<RbacEngine> engine, bool multiple)
+    : access_(access), engine_(std::move(engine)), multiple_(multiple) {
+  engine_->pending_attachments()->BeginPlanning();
+}
+CatalogMutation::~CatalogMutation() {
+  if (planning_) engine_->pending_attachments()->EndPlanning();
+}
+namespace {
+// DuckLake applies the ATTACH options over its named (or default) secret. Only
+// its metadata catalog name is needed, never the connection details.
+std::string LakeMetadataName(dd::ClientContext& ctx, const dd::unordered_map<dd::string, dd::Value>& options,
+                             const std::string& path) {
+  for (const auto& [key, value] : options) {
+    if (IdentifiersEqual(key, "metadata_catalog")) return value.IsNull() ? "" : value.ToString();
+  }
+  auto secret = dd::SecretManager::Get(ctx).GetSecretByName(
+      dd::CatalogTransaction::GetSystemCatalogTransaction(ctx), path.empty() ? "__default_ducklake" : path);
+  if (!secret || secret->secret->GetType() != "ducklake") return {};
+  const auto value = secret->secret->Cast<dd::KeyValueSecret>().TryGetValue(dd::Identifier("metadata_catalog"));
+  return value.IsNull() ? "" : value.ToString();
+}
+}
+
+std::shared_ptr<CatalogAdoption> CatalogMutation::Bound(const std::string& alias, dd::ClientContext& context,
+                                                       const dd::AttachInfo* info) {
+  std::string metadata;
+  if (info) {
+    auto path = info->path;
+    dd::AttachOptions options(info->options, dd::DBConfig::GetConfig(context).options.access_mode);
+    if (options.db_type.empty()) dd::DBPathAndType::ExtractExtensionPrefix(path, options.db_type);
+    if (IdentifiersEqual(options.db_type, "ducklake")) metadata = LakeMetadataName(context, options.options, path);
+  }
+  auto guard = access_.BeginCatalogAttachment(alias, metadata);
+  if (planning_ && !multiple_) {
+    engine_->pending_attachments()->EndPlanning();
+    planning_ = false;
+  }
+  return guard;
+}
+std::shared_ptr<CatalogMutation> AccessControl::PrepareCatalogMutation(bool multiple) {
+  if (catalog_rules_only_ || !engine_ || !engine_->store_shared_by_servers()) return nullptr;
+  return std::shared_ptr<CatalogMutation>(new CatalogMutation(*this, engine_, multiple));
+}
+
+std::shared_ptr<CatalogAdoption> AccessControl::BeginCatalogAttachment(const std::string& alias, const std::string& metadata) {
+  if (catalog_rules_only_ || !engine_ || !engine_->store_shared_by_servers()) return nullptr;
+  for (const auto& hidden : hidden_catalogs_) {
+    if (IdentifiersEqual(alias, hidden)) return nullptr;
+  }
+  return std::shared_ptr<CatalogAdoption>(new CatalogAdoption(engine_, alias, metadata, hidden_catalogs_));
+}
+
+namespace {
+bool SystemSchema(const std::string& top) {
+  const auto n = FoldIdentifier(top);
+  return n == "pg_catalog" || n == "information_schema" || n == "pg_toast" || n.starts_with("pg_temp") ||
+         n.starts_with("pg_toast_temp");
+}
+
+// As at startup, a lake attached through a secret is identified by its data path.
+RbacEngine::CatalogInfo IdentifyCatalog(duckdb_v2_connection_handle connection, const std::string& name,
+                                        const std::string& type, std::string path) {
+  if (dd::StringUtil::Lower(type) == "ducklake" && ClassifyCatalog(name, type, path) == CatalogClass::kLocal) {
+    bool shared = false;
+    auto& ctx = ContextOf(connection);
+    ctx.RunFunctionInTransaction([&] { shared = LakeMetadataShared(ctx, name); });
+    if (shared) {
+      const std::string data = QueryTextStrict(connection, "SELECT coalesce(max(value), '') FROM ducklake_options(" +
+                                                              SqlLiteral(name) + ") WHERE option_name = 'data_path'");
+      path = SharedLakePath(data.empty() ? FoldIdentifier(name) : data);
+    }
+  }
+  const CatalogClass cls = ClassifyCatalog(name, type, path);
+  return {cls, type, CatalogHolder(cls, type, path, "")};
+}
+
+bool IsHeldCatalog(dd::AttachedDatabase& db, const std::vector<std::string>& hidden) {
+  if (db.IsSystem() || db.IsTemporary() || db.GetVisibility() == dd::AttachVisibility::HIDDEN) return false;
+  const auto& name = db.GetName().GetIdentifierName();
+  return std::ranges::none_of(hidden, [&](const auto& h) { return IdentifiersEqual(h, name); });
+}
+
+// Only names are needed. duckdb_tables() also builds storage statistics, constraints,
+// tags and CREATE SQL for every external table, even when selecting just its name.
+std::vector<RbacEngine::HeldObject> ListHeldObjects(dd::ClientContext& ctx, dd::Catalog& cat,
+                                                    const RbacEngine::CatalogInfo& info) {
+  std::vector<RbacEngine::HeldObject> objects;
+  if (info.cls == CatalogClass::kService || info.cls == CatalogClass::kSession) return objects;
+  ctx.RunFunctionInTransaction([&] {
+    for (auto& ref : cat.GetSchemas(ctx)) {
+      auto& schema = ref.get();
+      auto path = PathOfEntry(schema);
+      if (path.schema_path.empty() || SystemSchema(path.schema_path.front())) continue;
+      if (!schema.internal) objects.push_back({path, ObjectType::kSchema, info.holder});
+      schema.Scan(ctx, dd::CatalogType::TABLE_ENTRY, [&](dd::CatalogEntry& entry) {
+        if (entry.internal || entry.temporary) return;
+        if (entry.type != dd::CatalogType::TABLE_ENTRY && entry.type != dd::CatalogType::VIEW_ENTRY) return;
+        path.object_name = entry.name.GetIdentifierName();
+        objects.push_back({path, entry.type == dd::CatalogType::VIEW_ENTRY ? ObjectType::kView : ObjectType::kTable,
+                           info.holder});
+      });
+    }
+  });
+  return objects;
+}
+}  // namespace
+
+void CatalogAdoption::Attached(duckdb_v2_connection_handle connection) {
+  auto inspection = engine_->pending_attachments()->Inspect(alias_, token_);
+  try {
+    auto& ctx = ContextOf(connection);
+    if (!inspection) {
+      // Another operation also owns this name. Record only this transaction's
+      // already-pinned object, without resolving any alias in the instance.
+      ctx.RunFunctionInTransaction([&] {
+        auto db = dd::MetaTransaction::Get(ctx).GetReferencedDatabase(dd::Identifier(alias_));
+        if (db) database_id_ = db->oid;
+      });
+      return;
+    }
+    std::string type, path;
+    ctx.RunFunctionInTransaction([&] {
+      auto db = dd::DatabaseManager::Get(ctx).GetDatabase(ctx, dd::Identifier(alias_));
+      if (!db) return;
+      database_id_ = db->oid;
+      auto& cat = db->GetCatalog();
+      type = cat.GetCatalogType();
+      if (!cat.InMemory()) path = cat.GetDBPath();
+    });
+    if (!database_id_) return;
+    const auto info = IdentifyCatalog(connection, alias_, type, path);
+    if (info.cls == CatalogClass::kService || info.cls == CatalogClass::kSession) {
+      engine_->pending_attachments()->Classified(token_, alias_, std::nullopt);
+    } else {
+      engine_->pending_attachments()->Classified(token_, alias_, info.holder);
+    }
+    // A custom metadata catalog is itself visible and can have existing owners.
+    if (!metadata_.empty()) {
+      std::string meta_type, meta_path;
+      ctx.RunFunctionInTransaction([&] {
+        auto db = dd::DatabaseManager::Get(ctx).GetDatabase(ctx, dd::Identifier(metadata_));
+        if (!db) return;
+        auto& cat = db->GetCatalog();
+        meta_type = cat.GetCatalogType();
+        if (!cat.InMemory()) meta_path = cat.GetDBPath();
+      });
+      if (!meta_type.empty()) {
+        auto src = IdentifyCatalog(connection, metadata_, meta_type, meta_path);
+        engine_->pending_attachments()->Classified(token_, metadata_, std::move(src.holder));
+      }
+    }
+  } catch (const std::exception&) {
+    // A catalog we cannot identify retains its catalog-wide conflict marker.
+  }
+}
+
+void CatalogAdoption::Commit(duckdb_v2_connection_handle connection) {
+  std::set<std::string> listed, unlisted;
+  std::vector<RbacEngine::HeldObject> objects;
+  auto& ctx = ContextOf(connection);
+  auto& manager = dd::DatabaseManager::Get(ctx);
+  // Publish a committed lake's dependency independently of opening either its
+  // schemas or its metadata catalog. A concurrent metadata transaction may
+  // postpone enumeration, but its guard must still protect this lake.
+  bool committed_alias = false;
+  if (database_id_) {
+    auto identity = engine_->pending_attachments()->Inspect(alias_, token_, PendingAttachments::InspectionKind::kIdentity);
+    if (identity) {
+      const auto db = manager.GetDatabase(dd::Identifier(alias_));
+      if (db && db->oid == *database_id_) {
+        engine_->pending_attachments()->NoteMetadata(alias_, metadata_);
+        committed_alias = true;
+      }
+    }
+  }
+  // As at startup, revisit previously attached sources (including any that failed
+  // to answer last time). Pin each physical database and enumerate only its own
+  // schemas: the SQL system table functions open every catalog before filtering.
+  for (const auto& db : manager.GetDatabases()) {
+    if (!IsHeldCatalog(*db, hidden_)) continue;
+    const std::string name = db->GetName().GetIdentifierName();
+    auto inspection = engine_->pending_attachments()->Inspect(name, token_);
+    if (!inspection) {
+      if (committed_alias && IdentifiersEqual(name, alias_)) unlisted.insert(name);
+      continue;
+    }
+    if (IdentifiersEqual(name, alias_)) {
+      if (!database_id_) {
+        unlisted.insert(name);
+        continue;
+      }
+      if (*database_id_ != db->oid) continue;
+    }
+    auto committed = [&] {
+      return engine_->pending_attachments()->MayList(name, token_) &&
+             manager.GetDatabase(db->GetName()).get() == db.get();
+    };
+    if (!committed()) continue;
+    try {
+      auto& cat = db->GetCatalog();
+      const auto info = IdentifyCatalog(connection, name, cat.GetCatalogType(), cat.InMemory() ? "" : cat.GetDBPath());
+      auto found = ListHeldObjects(ctx, cat, info);
+      if (!committed()) continue;
+      engine_->NoteCatalog(name, info);
+      listed.insert(name);
+      objects.insert(objects.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
+    } catch (const std::exception&) {
+      if (!committed()) continue;
+      unlisted.insert(name);
+      Log(LogLevel::kError, "could not list an attached catalog for access control", {{"catalog", name}});
+    }
+  }
+  if (const auto status = engine_->ReconcileHeldNames(objects, listed, unlisted, false); !status.ok()) {
+    Log(LogLevel::kWarning, "objects made outside access control could not be given an owner",
+        {{"error", status.message()}});
+  }
+}
+
+void AccessControl::ReconcileHeldNames(duckdb_v2_connection_handle connection, bool startup) {
+  if (catalog_rules_only_ || !engine_ || !engine_->store_shared_by_servers()) return;
+  // What this server has, catalog by catalog: its databases (the server's own instrumentation
+  // and log catalogs and DuckDB's left out: nobody's objects), every schema with its full
+  // (nested) path, and the tables and views in each. A catalog that can't be listed is never
+  // taken as empty: its names count as conflicts here (records don't apply) until a later
+  // listing succeeds, and none of them is released.
+  std::vector<RbacEngine::HeldObject> objects;
+  std::set<std::string> listed, unlisted;
+  try {
+    auto& ctx = ContextOf(connection);
+    for (const auto& db : dd::DatabaseManager::Get(ctx).GetDatabases()) {
+      if (!IsHeldCatalog(*db, hidden_catalogs_)) continue;
+      const auto& name = db->GetName().GetIdentifierName();
+      try {
+        auto& cat = db->GetCatalog();
+        const auto type = cat.GetCatalogType();
+        const std::string path = cat.InMemory() ? "" : cat.GetDBPath();
+        if (IdentifiersEqual(type, "ducklake")) {
+          ctx.RunFunctionInTransaction([&] {
+            auto original = db->GetOriginalPath().value_or(path);
+            auto stripped = original;
+            std::string prefix;
+            dd::DBPathAndType::ExtractExtensionPrefix(stripped, prefix);
+            if (IdentifiersEqual(prefix, "ducklake")) original = std::move(stripped);
+            engine_->pending_attachments()->NoteMetadata(name, LakeMetadataName(ctx, db->GetAttachOptions(), original));
+          });
+        }
+        auto info = IdentifyCatalog(connection, name, type, path);
+        engine_->NoteCatalog(name, info);
+        if (info.cls == CatalogClass::kService || info.cls == CatalogClass::kSession) continue;
+        auto found = ListHeldObjects(ctx, cat, info);
+        objects.insert(objects.end(), std::make_move_iterator(found.begin()), std::make_move_iterator(found.end()));
+        listed.insert(name);
+      } catch (const std::exception&) {
+        unlisted.insert(name);
+        Log(LogLevel::kError, "could not list an attached catalog for access control", {{"catalog", name}});
+      }
+    }
+  } catch (const std::exception& e) {
+    Log(LogLevel::kError,
+        "this server's catalogs could not be listed: users' records don't apply to objects in its own catalogs "
+        "until a later listing (the next start or ATTACH) succeeds",
+        {{"error", e.what()}});
+    unlisted.insert("*");
+  }
+  if (auto status = engine_->ReconcileHeldNames(objects, listed, unlisted, startup); !status.ok()) {
+    Log(LogLevel::kWarning, "objects made outside access control could not be given an owner",
+        {{"error", status.message()}});
+  }
+}
 
 std::optional<AccessControl::SignIn> AccessControl::AuthenticatePassword(
     std::string_view user_name, std::string_view password) const {
@@ -434,6 +746,11 @@ arrow::Status AccessControl::ReleaseLoginLock(const std::string& key, const std:
 void AccessControl::SetSignInSummaries(SignInSummaries summaries) { sign_in_summaries_ = std::move(summaries); }
 
 void AccessControl::SetPasswordAttempts(PasswordAttempts attempts) { password_attempts_ = std::move(attempts); }
+
+void AccessControl::SetSessionEnder(SessionEnder ender) {
+  MutexLock lock(ender_mutex_);
+  session_ender_ = std::move(ender);
+}
 
 namespace {
 
@@ -547,7 +864,7 @@ std::optional<std::string> AccessControl::CertificateUser(const std::string& ide
   return user->name;
 }
 
-AccessControl::TokenStanding AccessControl::CheckToken(const Identity& who) const {
+AccessControl::TokenStanding AccessControl::CheckToken(const Identity& who, bool ending_session) const {
   if (who.superuser || catalog_rules_only_) return {};
   RequireFresh(*engine_);
   // Only for a token this server signed and verified (JwtTokenService::Validate), so each
@@ -561,7 +878,7 @@ AccessControl::TokenStanding AccessControl::CheckToken(const Identity& who) cons
     throw Error::InvalidToken(why::kPrincipalDropped, refused.ok() ? "user " + who.user_name + " is disabled"
                                                                    : refused.status().message());
   }
-  if (!who.credential.empty() && Fingerprint(user->password_hash) != who.credential) {
+  if (!ending_session && !who.credential.empty() && Fingerprint(user->password_hash) != who.credential) {
     throw Error::InvalidToken(why::kCredentialsChanged, "the password of user " + user->name +
                                                             " changed since this access token was issued; "
                                                             "sign in again");
@@ -603,6 +920,7 @@ std::shared_ptr<SessionGuard> AccessControl::Bind(duckdb_v2_connection_handle co
   if (who.superuser && !who.catalog_access) {
     // The administrator without rules is allowed everything.
     principal = Principal::Superuser(who.user_name);
+    principal.cluster_node = who.cluster_node;
   } else if (rules_principal) {
     // The rules restrict even the administrator. Unlike GizmoSQL 1.x, a restricted
     // administrator does not read the server's own catalogs (instrumentation, logs): a
@@ -660,6 +978,7 @@ std::shared_ptr<SessionGuard> AccessControl::Bind(duckdb_v2_connection_handle co
     }
   }
 
+  principal.cluster_replay = who.cluster_replay;
   // The principal lives in DuckDB's per-connection state, where SQL cannot reach it.
   // Nothing has run on the connection yet.
   AttachRbacSession(ContextOf(connection), engine_, principal);
@@ -690,17 +1009,21 @@ std::shared_ptr<SessionGuard> AccessControl::Bind(duckdb_v2_connection_handle co
   return guard;
 }
 
-void AccessControl::OnSnapshot(const Snapshot& snapshot) {
+void AccessControl::OnSnapshot(const Snapshot&) {
   std::vector<std::shared_ptr<SessionGuard>> live;
-  std::shared_ptr<const Snapshot> previous;
+  std::shared_ptr<const Snapshot> previous, current;
   {
     MutexLock lock(sessions_mutex_);
+    // Publishers install snapshots before taking the listener lock, so notifications can arrive out of order.
+    current = engine_->snapshot();
+    if (seen_ && current->version() <= seen_->version()) return;
     previous = std::move(seen_);
-    seen_ = engine_->snapshot();
+    seen_ = current;
     for (const auto& weak : sessions_) {
       if (auto guard = weak.lock()) live.push_back(std::move(guard));
     }
   }
+  const Snapshot& snapshot = *current;
   for (const auto& guard : live) {
     if (guard->user_id_.empty()) continue;  // the administrator
     const UserRecord* user = snapshot.FindUserById(guard->user_id_);
@@ -1030,17 +1353,21 @@ std::shared_ptr<arrow::RecordBatch> SessionGuard::AccessTableRows(
       [&](const std::string& user_id) { return owner_.StandingOf(*snapshot, user_id).must_change(); });
 }
 
+namespace {
+// What a request on a session access control ended gets: spec §5.6's reason for what it saw.
+Error EndedBy(const std::string& ended) {
+  namespace why = chargewire::reason;
+  const char* reason = why::kCredentialsChanged;  // password changed, the tenant's catalogs changed
+  if (ended == "user dropped" || ended == "user disabled") reason = why::kPrincipalDropped;
+  if (ended == "scoped token revoked") reason = why::kTokenRevoked;
+  if (ended == "scoped token expired") reason = why::kTokenExpired;
+  return Error::SessionEnded(reason, "Hardcharger access control ended this session (" + ended + ")");
+}
+}  // namespace
+
 void SessionGuard::RequireLive() const {
   MutexLock lock(mutex_);
-  if (ended_) {
-    // Spec §5.6's reason for what access control saw.
-    namespace why = chargewire::reason;
-    const char* reason = why::kCredentialsChanged;  // password changed, the tenant's catalogs changed
-    if (*ended_ == "user dropped" || *ended_ == "user disabled") reason = why::kPrincipalDropped;
-    if (*ended_ == "scoped token revoked") reason = why::kTokenRevoked;
-    if (*ended_ == "scoped token expired") reason = why::kTokenExpired;
-    throw Error::SessionEnded(reason, "Hardcharger access control ended this session (" + *ended_ + ")");
-  }
+  if (ended_) throw EndedBy(*ended_);
   if (!unrestricted_ && !owner_.catalog_rules_only_) RequireFresh(*owner_.engine_);
   if (connection_ == nullptr) {
     throw Error::SessionEnded(chargewire::reason::kKilled, "the session has ended");
@@ -1063,6 +1390,14 @@ void SessionGuard::End(const std::string& reason) {
   Audit(LogLevel::kInfo, "ended a session after an access-control change",
         {{"kind", "access_control"}, {"user", identity_.user_name}, {"reason", reason}});
   EndSystemAdmin("session ended: " + reason);
+  // And in the server: it leaves the session listings now, not when its client closes it or
+  // it idles out (issue #103). Its token no longer stands either, as a rule (the password it
+  // was issued against changed, the user is gone), so its client may not be able to close it.
+  // Called under its lock, so that SetSessionEnder() returns only once no call of the ender it
+  // replaces is running: what the ender reaches (the servers) may go as soon as it does.
+  if (identity_.session_id.empty()) return;
+  MutexLock lock(owner_.ender_mutex_);
+  if (owner_.session_ender_) owner_.session_ender_(identity_.session_id, EndedBy(reason));
 }
 
 void SessionGuard::InterruptRunning() {
@@ -1259,6 +1594,12 @@ void SessionGuard::CheckBeforeBind(std::string_view sql, const boost::json::valu
   std::optional<StorageAccess> storage_access;
   const StorageCallback storage = [&](const StorageUse& use) {
     if (principal.superuser) return;
+    // A distributed write's one claimed file (the plan check holds it to one Parquet file, no
+    // partitions, per-thread output or rotation: COPY TO counts as a directory here).
+    if (use.what == "COPY ... TO" && use.write && use.paths && use.paths->size() == 1 &&
+        HoldsClaimedWrite(*dd::capiv2::Convert(connection_)->context, use.paths->front())) {
+      return;
+    }
     if (!storage_access) storage_access.emplace(*dd::capiv2::Convert(connection_)->context);
     StorageRequest request{use.what, use.write ? StorageMode::kWrite : StorageMode::kRead, use.paths, use.directory,
                            use.own_client};
@@ -1441,6 +1782,25 @@ void SessionGuard::CheckBeforeBind(std::string_view sql, const boost::json::valu
       return true;
     };
   }
+  // CREATE TABLE ... AS statements, for the plan check (RbacSessionState::StatementCtas),
+  // under any EXPLAIN [ANALYZE] around them, keyed by the statement as written.
+  std::vector<std::pair<std::string, std::unique_ptr<dd::CreateInfo>>> ctas;
+  for (auto& handle : statements) {
+    auto& outer = *dd::capiv2::Convert(handle.get());
+    dd::SQLStatement* statement = &outer;
+    while (statement->type == dd::StatementType::EXPLAIN_STATEMENT && statement->Cast<dd::ExplainStatement>().stmt) {
+      statement = statement->Cast<dd::ExplainStatement>().stmt.get();
+    }
+    if (statement->type == dd::StatementType::CREATE_STATEMENT) {
+      auto& create = statement->Cast<dd::CreateStatement>();
+      if (create.info && create.info->type == dd::CatalogType::TABLE_ENTRY &&
+          create.info->Cast<dd::CreateTableInfo>().query) {
+        auto copy = create.info->Copy();
+        ctas.emplace_back(std::string(outer.query), std::unique_ptr<dd::CreateInfo>(copy.release()));
+      }
+    }
+  }
+  state->NoteStatementCtas(std::move(ctas));
   for (auto& handle : statements) {
     auto& statement = *dd::capiv2::Convert(handle.get());
     // SHOW GRANTS parses as a SELECT and RESET ROLE as a SET: in a batch they would
@@ -1768,6 +2128,31 @@ chargewire::StatementOutcome SessionGuard::Execute(
   }
 }
 
+void SessionGuard::CheckBeforePlanning(std::string_view sql) {
+  VerifySystemAdmin();
+  RequireLive();
+  if (!owner_.catalog_rules_only_ && ParseCommand(sql)) return;
+  if (unrestricted_ || system_admin()) return;
+  try {
+    CheckBeforeBind(sql);
+  } catch (const Error& error) {
+    AuditDenied(error, sql);
+    throw ForTenant(error);
+  }
+}
+
+bool SessionGuard::MayBind(std::string_view sql) {
+  try {
+    VerifySystemAdmin();
+    RequireLive();
+    if (!owner_.catalog_rules_only_ && ParseCommand(sql)) return true;
+    if (!unrestricted_ && !system_admin()) CheckBeforeBind(sql);
+    return true;
+  } catch (const Error&) {
+    return false;  // Execute says why
+  }
+}
+
 std::unique_ptr<chargewire::PreparedStatement> SessionGuard::Prepare(
     std::string_view sql,
     const std::function<std::unique_ptr<chargewire::PreparedStatement>()>& prepare) {
@@ -1839,6 +2224,9 @@ chargewire::StatementOutcome SessionGuard::ExecutePrepared(
       auto status = state->RecordOwnership(ownership, recorded);
       if (!status.ok()) {
         guarded->GiveBackOwnership(std::move(ownership));
+        if (status.message().rfind("Hardcharger blocked", 0) == 0) {
+          throw Error(ErrorCode::kPermissionDenied, status.message(), "42501");
+        }
         throw Error(ErrorCode::kExecutionError,
                     "Hardcharger did not run this statement: the owner of what it creates could not be "
                     "recorded (" + status.message() + ")");

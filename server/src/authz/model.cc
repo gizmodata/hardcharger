@@ -51,43 +51,39 @@ std::string OwnerKey(ObjectType type, const ObjectPath& path) {
 
 Snapshot::Snapshot(int64_t version, std::vector<UserRecord> users, std::vector<RoleRecord> roles,
                    std::vector<MembershipRecord> memberships, std::vector<ObjectGrantRecord> grants,
-                   std::vector<OwnerRecord> owners,
-                   std::vector<SystemPrivilegeRecord> system_privileges,
-                   std::vector<RowPolicyRecord> row_policies,
-                   std::vector<MaskingPolicyRecord> masking_policies,
+                   std::vector<OwnerRecord> owners, std::vector<SystemPrivilegeRecord> system_privileges,
+                   std::vector<RowPolicyRecord> row_policies, std::vector<MaskingPolicyRecord> masking_policies,
                    std::vector<MaskBindingRecord> mask_bindings, std::vector<TenantRecord> tenants,
                    std::vector<PrincipalTenantRecord> principal_tenants,
-                   std::vector<CatalogTenantRecord> catalog_tenants,
-                   std::vector<GroupMappingRecord> group_mappings,
-                   std::vector<ScopedTokenRecord> scoped_tokens,
-                   std::vector<SystemAdminRecord> system_admins,
+                   std::vector<CatalogTenantRecord> catalog_tenants, std::vector<GroupMappingRecord> group_mappings,
+                   std::vector<ScopedTokenRecord> scoped_tokens, std::vector<SystemAdminRecord> system_admins,
                    std::vector<PasswordResetRecord> password_resets)
-    : version_(version),
-      users_(std::move(users)),
-      roles_(std::move(roles)),
-      memberships_(std::move(memberships)),
-      grants_(std::move(grants)),
-      owners_(std::move(owners)),
-      system_privileges_(std::move(system_privileges)),
-      row_policies_(std::move(row_policies)),
-      masking_policies_(std::move(masking_policies)),
-      mask_bindings_(std::move(mask_bindings)),
-      tenants_(std::move(tenants)),
-      principal_tenants_(std::move(principal_tenants)),
-      catalog_tenants_(std::move(catalog_tenants)),
-      group_mappings_(std::move(group_mappings)),
-      scoped_tokens_(std::move(scoped_tokens)),
-      password_resets_(std::move(password_resets)) {
-  for (size_t i = 0; i < users_.size(); ++i) {
-    user_by_key_[FoldIdentifier(users_[i].name)] = i;
-    user_by_id_[users_[i].id] = i;
-    if (users_[i].sso_identity) user_by_identity_[*users_[i].sso_identity] = i;
+    : version_(version) {
+  records_->users = std::move(users);
+  records_->roles = std::move(roles);
+  records_->memberships = std::move(memberships);
+  records_->grants = std::move(grants);
+  SetOwners(std::move(owners));
+  records_->system_privileges = std::move(system_privileges);
+  records_->row_policies = std::move(row_policies);
+  records_->masking_policies = std::move(masking_policies);
+  records_->mask_bindings = std::move(mask_bindings);
+  records_->tenants = std::move(tenants);
+  records_->principal_tenants = std::move(principal_tenants);
+  records_->catalog_tenants = std::move(catalog_tenants);
+  records_->group_mappings = std::move(group_mappings);
+  records_->scoped_tokens = std::move(scoped_tokens);
+  records_->password_resets = std::move(password_resets);
+  for (size_t i = 0; i < records_->users.size(); ++i) {
+    records_->user_by_key[FoldIdentifier(records_->users[i].name)] = i;
+    records_->user_by_id[records_->users[i].id] = i;
+    if (records_->users[i].sso_identity) records_->user_by_identity[*records_->users[i].sso_identity] = i;
   }
-  for (size_t i = 0; i < roles_.size(); ++i) {
-    role_by_key_[FoldIdentifier(roles_[i].name)] = i;
-    role_by_id_[roles_[i].id] = i;
+  for (size_t i = 0; i < records_->roles.size(); ++i) {
+    records_->role_by_key[FoldIdentifier(records_->roles[i].name)] = i;
+    records_->role_by_id[records_->roles[i].id] = i;
   }
-  for (const auto& grant : grants_) grants_by_role_[grant.role_id].push_back(&grant);
+  for (const auto& grant : records_->grants) records_->grants_by_role[grant.role_id].push_back(&grant);
   // SYSTEM ADMIN is held by system-scope users and roles only, never by a built-in role
   // (PUBLIC is everyone): a record that says otherwise (a store edited by hand, a
   // principal an older replica dropped) counts for nothing, here and in every listing.
@@ -101,49 +97,49 @@ Snapshot::Snapshot(int64_t version, std::vector<UserRecord> users, std::vector<R
       if (!role || role->builtin || role->id == kPublicRoleId || role->id == kSystemAdminRoleId) continue;
     }
     if (!seen.insert({record.kind, record.principal_id}).second) continue;
-    system_admins_.push_back(std::move(record));
+    records_->system_admins.push_back(std::move(record));
   }
   // The account privileges are held everywhere, with no admin option, by system-scope roles
   // that are not built in: a record that says otherwise (a store edited by hand) is read as
   // that or left out.
-  system_privileges_.erase(
-      std::remove_if(system_privileges_.begin(), system_privileges_.end(),
+  records_->system_privileges.erase(
+      std::remove_if(records_->system_privileges.begin(), records_->system_privileges.end(),
                      [&](const SystemPrivilegeRecord& r) {
                        if (!IsAccountPrivilege(r.privilege)) return false;
                        const RoleRecord* role = FindRoleById(r.role_id);
                        return !r.location.empty() || !role || role->builtin || role->id == kPublicRoleId ||
                               !TenantOf(PrincipalKind::kRole, r.role_id).empty();
                      }),
-      system_privileges_.end());
-  for (auto& r : system_privileges_) {
+      records_->system_privileges.end());
+  for (auto& r : records_->system_privileges) {
     if (IsAccountPrivilege(r.privilege)) r.admin_option = false;
   }
-  for (const auto& r : system_privileges_) {
+  for (const auto& r : records_->system_privileges) {
     const auto storage = StorageOf(r.privilege);
     if (storage && storage->first == StorageKind::kFilesystem) NoteLocalFileGrant();
   }
 }
 
 const UserRecord* Snapshot::FindUserByName(const std::string& name) const {
-  auto it = user_by_key_.find(FoldIdentifier(name));
-  return it == user_by_key_.end() ? nullptr : &users_[it->second];
+  auto it = records_->user_by_key.find(FoldIdentifier(name));
+  return it == records_->user_by_key.end() ? nullptr : &records_->users[it->second];
 }
 const UserRecord* Snapshot::FindUserByIdentity(const ProviderIdentity& identity) const {
-  auto it = user_by_identity_.find(identity);
-  return it == user_by_identity_.end() ? nullptr : &users_[it->second];
+  auto it = records_->user_by_identity.find(identity);
+  return it == records_->user_by_identity.end() ? nullptr : &records_->users[it->second];
 }
 
 const UserRecord* Snapshot::FindUserById(const std::string& id) const {
-  auto it = user_by_id_.find(id);
-  return it == user_by_id_.end() ? nullptr : &users_[it->second];
+  auto it = records_->user_by_id.find(id);
+  return it == records_->user_by_id.end() ? nullptr : &records_->users[it->second];
 }
 const RoleRecord* Snapshot::FindRoleByName(const std::string& name) const {
-  auto it = role_by_key_.find(FoldIdentifier(name));
-  return it == role_by_key_.end() ? nullptr : &roles_[it->second];
+  auto it = records_->role_by_key.find(FoldIdentifier(name));
+  return it == records_->role_by_key.end() ? nullptr : &records_->roles[it->second];
 }
 const RoleRecord* Snapshot::FindRoleById(const std::string& id) const {
-  auto it = role_by_id_.find(id);
-  return it == role_by_id_.end() ? nullptr : &roles_[it->second];
+  auto it = records_->role_by_id.find(id);
+  return it == records_->role_by_id.end() ? nullptr : &records_->roles[it->second];
 }
 
 std::set<std::string> Snapshot::RoleClosure(const std::string& role_id) const {
@@ -152,7 +148,7 @@ std::set<std::string> Snapshot::RoleClosure(const std::string& role_id) const {
   while (!queue.empty()) {
     const std::string current = queue.front();
     queue.pop_front();
-    for (const auto& m : memberships_) {
+    for (const auto& m : records_->memberships) {
       if (m.member_kind == PrincipalKind::kRole && m.member_id == current &&
           seen.insert(m.role_id).second) {
         queue.push_back(m.role_id);
@@ -168,7 +164,7 @@ std::set<std::string> Snapshot::EffectiveRoleIds(const std::string& user_id) con
   const RoleRecord* tenant_public =
       tenant.empty() ? nullptr : TenantRole(tenant, kTenantPublicSuffix);
   std::set<std::string> roles = RoleClosure(tenant_public ? tenant_public->id : kPublicRoleId);
-  for (const auto& m : memberships_) {
+  for (const auto& m : records_->memberships) {
     if (m.member_kind == PrincipalKind::kUser && m.member_id == user_id) {
       for (const auto& r : RoleClosure(m.role_id)) roles.insert(r);
     }
@@ -187,31 +183,241 @@ std::shared_ptr<const Snapshot> Snapshot::WithOwner(int64_t version, const Objec
                                                     const OwnerRecord* owner) const {
   const std::string key = OwnerKey(type, object);
   std::vector<OwnerRecord> owners;
-  owners.reserve(owners_.size() + 1);
-  for (const auto& o : owners_) {
+  owners.reserve(names_->owners.size() + 1);
+  for (const auto& o : names_->owners) {
     if (OwnerKey(o.type, o.object) != key) owners.push_back(o);
   }
   if (owner) owners.push_back(*owner);
-  return std::make_shared<const Snapshot>(version, users_, roles_, memberships_, grants_, std::move(owners),
-                                          system_privileges_, row_policies_, masking_policies_, mask_bindings_,
-                                          tenants_, principal_tenants_, catalog_tenants_, group_mappings_,
-                                          scoped_tokens_, system_admins_, password_resets_);
+  auto next = WithVersion(version);
+  next->SetOwners(std::move(owners));
+  return next;
+}
+
+std::shared_ptr<Snapshot> Snapshot::WithVersion(int64_t version) const {
+  auto next = std::make_shared<Snapshot>(*this);
+  next->version_ = version;
+  return next;
+}
+
+void Snapshot::SetOwners(std::vector<OwnerRecord> owners) {
+  auto names = std::make_shared<Names>();
+  names->owners = std::move(owners);
+  names->index.reserve(names->owners.size());
+  for (size_t i = 0; i < names->owners.size(); ++i) {
+    const auto& owner = names->owners[i];
+    names->index.emplace(OwnerKey(owner.type, owner.object), i);
+  }
+  names_ = std::move(names);
+}
+
+void Snapshot::ReuseNames(const Snapshot& base) {
+  names_ = base.names_;
+  holders_ = base.holders_;
+}
+
+std::shared_ptr<const Snapshot> Snapshot::WithServerState(std::shared_ptr<const ServerState> state) const {
+  auto next = WithVersion(version_);
+  next->SetServerState(std::move(state));
+  return next;
+}
+
+std::shared_ptr<const Snapshot> Snapshot::WithConflicts(std::shared_ptr<const std::set<std::string>> conflicts) const {
+  auto next = WithVersion(version_);
+  next->SetConflicts(std::move(conflicts));
+  return next;
+}
+
+std::string CatalogConflictKey(const std::string& catalog) { return "\x1d" "catalog\x1d" + FoldIdentifier(catalog); }
+
+bool HolderPersists(const std::string& holder) {
+  return holder.rfind("db:", 0) == 0 || holder.rfind("dbx:", 0) == 0;
+}
+
+bool Snapshot::SharedMode() const {
+  const ServerState* state = server_state_.get();
+  if (state == nullptr || !state->shared_store) return false;
+  if (state->cluster_mode || state->identity_lost) return true;
+  for (const auto& [server, beat] : state->servers) {
+    if (server == local_holder_ && beat.instance == state->local_instance) continue;
+    if (beat.seen_ms > 0 && beat.seen_ms > state->loaded_at_ms - kHolderLeaseMs) return true;
+  }
+  return false;
+}
+
+const std::set<std::string>* Snapshot::HoldersOf(ObjectType type, const ObjectPath& object) const {
+  const auto it = holders_->find(OwnerKey(type, object));
+  return it == holders_->end() ? nullptr : &it->second.servers;
+}
+
+bool Snapshot::HolderLive(const std::string& server) const {
+  if (server == local_holder_ || server == kHoldersUnknown || HolderPersists(server)) return true;
+  if (server_state_ == nullptr) return true;
+  const auto it = server_state_->servers.find(server);
+  return it == server_state_->servers.end() || it->second.seen_ms > 0;
+}
+
+bool Snapshot::HolderRunning(const std::string& server) const {
+  if (server == local_holder_) return true;
+  if (server_state_ == nullptr) return false;
+  const auto it = server_state_->servers.find(server);
+  return it != server_state_->servers.end() && it->second.seen_ms > server_state_->loaded_at_ms - kHolderLeaseMs;
+}
+
+namespace {
+std::string AttachmentScope(const std::string& catalog) {
+  auto name = FoldIdentifier(catalog);
+  constexpr std::string_view prefix = "__ducklake_metadata_";
+  return name.starts_with(prefix) ? name.substr(prefix.size()) : name;
+}
+}
+
+// Enter before taking the DuckDB client-context lock. Once the bound alias has
+// been registered, inspections of other catalogs can proceed while the change runs.
+void PendingAttachments::BeginPlanning() {
+  std::unique_lock lock(mutex_);
+  ++planning_;
+  changed_.wait(lock, [&] { return inspecting_ == 0; });
+}
+
+void PendingAttachments::EndPlanning() {
+  std::lock_guard lock(mutex_);
+  --planning_;
+  changed_.notify_all();
+}
+
+PendingAttachments::Inspection PendingAttachments::Inspect(const std::string& catalog, uint64_t token, InspectionKind kind) {
+  std::unique_lock lock(mutex_);
+  changed_.wait(lock, [&] { return planning_ == 0; });
+  if (!EligibleLocked(AttachmentScope(catalog), token)) return Inspection(nullptr);
+  if (kind == InspectionKind::kContents && !MayListLocked(catalog, token)) return Inspection(nullptr);
+  ++inspecting_;
+  return Inspection(this);
+}
+
+PendingAttachments::Inspection::~Inspection() {
+  if (!owner_) return;
+  std::lock_guard lock(owner_->mutex_);
+  --owner_->inspecting_;
+  owner_->changed_.notify_all();
+}
+
+void PendingAttachments::NoteMetadata(const std::string& catalog, const std::string& metadata) {
+  std::lock_guard lock(mutex_);
+  const auto name = AttachmentScope(catalog);
+  if (metadata.empty()) metadata_.erase(name);
+  else metadata_[name] = AttachmentScope(metadata);
+}
+
+uint64_t PendingAttachments::Begin(const std::string& catalog, const std::string& metadata) {
+  std::lock_guard lock(mutex_);
+  const auto token = ++next_token_;
+  const auto name = AttachmentScope(catalog);
+  auto& scopes = scopes_[token];
+  scopes.insert(name);
+  if (!metadata.empty()) scopes.insert(AttachmentScope(metadata));
+  if (const auto old = metadata_.find(name); old != metadata_.end()) scopes.insert(old->second);
+  // Also protect a dependency installed earlier in this or another open transaction.
+  if (const auto earlier = aliases_.find(name); earlier != aliases_.end()) {
+    for (const auto& [id, source] : earlier->second) {
+      if (!source.primary) continue;  // a direct metadata change does not detach the lake
+      const auto& other = scopes_.at(id);
+      scopes.insert(other.begin(), other.end());
+    }
+  }
+  for (const auto& scope : scopes) aliases_[scope][token].primary = scope == name;
+  active_.store(true);
+  return token;
+}
+
+void PendingAttachments::Classified(uint64_t token, const std::string& catalog, std::optional<std::string> holder) {
+  std::lock_guard lock(mutex_);
+  if (AttachmentScope(catalog) == FoldIdentifier(catalog)) {
+    auto& source = aliases_.at(AttachmentScope(catalog)).at(token);
+    source.identified = true;
+    source.holder = std::move(holder);
+  }
+}
+
+void PendingAttachments::End(uint64_t token) {
+  std::lock_guard lock(mutex_);
+  const auto scopes = scopes_.find(token);
+  if (scopes == scopes_.end()) return;
+  for (const auto& name : scopes->second) {
+    const auto at = aliases_.find(name);
+    at->second.erase(token);
+    if (at->second.empty()) aliases_.erase(at);
+  }
+  scopes_.erase(scopes);
+  active_.store(!aliases_.empty());
+}
+
+bool PendingAttachments::Conflicts(const Snapshot& snapshot, ObjectType type, const ObjectPath& object) const {
+  std::lock_guard lock(mutex_);
+  const auto name = AttachmentScope(object.catalog);
+  const auto at = aliases_.find(name);
+  if (const auto meta = metadata_.find(name); meta != metadata_.end()) {
+    if (const auto active = aliases_.find(meta->second); active != aliases_.end()) {
+      for (const auto& [id, _] : active->second) {
+        if (at == aliases_.end() || !at->second.contains(id)) return true;
+      }
+    }
+  }
+  if (at == aliases_.end()) return false;
+  for (const auto& [token, source] : at->second) {
+    if (source.primary) {
+      for (const auto& scope : scopes_.at(token)) {
+        if (scope != name && !EligibleLocked(scope, token)) return true;
+      }
+    }
+    if (!source.identified) return true;  // the newly visible catalog has yet to be identified
+    const auto& holder = source.holder;
+    if (!holder) continue;
+    const auto* owner = snapshot.FindOwner(object);
+    const auto* holders = snapshot.HoldersOf(type, object);
+    if (owner && owner->owner_kind != OwnerKind::kSystem && holders && !holders->count(kHoldersUnknown) &&
+        !holders->count(holder->empty() ? snapshot.local_holder() : *holder)) return true;
+  }
+  return false;
+}
+
+bool PendingAttachments::MayList(const std::string& catalog, uint64_t committing_token) const {
+  std::lock_guard lock(mutex_);
+  return MayListLocked(catalog, committing_token);
+}
+
+bool PendingAttachments::EligibleLocked(const std::string& scope, uint64_t token) const {
+  const auto it = aliases_.find(scope);
+  return it == aliases_.end() || (it->second.size() == 1 && it->second.contains(token));
+}
+
+bool PendingAttachments::MayListLocked(const std::string& catalog, uint64_t token) const {
+  const auto name = AttachmentScope(catalog);
+  if (!EligibleLocked(name, token)) return false;
+  if (const auto meta = metadata_.find(name); meta != metadata_.end() && !EligibleLocked(meta->second, token)) return false;
+  // A pending lake's new dependency has not yet become the committed one.
+  if (const auto scopes = scopes_.find(token); scopes != scopes_.end() && scopes->second.contains(name)) {
+    for (const auto& scope : scopes->second) if (!EligibleLocked(scope, token)) return false;
+  }
+  return true;
+}
+
+bool Snapshot::ConflictHere(ObjectType type, const ObjectPath& object) const {
+  // A server alone on its store applies every record, as before holders existed.
+  const bool pending = pending_ && pending_->active();
+  if ((!pending && (!conflicts_ || conflicts_->empty())) || !SharedMode()) return false;
+  if (pending && pending_->Conflicts(*this, type, object)) return true;
+  if (conflicts_ == nullptr || conflicts_->empty()) return false;
+  return conflicts_->count(OwnerKey(type, object)) > 0 || conflicts_->count(CatalogConflictKey(object.catalog)) > 0;
 }
 
 const OwnerRecord* Snapshot::FindOwner(const ObjectPath& object) const {
-  const std::string key = ObjectKey(object);
-  for (const auto& owner : owners_) {
-    if (OwnerKey(owner.type, owner.object) == key) return &owner;
-  }
-  return nullptr;
+  const auto it = names_->index.find(ObjectKey(object));
+  return it == names_->index.end() ? nullptr : &names_->owners[it->second];
 }
 
 const OwnerRecord* Snapshot::FindTriggerOwner(const ObjectPath& object) const {
-  const std::string key = OwnerKey(ObjectType::kTrigger, object);
-  for (const auto& owner : owners_) {
-    if (OwnerKey(owner.type, owner.object) == key) return &owner;
-  }
-  return nullptr;
+  const auto it = names_->index.find(OwnerKey(ObjectType::kTrigger, object));
+  return it == names_->index.end() ? nullptr : &names_->owners[it->second];
 }
 
 std::set<std::string> Snapshot::RolesOf(const Principal& principal) const {
@@ -259,14 +465,14 @@ const PasswordResetRecord* Snapshot::PasswordMustChange(const std::string& user_
   const UserRecord* user = FindUserById(user_id);
   if (!user || !user->password_hash) return nullptr;
   const std::string fingerprint = PasswordFingerprint(user->password_hash);
-  for (const auto& r : password_resets_) {
+  for (const auto& r : records_->password_resets) {
     if (r.user_id == user_id && r.password_fingerprint == fingerprint) return &r;
   }
   return nullptr;
 }
 
 const ScopedTokenRecord* Snapshot::FindScopedToken(const std::string& id) const {
-  for (const auto& t : scoped_tokens_) {
+  for (const auto& t : records_->scoped_tokens) {
     if (t.id == id) return &t;
   }
   return nullptr;
@@ -309,7 +515,7 @@ std::set<std::string> Snapshot::AdministratorGrantedClosure(const std::string& r
   while (!queue.empty()) {
     const std::string current = queue.front();
     queue.pop_front();
-    for (const auto& m : memberships_) {
+    for (const auto& m : records_->memberships) {
       if (m.member_kind == PrincipalKind::kRole && m.member_id == current && m.granted_by.empty() &&
           seen.insert(m.role_id).second) {
         queue.push_back(m.role_id);
@@ -335,7 +541,7 @@ std::set<std::string> Snapshot::AdministratorGrantedRolesOf(const Principal& pri
   // A tenant's user stays inside its tenant, whatever the store says.
   if (!TenantOf(PrincipalKind::kUser, user->id).empty()) return {};
   std::set<std::string> roles = AdministratorGrantedRolesOfStoredUser(user->id);
-  for (const auto& m : group_mappings_) {
+  for (const auto& m : records_->group_mappings) {
     if (!m.issuer.empty() && m.issuer != principal.idp_issuer) continue;
     if (std::find(principal.idp_groups.begin(), principal.idp_groups.end(), m.group) == principal.idp_groups.end()) {
       continue;
@@ -350,7 +556,7 @@ std::set<std::string> Snapshot::AdministratorGrantedRolesOfStoredUser(const std:
   // The store's memberships alone (no sign-in's groups), enabled or not.
   if (!TenantOf(PrincipalKind::kUser, user_id).empty()) return {};
   std::set<std::string> roles;
-  for (const auto& m : memberships_) {
+  for (const auto& m : records_->memberships) {
     if (m.member_kind == PrincipalKind::kUser && m.member_id == user_id && m.granted_by.empty()) {
       for (const auto& r : AdministratorGrantedClosure(m.role_id)) roles.insert(r);
     }
@@ -381,27 +587,28 @@ std::set<std::string> Snapshot::AccountPrivilegeRoles(const Principal& principal
 
 bool Snapshot::RoleCarriesAccountPrivilege(const std::string& role_id) const {
   const auto closure = RoleClosure(role_id);
-  return std::any_of(system_privileges_.begin(), system_privileges_.end(), [&](const SystemPrivilegeRecord& r) {
-    return IsAccountPrivilege(r.privilege) && closure.count(r.role_id) > 0;
-  });
+  return std::any_of(
+      records_->system_privileges.begin(), records_->system_privileges.end(),
+      [&](const SystemPrivilegeRecord& r) { return IsAccountPrivilege(r.privilege) && closure.count(r.role_id) > 0; });
 }
 
 bool Snapshot::RoleCarriesPolicyExemption(const std::string& role_id) const {
   const auto closure = RoleClosure(role_id);
-  return std::any_of(system_privileges_.begin(), system_privileges_.end(), [&](const SystemPrivilegeRecord& r) {
-    return IsPolicyExemption(r.privilege) && closure.count(r.role_id) > 0;
-  });
+  return std::any_of(
+      records_->system_privileges.begin(), records_->system_privileges.end(),
+      [&](const SystemPrivilegeRecord& r) { return IsPolicyExemption(r.privilege) && closure.count(r.role_id) > 0; });
 }
 
 std::vector<std::string> Snapshot::SystemAdminSources(const Principal& principal) const {
   std::vector<std::string> sources;
-  if (system_admins_.empty() || principal.superuser || principal.is_role() || principal.user_id.empty()) return sources;
+  if (records_->system_admins.empty() || principal.superuser || principal.is_role() || principal.user_id.empty())
+    return sources;
   const UserRecord* user = FindUserById(principal.user_id);
   if (!user || !user->enabled) return sources;
   // A tenant's user stays inside its tenant, whatever the store says.
   if (!TenantOf(PrincipalKind::kUser, user->id).empty()) return sources;
   const std::set<std::string> roles = AdministratorGrantedRolesOf(principal);
-  for (const auto& record : system_admins_) {
+  for (const auto& record : records_->system_admins) {
     if (record.kind == PrincipalKind::kUser ? record.principal_id == user->id : roles.count(record.principal_id) > 0) {
       sources.push_back(record.kind == PrincipalKind::kUser ? std::string() : record.principal_id);
     }
@@ -410,19 +617,20 @@ std::vector<std::string> Snapshot::SystemAdminSources(const Principal& principal
 }
 
 bool Snapshot::RoleCarriesSystemAdmin(const std::string& role_id) const {
-  if (system_admins_.empty()) return false;
+  if (records_->system_admins.empty()) return false;
   const auto closure = RoleClosure(role_id);
-  return std::any_of(system_admins_.begin(), system_admins_.end(), [&](const SystemAdminRecord& record) {
-    return record.kind == PrincipalKind::kRole && closure.count(record.principal_id) > 0;
-  });
+  return std::any_of(records_->system_admins.begin(), records_->system_admins.end(),
+                     [&](const SystemAdminRecord& record) {
+                       return record.kind == PrincipalKind::kRole && closure.count(record.principal_id) > 0;
+                     });
 }
 
 bool Snapshot::UserCarriesSystemAdmin(const std::string& user_id) const {
-  if (system_admins_.empty()) return false;
-  for (const auto& record : system_admins_) {
+  if (records_->system_admins.empty()) return false;
+  for (const auto& record : records_->system_admins) {
     if (record.kind == PrincipalKind::kUser && record.principal_id == user_id) return true;
   }
-  for (const auto& m : memberships_) {
+  for (const auto& m : records_->memberships) {
     if (m.member_kind == PrincipalKind::kUser && m.member_id == user_id && RoleCarriesSystemAdmin(m.role_id)) return true;
   }
   return false;
@@ -430,9 +638,9 @@ bool Snapshot::UserCarriesSystemAdmin(const std::string& user_id) const {
 
 std::set<std::string> Snapshot::HeldRoleIds(const Principal& principal) const {
   auto roles = EffectiveRoleIds(principal.user_id);
-  if (principal.idp_groups.empty() || group_mappings_.empty()) return roles;
+  if (principal.idp_groups.empty() || records_->group_mappings.empty()) return roles;
   const std::string tenant = TenantOf(PrincipalKind::kUser, principal.user_id);
-  for (const auto& m : group_mappings_) {
+  for (const auto& m : records_->group_mappings) {
     if (!m.issuer.empty() && m.issuer != principal.idp_issuer) continue;
     if (std::find(principal.idp_groups.begin(), principal.idp_groups.end(), m.group) ==
         principal.idp_groups.end()) {
@@ -470,10 +678,14 @@ bool Snapshot::GrantCovers(const ObjectGrantRecord& grant, const AccessRequest& 
     case GrantScope::kCatalog:
       return true;
     case GrantScope::kSchema:
-      return PathHasPrefix(request.object.schema_path, grant.target.schema_path);
+      // Another server's schema of that name (ConflictHere): its grants aren't this one's.
+      return PathHasPrefix(request.object.schema_path, grant.target.schema_path) &&
+             !ConflictHere(ObjectType::kSchema, grant.target);
     case GrantScope::kObject:
       return PathEquals(request.object.schema_path, grant.target.schema_path) &&
-             IdentifiersEqual(request.object.object_name, grant.target.object_name);
+             IdentifiersEqual(request.object.object_name, grant.target.object_name) &&
+             !ConflictHere(request.type == ObjectType::kTrigger ? ObjectType::kTrigger : ObjectType::kTable,
+                                grant.target);
   }
   return false;
 }
@@ -595,7 +807,12 @@ AccessDecision Snapshot::Check(const Principal& principal, const AccessRequest& 
   if (request.type != ObjectType::kSequence) {
     const OwnerRecord* owner =
         request.type == ObjectType::kTrigger ? FindTriggerOwner(request.object) : FindOwner(request.object);
-    if (owner && IsOwner(principal, *owner)) return {true, "owner", "owner"};
+    // Records of a name held on record only by other servers are their object's, not this
+    // server's object of that name (Snapshot::holders): they grant nothing here.
+    if (owner && IsOwner(principal, *owner) && !request.not_by_object_owner &&
+        !ConflictHere(owner->type, owner->object)) {
+      return {true, "owner", "owner"};
+    }
   }
   // The owner of a schema may create objects in it and drop them, as in Postgres. A
   // child schema (DuckDB 2.0's nested schemas) is an object of its parent: the parent's
@@ -610,7 +827,8 @@ AccessDecision Snapshot::Check(const Principal& principal, const AccessRequest& 
       schema.object_name.clear();
       if (request.type != ObjectType::kSchema && !schema.schema_path.empty()) {
         if (const OwnerRecord* owner = FindOwner(schema)) {
-          if (owner->type == ObjectType::kSchema && IsOwner(principal, *owner)) {
+          if (owner->type == ObjectType::kSchema && IsOwner(principal, *owner) &&
+              !ConflictHere(ObjectType::kSchema, schema)) {
             return {true, "owner of the schema", "owner"};
           }
         }
@@ -624,7 +842,8 @@ AccessDecision Snapshot::Check(const Principal& principal, const AccessRequest& 
         parent.object_name.clear();
         parent.schema_path.pop_back();
         if (const OwnerRecord* owner = FindOwner(parent)) {
-          if (owner->type == ObjectType::kSchema && IsOwner(principal, *owner)) {
+          if (owner->type == ObjectType::kSchema && IsOwner(principal, *owner) &&
+              !ConflictHere(ObjectType::kSchema, parent)) {
             return {true, "owner of the parent schema", "owner"};
           }
         }
@@ -639,8 +858,8 @@ AccessDecision Snapshot::Check(const Principal& principal, const AccessRequest& 
   bool all_columns = false;
   std::string satisfying_role;
   for (const auto& role_id : roles) {
-    auto it = grants_by_role_.find(role_id);
-    if (it == grants_by_role_.end()) continue;
+    auto it = records_->grants_by_role.find(role_id);
+    if (it == records_->grants_by_role.end()) continue;
     for (const ObjectGrantRecord* grant : it->second) {
       if (!GrantCovers(*grant, request)) continue;
       const RoleRecord* role = FindRoleById(role_id);
@@ -693,8 +912,8 @@ std::optional<std::vector<PathArgument>> Snapshot::TableFunctionPathArguments(co
   bool granted = false;
   std::vector<PathArgument> arguments;
   for (const auto& role_id : RolesOf(principal)) {
-    auto it = grants_by_role_.find(role_id);
-    if (it == grants_by_role_.end()) continue;
+    auto it = records_->grants_by_role.find(role_id);
+    if (it == records_->grants_by_role.end()) continue;
     for (const ObjectGrantRecord* grant : it->second) {
       if (grant->privilege != Privilege::kExecute || !grant->target.IsTableFunction() ||
           !IdentifiersEqual(grant->target.object_name, name)) {
@@ -764,8 +983,8 @@ bool Snapshot::SchemaListed(const Principal& principal, const ObjectPath& schema
     return false;
   };
   for (const auto& role_id : roles) {
-    auto it = grants_by_role_.find(role_id);
-    if (it == grants_by_role_.end()) continue;
+    auto it = records_->grants_by_role.find(role_id);
+    if (it == records_->grants_by_role.end()) continue;
     for (const ObjectGrantRecord* grant : it->second) {
       // A scoped token narrows grants to its privileges (ALL: any of them).
       if (principal.scope && grant->privilege != Privilege::kAll &&
@@ -776,7 +995,7 @@ bool Snapshot::SchemaListed(const Principal& principal, const ObjectPath& schema
       if (related(grant->target, grant->scope)) return true;
     }
   }
-  for (const auto& owner : owners_) {
+  for (const auto& owner : names_->owners) {
     if (IdentifiersEqual(owner.object.catalog, schema.catalog) &&
         PathHasPrefix(owner.object.schema_path, schema.schema_path) && IsOwner(principal, owner)) {
       return true;
@@ -789,8 +1008,8 @@ std::set<std::string> Snapshot::RightsOf(const Principal& principal) const {
   std::set<std::string> rights;
   for (const auto& role_id : RolesOf(principal)) {
     rights.insert("role\x1f" + role_id);
-    auto it = grants_by_role_.find(role_id);
-    if (it == grants_by_role_.end()) continue;
+    auto it = records_->grants_by_role.find(role_id);
+    if (it == records_->grants_by_role.end()) continue;
     for (const ObjectGrantRecord* g : it->second) {
       std::vector<std::string> columns;
       for (const auto& c : g->columns) columns.push_back(FoldIdentifier(c));
@@ -805,7 +1024,7 @@ std::set<std::string> Snapshot::RightsOf(const Principal& principal) const {
       }
     }
   }
-  for (const auto& o : owners_) {
+  for (const auto& o : names_->owners) {
     if (IsOwner(principal, o)) rights.insert("owner\x1f" + ObjectKey(o.object));
   }
   for (auto p : AllSystemPrivileges()) {
@@ -866,7 +1085,7 @@ bool Snapshot::LostRightsSince(const Snapshot& before, const Principal& principa
     if (after.count(right)) continue;
     if (right.rfind(kOwnerPrefix, 0) == 0) {
       const std::string key = right.substr(kOwnerPrefix.size());
-      if (std::none_of(owners_.begin(), owners_.end(),
+      if (std::none_of(names_->owners.begin(), names_->owners.end(),
                        [&](const OwnerRecord& o) { return ObjectKey(o.object) == key; })) {
         continue;  // dropped: nothing left to protect
       }
@@ -889,18 +1108,18 @@ bool Snapshot::HasSystemPrivilege(const Principal& principal, SystemPrivilege pr
   const auto roles = IsAccountPrivilege(privilege)  ? AccountPrivilegeRoles(principal)
                      : IsPolicyExemption(privilege) ? AdministratorGrantedActingRoles(principal)
                                                     : RolesOf(principal);
-  for (const auto& r : system_privileges_) {
+  for (const auto& r : records_->system_privileges) {
     if (r.privilege == privilege && r.location.empty() && roles.count(r.role_id)) return true;
   }
   return false;
 }
 
 bool Snapshot::AnyTriggerOwnerExempt() const {
-  if (std::none_of(system_privileges_.begin(), system_privileges_.end(),
+  if (std::none_of(records_->system_privileges.begin(), records_->system_privileges.end(),
                    [](const SystemPrivilegeRecord& r) { return IsPolicyExemption(r.privilege); })) {
     return false;
   }
-  for (const auto& o : owners_) {
+  for (const auto& o : names_->owners) {
     if (o.type != ObjectType::kTrigger) continue;
     Principal owner;
     if (o.owner_kind == OwnerKind::kUser) {
@@ -930,7 +1149,7 @@ bool Snapshot::ExemptFromPolicies(const Principal& principal, SystemPrivilege ex
   // not answer, the policies apply.
   if (principal.policy_exemptions_unverified) return false;
   // Asked before every statement of every store user: most stores grant none.
-  if (std::none_of(system_privileges_.begin(), system_privileges_.end(),
+  if (std::none_of(records_->system_privileges.begin(), records_->system_privileges.end(),
                    [&](const SystemPrivilegeRecord& r) { return r.privilege == exemption; })) {
     return false;
   }
@@ -949,7 +1168,7 @@ bool Snapshot::HasStorageAccess(const Principal& principal, SystemPrivilege priv
   const auto storage = StorageOf(privilege);
   if (!storage || storage->first != path.kind) return false;
   const auto roles = RolesOf(principal);
-  for (const auto& r : system_privileges_) {
+  for (const auto& r : records_->system_privileges) {
     if (r.privilege != privilege || !roles.count(r.role_id)) continue;
     if (r.location.empty() || LocationCovers(path.kind, r.location, path, context)) return true;
   }
@@ -962,7 +1181,7 @@ std::optional<std::vector<std::string>> Snapshot::StorageLocationsOf(const Princ
   std::vector<std::string> locations;
   if (principal.catalog_rules || principal.token_holds_no_system_privilege()) return locations;
   const auto roles = RolesOf(principal);
-  for (const auto& r : system_privileges_) {
+  for (const auto& r : records_->system_privileges) {
     if (r.privilege != privilege || !roles.count(r.role_id)) continue;
     if (r.location.empty()) return std::nullopt;
     locations.push_back(r.location);
@@ -979,7 +1198,7 @@ bool Snapshot::CanGrantSystemPrivilege(const Principal& principal, SystemPrivile
   // A session that uses no system privilege grants none either.
   if (principal.token_holds_no_system_privilege()) return false;
   const auto roles = RolesOf(principal);
-  for (const auto& r : system_privileges_) {
+  for (const auto& r : records_->system_privileges) {
     if (r.privilege == privilege && r.admin_option && roles.count(r.role_id) &&
         LocationWithin(r.location, location)) {
       return true;
@@ -989,14 +1208,14 @@ bool Snapshot::CanGrantSystemPrivilege(const Principal& principal, SystemPrivile
 }
 
 const MaskingPolicyRecord* Snapshot::FindMaskingPolicyByName(const std::string& name) const {
-  for (const auto& m : masking_policies_) {
+  for (const auto& m : records_->masking_policies) {
     if (IdentifiersEqual(m.name, name)) return &m;
   }
   return nullptr;
 }
 
 const MaskingPolicyRecord* Snapshot::FindMaskingPolicyById(const std::string& id) const {
-  for (const auto& m : masking_policies_) {
+  for (const auto& m : records_->masking_policies) {
     if (m.id == id) return &m;
   }
   return nullptr;
@@ -1005,7 +1224,7 @@ const MaskingPolicyRecord* Snapshot::FindMaskingPolicyById(const std::string& id
 std::vector<const RowPolicyRecord*> Snapshot::RowPoliciesOn(const ObjectPath& table) const {
   std::vector<const RowPolicyRecord*> found;
   const std::string key = ObjectKey(table);
-  for (const auto& p : row_policies_) {
+  for (const auto& p : records_->row_policies) {
     if (ObjectKey(p.table) == key) found.push_back(&p);
   }
   return found;
@@ -1028,7 +1247,7 @@ std::vector<std::pair<std::string, const MaskingPolicyRecord*>> Snapshot::Applic
   std::vector<std::pair<std::string, const MaskingPolicyRecord*>> found;
   const std::string key = ObjectKey(table);
   const auto roles = RolesOf(principal);
-  for (const auto& b : mask_bindings_) {
+  for (const auto& b : records_->mask_bindings) {
     if (ObjectKey(b.table) != key) continue;
     bool exempt = false;
     for (const auto& r : b.exempt_role_ids) exempt = exempt || roles.count(r) > 0;
@@ -1040,21 +1259,21 @@ std::vector<std::pair<std::string, const MaskingPolicyRecord*>> Snapshot::Applic
 }
 
 const TenantRecord* Snapshot::FindTenantByName(const std::string& name) const {
-  for (const auto& t : tenants_) {
+  for (const auto& t : records_->tenants) {
     if (IdentifiersEqual(t.name, name)) return &t;
   }
   return nullptr;
 }
 
 const TenantRecord* Snapshot::FindTenantById(const std::string& id) const {
-  for (const auto& t : tenants_) {
+  for (const auto& t : records_->tenants) {
     if (t.id == id) return &t;
   }
   return nullptr;
 }
 
 std::string Snapshot::TenantOf(PrincipalKind kind, const std::string& id) const {
-  for (const auto& p : principal_tenants_) {
+  for (const auto& p : records_->principal_tenants) {
     if (p.kind == kind && p.principal_id == id) return p.tenant_id;
   }
   return "";
@@ -1067,7 +1286,7 @@ std::string Snapshot::TenantOfPrincipal(const Principal& principal) const {
 }
 
 std::string Snapshot::TenantOfCatalog(const std::string& catalog) const {
-  for (const auto& c : catalog_tenants_) {
+  for (const auto& c : records_->catalog_tenants) {
     if (IdentifiersEqual(c.catalog, catalog)) return c.tenant_id;
   }
   return "";
@@ -1075,7 +1294,7 @@ std::string Snapshot::TenantOfCatalog(const std::string& catalog) const {
 
 std::set<std::string> Snapshot::TenantCatalogs(const std::string& tenant_id) const {
   std::set<std::string> catalogs;
-  for (const auto& c : catalog_tenants_) {
+  for (const auto& c : records_->catalog_tenants) {
     if (c.tenant_id == tenant_id) catalogs.insert(FoldIdentifier(c.catalog));
   }
   return catalogs;
@@ -1172,8 +1391,10 @@ bool Snapshot::CanGrant(const Principal& principal, GrantScope scope, const Obje
     if (const OwnerRecord* owner = FindOwner(OwnedTarget(scope, target))) {
       if (IsOwner(principal, *owner)) return true;
     }
-    // The owner of the schema an object is in may grant on the object too.
-    if (scope == GrantScope::kObject) {
+    // The owner of the schema an object is in may grant on the object too, unless another
+    // principal owns the object (as in PostgreSQL: a schema's owner may drop what is in it,
+    // never hand out rights to another's object).
+    if (scope == GrantScope::kObject && FindOwner(OwnedTarget(scope, target)) == nullptr) {
       ObjectPath schema = target;
       schema.object_name.clear();
       if (const OwnerRecord* owner = FindOwner(schema)) {
@@ -1182,8 +1403,8 @@ bool Snapshot::CanGrant(const Principal& principal, GrantScope scope, const Obje
     }
   }
   for (const auto& role_id : roles) {
-    auto it = grants_by_role_.find(role_id);
-    if (it == grants_by_role_.end()) continue;
+    auto it = records_->grants_by_role.find(role_id);
+    if (it == records_->grants_by_role.end()) continue;
     for (const ObjectGrantRecord* g : it->second) {
       if (HolderCovers(*g, scope, target, privilege, columns)) return true;
     }
@@ -1195,7 +1416,7 @@ bool Snapshot::CanAdminRole(const Principal& principal, const std::string& role_
   if (principal.superuser) return true;
   const auto roles = RolesOf(principal);
   if (roles.empty()) return false;
-  for (const auto& m : memberships_) {
+  for (const auto& m : records_->memberships) {
     if (m.role_id != role_id || !m.admin_option) continue;
     if (m.member_kind == PrincipalKind::kUser && !principal.is_role() &&
         m.member_id == principal.user_id) {
@@ -1209,20 +1430,20 @@ bool Snapshot::CanAdminRole(const Principal& principal, const std::string& role_
 Snapshot::Fallen Snapshot::FallenDelegations() const {
   // Start from what the administrator granted, and grow what stands until it
   // stops changing.
-  std::vector<bool> m_ok(memberships_.size()), g_ok(grants_.size()),
-      s_ok(system_privileges_.size());
-  for (size_t i = 0; i < memberships_.size(); ++i) m_ok[i] = memberships_[i].granted_by.empty();
-  for (size_t i = 0; i < grants_.size(); ++i) g_ok[i] = grants_[i].granted_by.empty();
-  for (size_t i = 0; i < system_privileges_.size(); ++i) {
-    s_ok[i] = system_privileges_[i].granted_by.empty();
+  std::vector<bool> m_ok(records_->memberships.size()), g_ok(records_->grants.size()),
+      s_ok(records_->system_privileges.size());
+  for (size_t i = 0; i < records_->memberships.size(); ++i) m_ok[i] = records_->memberships[i].granted_by.empty();
+  for (size_t i = 0; i < records_->grants.size(); ++i) g_ok[i] = records_->grants[i].granted_by.empty();
+  for (size_t i = 0; i < records_->system_privileges.size(); ++i) {
+    s_ok[i] = records_->system_privileges[i].granted_by.empty();
   }
 
   // A user's roles through standing memberships only.
   auto roles_of = [&](const std::string& user_id) {
     std::set<std::string> roles{kPublicRoleId};
     std::deque<std::string> queue{kPublicRoleId};
-    for (size_t i = 0; i < memberships_.size(); ++i) {
-      const auto& m = memberships_[i];
+    for (size_t i = 0; i < records_->memberships.size(); ++i) {
+      const auto& m = records_->memberships[i];
       if (m_ok[i] && m.member_kind == PrincipalKind::kUser && m.member_id == user_id &&
           roles.insert(m.role_id).second) {
         queue.push_back(m.role_id);
@@ -1231,8 +1452,8 @@ Snapshot::Fallen Snapshot::FallenDelegations() const {
     while (!queue.empty()) {
       const std::string current = queue.front();
       queue.pop_front();
-      for (size_t i = 0; i < memberships_.size(); ++i) {
-        const auto& m = memberships_[i];
+      for (size_t i = 0; i < records_->memberships.size(); ++i) {
+        const auto& m = records_->memberships[i];
         if (m_ok[i] && m.member_kind == PrincipalKind::kRole && m.member_id == current &&
             roles.insert(m.role_id).second) {
           queue.push_back(m.role_id);
@@ -1253,9 +1474,9 @@ Snapshot::Fallen Snapshot::FallenDelegations() const {
   bool changed = true;
   while (changed) {
     changed = false;
-    for (size_t i = 0; i < memberships_.size(); ++i) {
+    for (size_t i = 0; i < records_->memberships.size(); ++i) {
       if (m_ok[i]) continue;
-      const auto& m = memberships_[i];
+      const auto& m = records_->memberships[i];
       if (!FindUserById(m.granted_by)) continue;
       const auto roles = roles_of(m.granted_by);
       // A tenant admin administers its tenant's roles.
@@ -1267,8 +1488,8 @@ Snapshot::Fallen Snapshot::FallenDelegations() const {
           continue;
         }
       }
-      for (size_t j = 0; j < memberships_.size(); ++j) {
-        const auto& h = memberships_[j];
+      for (size_t j = 0; j < records_->memberships.size(); ++j) {
+        const auto& h = records_->memberships[j];
         if (!m_ok[j] || h.role_id != m.role_id || !h.admin_option) continue;
         if ((h.member_kind == PrincipalKind::kUser && h.member_id == m.granted_by) ||
             (h.member_kind == PrincipalKind::kRole && roles.count(h.member_id))) {
@@ -1277,9 +1498,9 @@ Snapshot::Fallen Snapshot::FallenDelegations() const {
         }
       }
     }
-    for (size_t i = 0; i < grants_.size(); ++i) {
+    for (size_t i = 0; i < records_->grants.size(); ++i) {
       if (g_ok[i]) continue;
-      const auto& g = grants_[i];
+      const auto& g = records_->grants[i];
       if (!FindUserById(g.granted_by)) continue;
       const auto roles = roles_of(g.granted_by);
       bool stands = false;
@@ -1291,20 +1512,20 @@ Snapshot::Fallen Snapshot::FallenDelegations() const {
           stands = owns(g.granted_by, roles, schema, true);
         }
       }
-      for (size_t j = 0; !stands && j < grants_.size(); ++j) {
-        stands = j != i && g_ok[j] && roles.count(grants_[j].role_id) &&
-                 HolderCovers(grants_[j], g.scope, g.target, g.privilege, g.columns);
+      for (size_t j = 0; !stands && j < records_->grants.size(); ++j) {
+        stands = j != i && g_ok[j] && roles.count(records_->grants[j].role_id) &&
+                 HolderCovers(records_->grants[j], g.scope, g.target, g.privilege, g.columns);
       }
       if (stands) g_ok[i] = changed = true;
     }
-    for (size_t i = 0; i < system_privileges_.size(); ++i) {
+    for (size_t i = 0; i < records_->system_privileges.size(); ++i) {
       if (s_ok[i]) continue;
-      const auto& r = system_privileges_[i];
+      const auto& r = records_->system_privileges[i];
       // An account privilege stands only as the administrator's grant.
       if (IsAccountPrivilege(r.privilege) || !FindUserById(r.granted_by)) continue;
       const auto roles = roles_of(r.granted_by);
-      for (size_t j = 0; j < system_privileges_.size(); ++j) {
-        const auto& h = system_privileges_[j];
+      for (size_t j = 0; j < records_->system_privileges.size(); ++j) {
+        const auto& h = records_->system_privileges[j];
         if (j != i && s_ok[j] && h.privilege == r.privilege && h.admin_option &&
             roles.count(h.role_id) && LocationWithin(h.location, r.location)) {
           s_ok[i] = changed = true;
@@ -1315,14 +1536,14 @@ Snapshot::Fallen Snapshot::FallenDelegations() const {
   }
 
   Fallen fallen;
-  for (size_t i = 0; i < memberships_.size(); ++i) {
-    if (!m_ok[i]) fallen.memberships.push_back(memberships_[i]);
+  for (size_t i = 0; i < records_->memberships.size(); ++i) {
+    if (!m_ok[i]) fallen.memberships.push_back(records_->memberships[i]);
   }
-  for (size_t i = 0; i < grants_.size(); ++i) {
-    if (!g_ok[i]) fallen.grant_ids.push_back(grants_[i].id);
+  for (size_t i = 0; i < records_->grants.size(); ++i) {
+    if (!g_ok[i]) fallen.grant_ids.push_back(records_->grants[i].id);
   }
-  for (size_t i = 0; i < system_privileges_.size(); ++i) {
-    if (!s_ok[i]) fallen.system_privileges.push_back(system_privileges_[i]);
+  for (size_t i = 0; i < records_->system_privileges.size(); ++i) {
+    if (!s_ok[i]) fallen.system_privileges.push_back(records_->system_privileges[i]);
   }
   return fallen;
 }

@@ -957,7 +957,12 @@ fn main() {
             }
         }
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen { .. } => reveal(app),
+        // AppKit restores the front window on Dock activation. Reveal the hidden
+        // dashboard only when there is no visible window for it to bring forward.
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => reveal(app),
         _ => (),
     });
 }

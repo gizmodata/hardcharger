@@ -296,6 +296,77 @@ def test_every_replica_asks_the_store(launcher, pg_store):
     assert rows(client=second.admin(), sql="SELECT count(*) AS n FROM hardcharger_sessions() WHERE system_admin") == [{"n": 0}]
 
 
+def test_remote_grants_and_revocations_read_only_changed_rows(launcher, pg_store):
+    uri = pg_store.new_database()
+    first = start_rbac_server(launcher=launcher, store_uri=uri)
+    admin = first.admin()
+    expect_allowed(client=admin, sql="CREATE USER alice")
+    second = start_rbac_server(launcher=launcher, store_uri=uri)
+    # Catch the first replica up with the names the second registered at startup.
+    expect_allowed(client=admin, sql="CREATE ROLE cache_reader")
+    alice = second.user(name="alice")
+    expect_blocked(client=alice, sql=ELEVATE, why=NOT_HELD)
+
+    # Both replicas have loaded the owner rows. A full snapshot read here would wait
+    # for this PostgreSQL transaction, including a reload performed by a background poll.
+    with psycopg.connect(conninfo=uri) as connection:
+        connection.execute(query="LOCK TABLE hardcharger_rbac.owners IN ACCESS EXCLUSIVE MODE")
+        expect_allowed(client=admin, sql="GRANT SYSTEM ADMIN TO alice")
+        expect_allowed(client=alice, sql=ELEVATE)
+        assert rows(client=alice, sql="SELECT HARDCHARGER_IS_SYSTEM_ADMIN() AS active") == [{"active": True}]
+        expect_allowed(client=admin, sql="REVOKE SYSTEM ADMIN FROM alice")
+        expect_blocked(client=alice, sql="SELECT 1", why=LOST)
+
+
+@pytest.mark.parametrize(argnames="journal", argvalues=["missing", "unknown"])
+def test_a_replica_reloads_when_it_cannot_replay_a_store_version(launcher, pg_store, journal):
+    uri = pg_store.new_database()
+    first = start_rbac_server(launcher=launcher, store_uri=uri)
+    admin = first.admin()
+    expect_allowed(client=admin, sql="CREATE USER alice")
+    expect_allowed(client=admin, sql="GRANT SYSTEM ADMIN TO alice")
+    second = start_rbac_server(launcher=launcher, store_uri=uri)
+    alice = second.user(name="alice")
+    expect_allowed(client=alice, sql=ELEVATE)
+
+    # A rolling upgrade can leave a version without a journal entry. A newer writer
+    # can also record change keys for a group this reader cannot interpret.
+    with psycopg.connect(conninfo=uri) as connection:
+        version = connection.execute(
+            query="UPDATE hardcharger_rbac.meta SET value = (value::bigint + 1)::varchar "
+                  "WHERE key = 'data_version' RETURNING value::bigint").fetchone()[0]
+        connection.execute(query="DELETE FROM hardcharger_rbac.system_admins WHERE principal_id = "
+                                 "(SELECT user_id FROM hardcharger_rbac.users WHERE name = 'alice')")
+        if journal == "unknown":
+            connection.execute(query="INSERT INTO hardcharger_rbac.snapshot_changes (version, changed_keys) "
+                                     "VALUES (%s, %s)", params=(version, '{"future_group":[]}'))
+
+    expect_blocked(client=alice, sql="SELECT 1", why=LOST)
+    expect_allowed(client=alice, sql="RESET ROLE")
+    expect_allowed(client=admin, sql="GRANT SYSTEM ADMIN TO alice")
+    expect_allowed(client=alice, sql=ELEVATE)
+
+
+@pytest.mark.parametrize(argnames="version", argvalues=["1", "unknown"])
+def test_an_unverifiable_store_version_cannot_confirm_an_elevation(launcher, pg_store, version):
+    uri = pg_store.new_database()
+    server = start_rbac_server(launcher=launcher, store_uri=uri)
+    admin = server.admin()
+    expect_allowed(client=admin, sql="CREATE USER alice")
+    expect_allowed(client=admin, sql="GRANT SYSTEM ADMIN TO alice")
+    alice = server.user(name="alice")
+    expect_allowed(client=alice, sql=ELEVATE)
+    with psycopg.connect(conninfo=uri, autocommit=True) as connection:
+        current = connection.execute(query="SELECT value FROM hardcharger_rbac.meta WHERE key = 'data_version'").fetchone()[0]
+        update = "UPDATE hardcharger_rbac.meta SET value = %s WHERE key = 'data_version'"
+        connection.execute(query=update, params=(version,))
+        try:
+            expect_blocked(client=alice, sql="SELECT 1", why="data version")
+        finally:
+            connection.execute(query=update, params=(current,))
+    assert rows(client=alice, sql="SELECT HARDCHARGER_IS_SYSTEM_ADMIN() AS active") == [{"active": True}]
+
+
 class Forwarder:
     """A TCP forwarder in front of the store, for one replica: closing it cuts that replica
     off from the store, and leaves the store and the other replica alone."""

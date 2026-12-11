@@ -12,6 +12,10 @@ was the separate hardcharger-ui repository (never released).
 
 ### Added
 
+- SQL Monitor shows the cluster a node is in: the nodes the server knows (state, alive, role,
+  fragments, threads, memory limit, versions, heartbeat), this node marked; what each statement
+  ran on (`2 nodes`, `this node`); and in a statement's details, its fragments by node. Only on a
+  server started as a cluster node (`hardcharger_monitor_info().cluster_node`).
 - The web UI for Hardcharger, a static single-page app (React 19, Vite, TypeScript) that the
   server serves at `/ui` on its own origin and that speaks Chargewire to it with
   `@gizmodata/chargewire` (vendored from gizmodata/chargewire-js at a pinned commit, with a

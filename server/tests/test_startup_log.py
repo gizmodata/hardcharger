@@ -205,7 +205,7 @@ def test_options_json_has_the_new_options():
 
 def spawn_at_a_terminal(args: list[str], env: dict[str, str]) -> tuple[pexpect.spawn, int]:
     port = free_port()
-    child = pexpect.spawn(command=str(BINARY), args=["--host", "127.0.0.1", "--port", str(port), *args],
+    child = pexpect.spawn(use_poll=True, command=str(BINARY), args=["--host", "127.0.0.1", "--port", str(port), *args],
                           env={**clean_environment(), "HARDCHARGER_ADMIN_PASSWORD": "pw", **env},
                           encoding="utf-8", dimensions=(40, 200), timeout=60)
     return child, port

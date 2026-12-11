@@ -15,6 +15,7 @@
 #include <boost/json.hpp>
 #include <duckdb.hpp>
 #include <duckdb/main/client_context_state.hpp>
+#include <duckdb/parser/parsed_data/create_info.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -43,6 +44,14 @@ std::optional<std::string> UngrantableTableFunction(const std::string& name_lowe
 // What a session that said SET ROLE SYSTEM ADMIN is told once its user no longer holds it.
 std::string SystemAdminLostMessage(const std::string& user_name);
 
+// Whether servers sharing an access-control store each hold their own copy of a catalog of
+// this type (DuckDB's catalog type name, any case), so that its names' records may be another
+// server's object of that name. Fail closed: every type is, except those whose catalog is a
+// remote service every server attaching it under one name reaches as the same catalog.
+bool CatalogTypeHeldPerServer(std::string_view type);
+
+
+
 // Ownership bookkeeping a statement asks for once it has run successfully.
 struct PendingOwnership {
   enum class Kind { kCreate, kDrop, kRename };
@@ -53,6 +62,13 @@ struct PendingOwnership {
   bool recorded = false;  // creation/rename metadata installed before execution
   ObjectPath destination = {};  // rename target
   bool fresh = false;  // a creation, not a replacement of an existing object
+  // In a catalog every server holds its own copy of (a DuckDB catalog, in memory or a
+  // file): on a store several servers share, the store's records for the name may be
+  // another server's object of that name (RecordCreatedOwners).
+  bool per_server = false;
+  // An administrator's DROP ... IF EXISTS of a name this server has no object of
+  // (RbacEngine::ReleaseHere).
+  bool absent_here = false;
 };
 
 // An owner record written before its statement ran, and what it replaced (to put back if
@@ -62,7 +78,16 @@ struct RecordedOwnership {
   ObjectType type = ObjectType::kTable;
   std::optional<OwnerRecord> previous;
   std::optional<ObjectAccessRecords> previous_access;  // fresh name or rename destination, including policies
+  bool held = false;  // this server became a holder of the name (Snapshot::holders): no longer, if undone
+  bool keep_records = false;  // only `held` is undone (the records were kept as they were)
 };
+
+// A DuckLake attached through a secret (duckdb_databases() shows no path): whether its
+// metadata catalog is a database every server may reach (PostgreSQL, MySQL, object storage).
+// Needs a transaction. SharedLakePath(key): the path such a lake is classified by, `key`
+// telling one lake from another (its data path).
+bool LakeMetadataShared(duckdb::ClientContext& context, const std::string& catalog);
+std::string SharedLakePath(const std::string& key);
 
 class RbacSessionState : public duckdb::ClientContextState {
  public:
@@ -169,6 +194,26 @@ class RbacSessionState : public duckdb::ClientContextState {
   // (RebindIfGrantsChanged): all but the administrator's and Hardcharger's own.
   bool RebindsEveryRun() const { return !(bypassed() || administrator_); }
 
+  // The plan-based distributed planner plans a statement as the session's own and runs its
+  // stages on every node as the session's principal, where access control applies again.
+  // That is the same answer only where nothing of the statement was read with rights or
+  // rules other than the caller's own plain ones: no row or masking policy applied (a node
+  // would apply it a second time over the stage's SQL, and the stage's SQL would show it),
+  // no view read with its owner's rights (the stage's SQL names what the view reads), no
+  // trigger body run as its owner. The pre-optimize hook records, for each plan it sees,
+  // why not (empty: nothing of that). BeginDistributionCheck() marks it unknown first, so a
+  // plan the hook never saw counts as crossing a boundary (fails closed).
+  void BeginDistributionCheck();
+  void NoteDistributionBoundary(std::string why);
+  std::string DistributionBoundary() const;
+
+  // A node's session of a distributed write, opened with a write claim the coordinator signed
+  // (engine.cc, WriteClaim): COPY ... TO exactly `path` (one Parquet file, no partitioning,
+  // per-thread output, rotation or size split) needs no storage privilege of the caller's
+  // until `expires` (seconds since the epoch). Any other path is checked as usual.
+  void AllowClaimedWrite(std::string path, int64_t expires);
+  bool ClaimedWrite(const std::string& path) const;
+
   // Called by the pre-optimize hook once a plan passed (or needs no check).
   // `prepare_only`: the plan is a PREPARE (DuckDB 2.x prepares a client-side
   // statement by running one), so its ownership changes wait for a later run.
@@ -183,6 +228,11 @@ class RbacSessionState : public duckdb::ClientContextState {
   // run (a client-side prepared statement). Hardcharger takes them right after
   // preparing and applies them once the statement has run successfully.
   std::vector<PendingOwnership> TakePreparedOwnership();
+  // The CREATE TABLE ... AS statements of what the gate last checked, by their text, for the
+  // plan check of one DuckDB sends whole to a remote database (PreOptimize).
+  void NoteStatementCtas(std::vector<std::pair<std::string, std::unique_ptr<duckdb::CreateInfo>>> ctas);
+  bool HasStatementCtas();
+  std::unique_ptr<duckdb::CreateInfo> StatementCtas(const std::string& query);
 
   // Called by the bind-time hook once a statement with parameters passed.
   void NoteBindChecked();
@@ -213,6 +263,10 @@ class RbacSessionState : public duckdb::ClientContextState {
   std::weak_ptr<RbacEngine> engine_;
   const bool administrator_;  // the session signed in as the administrator: never looked up
   mutable std::mutex ducklake_mutex_;
+  mutable std::mutex boundary_mutex_;
+  std::string distribution_boundary_;
+  std::string claimed_write_path_;
+  int64_t claimed_write_expires_ = 0;
   std::set<std::pair<std::string, std::string>> ducklake_calls_;
   std::unordered_map<std::string, std::set<std::pair<std::string, std::string>>> prepared_ducklake_calls_;
   mutable Mutex principal_mutex_;
@@ -235,6 +289,7 @@ class RbacSessionState : public duckdb::ClientContextState {
   std::vector<PendingOwnership> planned_ownership_ HC_GUARDED_BY(mutex_);
   bool planned_prepare_only_ HC_GUARDED_BY(mutex_) = false;
   std::vector<PendingOwnership> prepared_ownership_ HC_GUARDED_BY(mutex_);
+  std::vector<std::pair<std::string, std::unique_ptr<duckdb::CreateInfo>>> statement_ctas_ HC_GUARDED_BY(mutex_);
   std::vector<std::string> last_accesses_ HC_GUARDED_BY(mutex_);
   std::vector<PendingOwnership> pending_ownership_ HC_GUARDED_BY(mutex_);
   // Owners recorded for the statement now running, before it ran (undone if it fails).
@@ -268,9 +323,12 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
 // changes recorded, and adding to `undo` what each replaced), so that a statement whose
 // owner can't be recorded (the store doesn't answer) never creates an object without one.
 // Fails with the store's error, having undone what it recorded.
+// `dropped_here`: what this session's open transaction dropped on this server (its records are
+// forgotten at the commit): a name in it is this server's to reuse, not another server's.
 arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal,
                                   std::vector<PendingOwnership>& changes,
-                                  std::vector<RecordedOwnership>& undo);
+                                  std::vector<RecordedOwnership>& undo,
+                                  const std::vector<PendingOwnership>* dropped_here = nullptr);
 
 // The statement failed: puts back what RecordCreatedOwners replaced (best effort, logged).
 void UndoRecordedOwners(RbacEngine& engine, const std::vector<RecordedOwnership>& undo);
@@ -284,6 +342,18 @@ std::optional<std::string> ReadOnlyRefusal(duckdb::ClientContext& context);
 // Install the pre-optimize hook on a database configuration (once, before the
 // database is opened).
 void RegisterRbacEnforcement(duckdb::DBConfig& config);
+
+// The plan-based distributed planner's question about the statement it plans on `context`
+// (RbacSessionState::DistributionBoundary): asked with BeginDistributionCheck() before the
+// plan is made and DistributionBoundaryAfterPlanning() after it; empty when nothing of it was
+// read with rights or rules other than the caller's own. A connection under no access
+// control: always empty.
+void BeginDistributionCheck(duckdb::ClientContext& context);
+// RbacSessionState::AllowClaimedWrite on the session `context` belongs to (false: no access control there).
+bool AllowClaimedWrite(duckdb::ClientContext& context, const std::string& path, int64_t expires);
+// Whether that session holds an unexpired claim on exactly `path`.
+bool HoldsClaimedWrite(duckdb::ClientContext& context, const std::string& path);
+std::string DistributionBoundaryAfterPlanning(duckdb::ClientContext& context);
 
 // Give a session connection its principal. Every client session connection on
 // an access-control server gets one; a connection without it is Hardcharger's own.

@@ -39,8 +39,8 @@ TIMEOUT_SCALE = float(os.environ.get("HARDCHARGER_TEST_TIMEOUT_SCALE", "1"))
 # Only the TSan job sets it: instrumented code runs 5-15x slower, and there the workload is
 # run for its races and its results; the build jobs keep 1 and are where the limits count.
 PERF_SCALE = float(os.environ.get("HARDCHARGER_TEST_PERF_SCALE", "1"))
-# Unshipped sanitizer fixture: the same optional extension sources are instrumented
-# and linked into DuckDB. Release/native and ASan jobs verify signed runtime loading.
+# The linux-arm64-tsan SDK instruments the optional extensions and links them into DuckDB.
+# Native and ASan jobs verify signed runtime loading.
 TSAN_EXTENSIONS = os.environ.get("HARDCHARGER_TEST_TSAN_EXTENSIONS") == "1"
 # Permission fixtures probe Delta/Iceberg calls without loading their uninstrumented
 # runtime code into TSan. Keep the same cases with real extensions in native/ASan jobs.
@@ -554,9 +554,40 @@ def pytest_runtest_makereport(item, call):
         report.sections.append((f"server :{running.port} ({state}), last {len(tail)} log lines", "\n".join(tail)))
 
 
+# Timings a test records for the log (record_property("timing: <what>", seconds)): printed at
+# the end of every run, passed tests included, so CI shows the margin under a bound, not only
+# that it held.
+def pytest_terminal_summary(terminalreporter):
+    lines = []
+    for reports in terminalreporter.stats.values():
+        for report in reports:
+            if getattr(report, "when", None) != "call":
+                continue
+            for name, value in getattr(report, "user_properties", ()):
+                if str(name).startswith("timing: "):
+                    lines.append(f"{report.nodeid}: {name[len('timing: '):]} {value}")
+    if lines:
+        terminalreporter.write_sep("-", "recorded timings")
+        for line in sorted(lines):
+            terminalreporter.write_line(line)
+
+
 def pytest_collection_modifyitems(config, items):
     # The tests that run on whichever store `store` hands out: CI runs them once more on
     # the DuckDB store (-m rbac_store, HARDCHARGER_TEST_RBAC_STORE=duckdb).
     for item in items:
         if "store" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.rbac_store)
+    # HARDCHARGER_TEST_SHARD=k/n: this run takes the k-th of n shares of the test files (whole
+    # files, every n-th in name order, so neighbouring suites such as the cluster files spread over
+    # the shares). For runners that can't hold the whole selection at once (the TSan job).
+    shard = os.environ.get("HARDCHARGER_TEST_SHARD", "")
+    if shard:
+        index, count = (int(part) for part in shard.split("/"))
+        if not 1 <= index <= count:
+            raise pytest.UsageError(f"HARDCHARGER_TEST_SHARD={shard}: expected k/n with 1 <= k <= n")
+        files = sorted({item.nodeid.split("::", 1)[0] for item in items})
+        mine = {name for at, name in enumerate(files) if at % count == index - 1}
+        kept = [item for item in items if item.nodeid.split("::", 1)[0] in mine]
+        config.hook.pytest_deselected(items=[item for item in items if item.nodeid.split("::", 1)[0] not in mine])
+        items[:] = kept

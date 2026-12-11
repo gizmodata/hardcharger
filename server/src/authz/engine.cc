@@ -1,10 +1,12 @@
 #include "authz/engine.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <ctime>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #include "authz/audit_fields.hpp"
 #include "authz/password.hpp"
@@ -480,14 +482,21 @@ arrow::Result<std::shared_ptr<RbacEngine>> RbacEngine::Create(const Options& opt
   StoreOptions store_options;
   store_options.uri = options.store_uri;
   store_options.timeout = options.store_timeout;
+  store_options.startup_timeout = options.store_startup_timeout;
   store_options.cluster_id = options.cluster_id;
   store_options.shared = options.store_shared;
+  store_options.holder = options.server_holder.empty() ? "local" : options.server_holder;
+  store_options.instance = StoreTransaction::NewId();
+  store_options.cluster_mode = options.cluster_mode;
   store_options.read_only = options.read_only;
   store_options.record_sign_ins = options.record_sign_ins;
   ARROW_ASSIGN_OR_RAISE(engine->store_, RbacStore::Open(store_options));
   if (!options.policy_service_url.empty()) {
     engine->policy_service_ =
         std::make_unique<PolicyService>(options.policy_service_url, options.policy_service_timeout);
+  }
+  if (!options.read_only && engine->store_->shared_by_servers()) {
+    ARROW_RETURN_NOT_OK(engine->store_->RegisterHolder());
   }
   ARROW_ASSIGN_OR_RAISE(auto snapshot, engine->store_->Load());
   engine->Publish(std::move(snapshot));
@@ -507,16 +516,37 @@ void RbacEngine::Stop() {
     stopping_ = true;
   }
   poll_cv_.notify_all();  // a poller waiting out its interval wakes at once
-  if (poller_.joinable() && poller_.get_id() != std::this_thread::get_id()) poller_.join();
+  if (poller_.joinable() && poller_.get_id() != std::this_thread::get_id()) {
+    poller_.join();
+    // This server holds nothing from now on (its names' records may go with their owners' drops).
+    if (store_ && store_->shared_by_servers()) (void)store_->StopHolder();
+  }
 }
 
+namespace {
+int64_t SteadyNsNow() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+}  // namespace
+
 void RbacEngine::PollLoop() {
+  last_beat_ns_ = SteadyNsNow();
   UniqueMutexLock lock(poll_mutex_);
   while (!stopping_) {
     poll_cv_.wait_for(lock.native(), options_.poll_interval, [this]() HC_REQUIRES(poll_mutex_) { return stopping_; });
     if (stopping_) break;
     lock.Unlock();
     NoteStoreAnswer(Refresh());  // a store that does not answer keeps the last good snapshot
+    if (store_->shared_by_servers()) {
+      const int64_t now = SteadyNsNow();
+      if (now - last_beat_ns_ >= Snapshot::kHolderBeatMs * 1000000) {
+        if (auto state = store_->BeatHolder(); state.ok() && *state) {
+          last_beat_ns_ = now;
+          PublishServerState(std::move(*state));
+        }
+      }
+    }
     lock.Lock();
   }
 }
@@ -602,15 +632,30 @@ void RbacEngine::Publish(std::shared_ptr<const Snapshot> snapshot) {
   if (listener_) listener_(*snapshot);
 }
 
+void RbacEngine::PublishServerState(std::shared_ptr<const ServerState> state) {
+  MutexLock lock(snapshot_mutex_);
+  if (snapshot_) snapshot_ = snapshot_->WithServerState(std::move(state));
+}
+
 void RbacEngine::SetSnapshotListener(SnapshotListener listener) {
   MutexLock lock(listener_mutex_);
   listener_ = std::move(listener);
 }
 
+arrow::Result<int64_t> RbacEngine::StoreDataVersion() const { return store_->CurrentVersion(); }
+
 arrow::Status RbacEngine::Refresh() {
+  const auto before = snapshot()->version();
   ARROW_ASSIGN_OR_RAISE(auto version, store_->CurrentVersion());
-  if (version == snapshot()->version()) return arrow::Status::OK();
+  // Publish never replaces a newer snapshot with an older one. A store restored
+  // to an earlier version cannot confirm a live session's revocable elevation.
+  if (version < before)
+    return arrow::Status::IOError("Hardcharger access-control store: the data version went backwards");
+  if (version == before) return arrow::Status::OK();
   ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
+  if (fresh->version() < version) {
+    return arrow::Status::IOError("Hardcharger access-control store: the data version went backwards during refresh");
+  }
   Publish(std::move(fresh));
   return arrow::Status::OK();
 }
@@ -784,26 +829,36 @@ ObjectAccessRecords ObjectRecords(const Snapshot& snap, const ObjectPath& object
   return records;
 }
 
+// `keep`: records of these paths stay (an object's own path; a trigger owner record's path
+// is its table's schema path plus the table, so it is asked about with its table's path).
 arrow::Status RemoveObject(StoreTransaction& txn, const Snapshot& snap,
-                           const ObjectPath& object, ObjectType type) {
+                           const ObjectPath& object, ObjectType type,
+                           const std::function<bool(const ObjectPath&)>& keep = {}) {
   if (type == ObjectType::kTrigger) return txn.DeleteOwner(object, type);
+  auto kept = [&](const ObjectPath& path) { return keep && keep(path); };
   for (const auto& grant : snap.grants()) {
     // Tables/views and sequences can share a name. USAGE is a sequence grant;
     // only a schema drop removes both namespaces.
     if (InObject(grant.target, object, type) &&
-        (type == ObjectType::kSchema || (type == ObjectType::kSequence) == (grant.privilege == Privilege::kUsage)))
+        (type == ObjectType::kSchema || (type == ObjectType::kSequence) == (grant.privilege == Privilege::kUsage)) &&
+        !kept(grant.target))
       ARROW_RETURN_NOT_OK(txn.DeleteGrant(grant.id));
   }
   if (type == ObjectType::kSequence) return arrow::Status::OK();
   for (const auto& owner : snap.owners()) {
-    if (InObject(owner.object, object, type, owner.type == ObjectType::kTrigger))
-      ARROW_RETURN_NOT_OK(txn.DeleteOwner(owner.object, owner.type));
+    if (!InObject(owner.object, object, type, owner.type == ObjectType::kTrigger)) continue;
+    ObjectPath of = owner.object;
+    if (owner.type == ObjectType::kTrigger && !of.schema_path.empty()) {  // its table
+      of.object_name = of.schema_path.back();
+      of.schema_path.pop_back();
+    }
+    if (!kept(of)) ARROW_RETURN_NOT_OK(txn.DeleteOwner(owner.object, owner.type));
   }
   for (const auto& policy : snap.row_policies()) {
-    if (InObject(policy.table, object, type)) ARROW_RETURN_NOT_OK(txn.DeleteRowPolicy(policy.id));
+    if (InObject(policy.table, object, type) && !kept(policy.table)) ARROW_RETURN_NOT_OK(txn.DeleteRowPolicy(policy.id));
   }
   for (const auto& binding : snap.mask_bindings()) {
-    if (InObject(binding.table, object, type)) ARROW_RETURN_NOT_OK(txn.SetMaskBinding(binding, true));
+    if (InObject(binding.table, object, type) && !kept(binding.table)) ARROW_RETURN_NOT_OK(txn.SetMaskBinding(binding, true));
   }
   return arrow::Status::OK();
 }
@@ -820,9 +875,627 @@ arrow::Status RbacEngine::ForgetObject(const ObjectPath& object, ObjectType type
   return arrow::Status::OK();
 }
 
-arrow::Status RbacEngine::CopyObjectAccess(const ObjectPath& object, ObjectType type,
-                                      const ObjectPath& destination, ObjectAccessRecords* previous) {
+namespace {
+
+// Whether servers other than this one hold the name on record (Snapshot::holders);
+// kHoldersUnknown counts only when `unknown_counts`.
+bool OthersHold(const Snapshot& snap, const std::string& here, const ObjectPath& object, ObjectType type,
+                bool unknown_counts) {
+  const auto* servers = snap.HoldersOf(type, object);
+  if (servers == nullptr) return false;
+  // A server alone on its store: only a database another server keeps (a database file's
+  // holder, stopped for a restart) may have the name; nothing else (as before holders).
+  const bool shared = snap.SharedMode();
+  // A holder that stopped, or has not said it runs for a while, holds nothing.
+  return std::any_of(servers->begin(), servers->end(), [&](const std::string& s) {
+    if (s == here) return false;
+    if (!shared) return HolderPersists(s);
+    return (unknown_counts || s != kHoldersUnknown) && snap.HolderLive(s);
+  });
+}
+
+bool MayChange(const Snapshot& snap, const Principal& actor, const ObjectPath& object, ObjectType type) {
+  if (actor.superuser) return true;
+  const OwnerRecord* owner = type == ObjectType::kTrigger ? snap.FindTriggerOwner(object) : snap.FindOwner(object);
+  return owner == nullptr || snap.IsOwner(actor, *owner);
+}
+
+}  // namespace
+
+void RbacEngine::ApplyConflicts(std::set<std::string> keys) {
+  store_->SetLocalConflicts(keys);
+  auto shared = std::make_shared<const std::set<std::string>>(std::move(keys));
+  MutexLock lock(snapshot_mutex_);
+  if (snapshot_) snapshot_ = snapshot_->WithConflicts(std::move(shared));
+}
+
+void RbacEngine::NoteCatalog(const std::string& catalog, CatalogInfo info) {
+  std::lock_guard<std::mutex> lock(catalogs_mutex_);
+  catalogs_[FoldIdentifier(catalog)] = std::move(info);
+}
+
+arrow::Status RbacEngine::CheckSharedCreate(const ObjectPath& object, ObjectType type, const Principal& actor) {
+  // (A cluster node's replay: of the kinds the object log replays only, RefuseLocalCreate.)
+  if (actor.superuser || actor.catalog_rules || (actor.cluster_replay && type == ObjectType::kView) ||
+      !store_shared_by_servers()) {
+    return arrow::Status::OK();
+  }
+  const auto info = CatalogInfoOf(object.catalog);
+  const CatalogClass cls = info ? info->cls : CatalogClass::kLocal;
+  const std::string catalog_type = info ? info->type : std::string();
+  const auto current = snapshot();
+  const bool cluster_mode = current->server_state() != nullptr && current->server_state()->cluster_mode;
+  if (UsersCreateInSharedMode(cls, catalog_type, type == ObjectType::kView, cluster_mode)) return arrow::Status::OK();
+  bool shared = current->SharedMode();
+  if (!shared) {
+    ARROW_ASSIGN_OR_RAISE(auto servers, store_->ReadServers());
+    if (servers) shared = current->WithServerState(servers)->SharedMode();
+  }
+  if (!shared) return arrow::Status::OK();
+  return arrow::Status::Invalid("Hardcharger blocked this statement: " + LocalCatalogRefusal(object.catalog));
+}
+
+arrow::Result<std::shared_ptr<const Snapshot>> RbacEngine::WithServersNow(std::shared_ptr<const Snapshot> snap) {
+  if (!store_shared_by_servers() || snap->SharedMode()) return snap;
+  ARROW_ASSIGN_OR_RAISE(auto servers, store_->ReadServers());
+  return servers ? snap->WithServerState(servers) : snap;
+}
+
+std::optional<RbacEngine::CatalogInfo> RbacEngine::CatalogInfoOf(const std::string& catalog) const {
+  std::lock_guard<std::mutex> lock(catalogs_mutex_);
+  const auto it = catalogs_.find(FoldIdentifier(catalog));
+  if (it == catalogs_.end()) return std::nullopt;
+  return it->second;
+}
+
+std::string RbacEngine::HolderHere(const Snapshot& snap, const std::string& catalog) const {
+  const auto info = CatalogInfoOf(catalog);
+  return info && !info->holder.empty() ? info->holder : snap.local_holder();
+}
+
+arrow::Result<bool> RbacEngine::AddHolder(const ObjectPath& object, ObjectType type) {
+  {
+    const auto current = snapshot();
+    const auto* servers = current->HoldersOf(type, object);
+    if (servers != nullptr && servers->count(HolderHere(*current, object.catalog))) return false;
+  }
+  bool added = false;
   ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& snap) {
+    const std::string here = HolderHere(snap, object.catalog);
+    const auto* servers = snap.HoldersOf(type, object);
+    added = servers == nullptr || !servers->count(here);
+    return added ? txn.AddHolder(object, type, here) : arrow::Status::OK();
+  }));
+  ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
+  Publish(std::move(fresh));
+  return added;
+}
+
+arrow::Status RbacEngine::RemoveHolder(const ObjectPath& object, ObjectType type) {
+  ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& snap) {
+    return txn.RemoveHolder(object, type, HolderHere(snap, object.catalog));
+  }));
+  ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
+  Publish(std::move(fresh));
+  return arrow::Status::OK();
+}
+
+namespace {
+std::string HolderTypeName(ObjectType type) {
+  switch (type) {
+    case ObjectType::kSchema: return "schema";
+    case ObjectType::kView: return "view";
+    case ObjectType::kTrigger: return "trigger";
+    case ObjectType::kSequence: return "sequence";
+    default: return "table";
+  }
+}
+}  // namespace
+
+bool RbacEngine::DropForgets(const Principal& actor, const ObjectPath& object, ObjectType type,
+                             bool absent_here) const {
+  const auto snap = snapshot();
+  return MayChange(*snap, actor, object, type) &&
+         !OthersHold(*snap, HolderHere(*snap, object.catalog), object, type, absent_here);
+}
+
+std::string RbacEngine::OtherHolders(const ObjectPath& object, ObjectType type, bool absent_here) const {
+  const auto snap = snapshot();
+  const auto* servers = snap->HoldersOf(type, object);
+  std::string list;
+  if (servers == nullptr) return list;
+  const bool shared = snap->SharedMode();
+  const std::string here = HolderHere(*snap, object.catalog);
+  for (const auto& s : *servers) {
+    if (s == here || (!absent_here && s == kHoldersUnknown) || !snap->HolderLive(s)) continue;
+    if (!shared && !HolderPersists(s)) continue;
+    list += (list.empty() ? "" : ", ") + (s == kHoldersUnknown ? std::string("servers not on record") : s);
+  }
+  return list;
+}
+
+arrow::Status RbacEngine::ReleaseHere(const ObjectPath& object, ObjectType type, const Principal& actor,
+                                      bool absent_here) {
+  {
+    // This server's object of a conflicting name is gone (or, a schema, what was in it).
+    MutexLock lock(owed_mutex_);
+    const auto before = conflicts_.size();
+    std::erase_if(conflicts_, [&](const auto& c) {
+      return OwnerKey(c.second, c.first) == OwnerKey(type, object) ||
+             (type == ObjectType::kSchema && InObject(c.first, object, type));
+    });
+    if (conflicts_.size() != before) {
+      std::set<std::string> keys;
+      for (const auto& [o, t] : conflicts_) keys.insert(OwnerKey(t, o));
+      for (const auto& c : unlisted_catalogs_) keys.insert(CatalogConflictKey(c));
+      ApplyConflicts(std::move(keys));
+    }
+  }
+  bool forgot = false;
+  ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& snap) {
+    const std::string here = HolderHere(snap, object.catalog);
+    // This server no longer holds the name, nor (a schema) anything in it.
+    std::vector<const NameHolders*> below;
+    for (const auto& [key, entry] : snap.holders()) {
+      const bool inside = type == ObjectType::kSchema
+                              ? InObject(entry.object, object, type, entry.type == ObjectType::kTrigger)
+                              : OwnerKey(entry.type, entry.object) == OwnerKey(type, object);
+      if (!inside) continue;
+      below.push_back(&entry);
+      if (entry.servers.count(here)) ARROW_RETURN_NOT_OK(txn.RemoveHolder(entry.object, entry.type, here));
+    }
+    if (!MayChange(snap, actor, object, type)) return arrow::Status::OK();
+    auto others_hold = [&](const ObjectPath& path, ObjectType t) { return OthersHold(snap, here, path, t, absent_here); };
+    if (type != ObjectType::kSchema) {
+      if (others_hold(object, type)) return arrow::Status::OK();
+      forgot = true;
+      ARROW_RETURN_NOT_OK(RemoveObject(txn, snap, object, type));
+      return txn.ForgetHolders(object, type);
+    }
+    // A schema: what another server still holds in it keeps its records, and so does what
+    // another principal owns in it when its owner (not the administrator) drops it; while any
+    // of that stays, so do the schema's own records (its owner makes it again as hers).
+    std::vector<std::pair<ObjectPath, bool>> kept;  // path, a schema
+    for (const NameHolders* entry : below) {
+      if (SamePath(entry->object, object) || !others_hold(entry->object, entry->type)) continue;
+      kept.emplace_back(entry->object, entry->type == ObjectType::kSchema);
+    }
+    if (!actor.superuser) {
+      for (const auto& owner : snap.owners()) {
+        if (owner.type == ObjectType::kTrigger || SamePath(owner.object, object)) continue;
+        if (!InObject(owner.object, object, ObjectType::kSchema) || snap.IsOwner(actor, owner)) continue;
+        kept.emplace_back(owner.object, owner.type == ObjectType::kSchema);
+      }
+    }
+    const bool keep_schema = !kept.empty() || others_hold(object, type);
+    auto keep = [&](const ObjectPath& path) {
+      if (keep_schema && SamePath(path, object)) return true;
+      return std::any_of(kept.begin(), kept.end(), [&](const auto& k) {
+        return SamePath(path, k.first) || (k.second && InObject(path, k.first, ObjectType::kSchema));
+      });
+    };
+    forgot = !keep_schema;
+    ARROW_RETURN_NOT_OK(RemoveObject(txn, snap, object, ObjectType::kSchema, keep));
+    for (const NameHolders* entry : below) {
+      ObjectPath of = entry->object;
+      if (entry->type == ObjectType::kTrigger && !of.schema_path.empty()) {
+        of.object_name = of.schema_path.back();
+        of.schema_path.pop_back();
+      }
+      if (!keep(of)) ARROW_RETURN_NOT_OK(txn.ForgetHolders(entry->object, entry->type));
+    }
+    return arrow::Status::OK();
+  }));
+  ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
+  Publish(std::move(fresh));
+  if (!forgot) {
+    Log(LogLevel::kInfo, "a dropped or renamed object's access-control records are kept (other servers hold the name, "
+                         "or its owner is someone else)",
+        {{"object", object.ToString()}});
+  }
+  return arrow::Status::OK();
+}
+
+bool RbacEngine::MayChangeNameRecords(const Principal& actor, const ObjectPath& object, ObjectType type) const {
+  if (actor.superuser) return true;
+  const auto snap = snapshot();
+  const OwnerRecord* owner = type == ObjectType::kTrigger ? snap->FindTriggerOwner(object) : snap->FindOwner(object);
+  return owner == nullptr || snap->IsOwner(actor, *owner);
+}
+
+namespace {
+
+bool NoRecords(const ObjectAccessRecords& records) {
+  return records.grants.empty() && records.owners.empty() && records.policies.empty() && records.masks.empty();
+}
+
+// Why a name another server's object may have is not taken (ClaimPerServerName): a refusal,
+// naming who owns the name and the way to free it.
+std::string HeldElsewhere(const Snapshot& snap, const ObjectPath& object, ObjectType type) {
+  const OwnerRecord* current = type == ObjectType::kTrigger ? snap.FindTriggerOwner(object) : snap.FindOwner(object);
+  std::string who = "another principal";
+  if (current != nullptr && current->owner_kind == OwnerKind::kUser) {
+    const UserRecord* user = snap.FindUserById(current->owner_id);
+    who = "user " + (user != nullptr ? user->name : current->owner_id);
+  } else if (current != nullptr && current->owner_kind == OwnerKind::kRole) {
+    who = "a role";
+  } else if (current != nullptr) {
+    who = "the administrator";
+  }
+  const std::string kind = type == ObjectType::kSchema ? "SCHEMA" : type == ObjectType::kView ? "VIEW" : "TABLE";
+  std::string holders;
+  if (const auto* servers = snap.HoldersOf(type, object)) {
+    for (const auto& s : *servers) {
+      holders += (holders.empty() ? "" : ", ") + (s == kHoldersUnknown ? std::string("servers not on record") : s);
+    }
+  }
+  return "Hardcharger blocked this statement: the name " + object.ToString() + " belongs to an object " + who +
+         " owns, on this server or another one sharing this access-control store" +
+         (holders.empty() ? std::string() : " (held by " + holders + ")") +
+         " (its owner, grants and policies are kept for that object); choose another name, or have its owner drop "
+         "it, or an administrator drop it on every server that holds it (DROP " + kind + " IF EXISTS " +
+         object.ToString() + "; RELEASE NAME " + kind + " " + object.ToString() +
+         " for servers that no longer run)";
+}
+
+}  // namespace
+
+bool RbacEngine::store_shared_by_servers() const { return store_->shared_by_servers(); }
+
+std::string RbacEngine::NameHeldMessage(const ObjectPath& object, ObjectType type) const {
+  return HeldElsewhere(*snapshot(), object, type);
+}
+
+arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& objects,
+                                             const std::set<std::string>& listed,
+                                             const std::set<std::string>& unlisted_in, bool startup) {
+  if (!store_shared_by_servers()) return arrow::Status::OK();
+  auto relevant = [](ObjectType type) {
+    return type == ObjectType::kSchema || type == ObjectType::kTable || type == ObjectType::kView;
+  };
+  const auto current = snapshot();
+  const std::string local = current->local_holder();
+  auto here_of = [&](const HeldObject& o) { return o.here.empty() ? local : o.here; };
+  // Catalogs that could not be listed ("*": none could): every one this server knows of.
+  std::set<std::string> unlisted;
+  for (const auto& c : unlisted_in) {
+    if (c != "*") unlisted.insert(FoldIdentifier(c));
+  }
+  if (unlisted_in.count("*")) {
+    std::lock_guard<std::mutex> lock(catalogs_mutex_);
+    for (const auto& [name, info] : catalogs_) {
+      if (info.cls != CatalogClass::kService && info.cls != CatalogClass::kSession) unlisted.insert(name);
+    }
+  }
+  std::set<std::string> listed_folded;
+  for (const auto& c : listed) listed_folded.insert(FoldIdentifier(c));
+  std::set<std::string> here_keys;
+  for (const auto& o : objects) {
+    if (relevant(o.type)) here_keys.insert(OwnerKey(o.type, o.object));
+  }
+  // The decision for one name given what the store has for it: take it up (adopting it as the
+  // administrator's when nobody owns it), a conflict, or nothing to do.
+  enum class Step { kNone, kHold, kAdopt, kConflict };
+  auto decide = [](bool owned, OwnerKind kind, const std::set<std::string>* servers, const std::string& here) {
+    if (servers != nullptr && servers->count(here)) return Step::kNone;
+    if (!owned) return Step::kAdopt;
+    if (kind != OwnerKind::kSystem && !(servers == nullptr || servers->count(kHoldersUnknown))) return Step::kConflict;
+    return Step::kHold;
+  };
+  // The plan, from the snapshot, outside any store transaction (indexed lookups).
+  std::vector<const HeldObject*> todo;
+  std::vector<std::pair<ObjectPath, ObjectType>> conflicts;
+  for (const auto& o : objects) {
+    if (!relevant(o.type)) continue;
+    const OwnerRecord* owner = current->FindOwner(o.object);
+    const Step step = decide(owner != nullptr, owner ? owner->owner_kind : OwnerKind::kSystem,
+                             current->HoldersOf(o.type, o.object), here_of(o));
+    if (step == Step::kConflict) conflicts.emplace_back(o.object, o.type);
+    else if (step != Step::kNone) todo.push_back(&o);
+  }
+  // Names this server held that it no longer has (startup): only in catalogs it listed now or
+  // no longer attaches, and only its own holder entries (a shared database's stay: other
+  // servers attach it).
+  std::vector<std::pair<std::pair<ObjectPath, ObjectType>, std::string>> released;
+  if (startup) {
+    for (const auto& [key, entry] : current->holders()) {
+      if (!relevant(entry.type) || here_keys.count(key)) continue;
+      const std::string folded = FoldIdentifier(entry.object.catalog);
+      if (unlisted.count(folded)) continue;
+      const auto info = CatalogInfoOf(entry.object.catalog);
+      const bool attached = listed_folded.count(folded) > 0;
+      const std::string here = info && !info->holder.empty() ? info->holder : local;
+      if (entry.servers.count(here) && (attached || here == local)) released.push_back({{entry.object, entry.type}, here});
+    }
+  }
+  // The conflicts take effect before anything is written: the access check never waits on
+  // the store, nor loses them when a write fails.
+  auto note_conflicts = [&](const std::vector<std::pair<ObjectPath, ObjectType>>& found, bool reset) {
+    std::set<std::string> keys;
+    {
+      MutexLock lock(owed_mutex_);
+      if (reset) conflicts_.clear();
+      for (const auto& c : found) {
+        if (std::none_of(conflicts_.begin(), conflicts_.end(), [&](const auto& k) {
+              return OwnerKey(k.second, k.first) == OwnerKey(c.second, c.first);
+            })) {
+          conflicts_.push_back(c);
+        }
+      }
+      for (const auto& [object, type] : conflicts_) keys.insert(OwnerKey(type, object));
+      if (startup) unlisted_catalogs_.clear();
+      for (const auto& c : listed_folded) unlisted_catalogs_.erase(c);
+      unlisted_catalogs_.insert(unlisted.begin(), unlisted.end());
+      for (const auto& c : unlisted_catalogs_) keys.insert(CatalogConflictKey(c));
+      ApplyConflicts(std::move(keys));
+    }
+  };
+  note_conflicts(conflicts, startup);
+  auto log_conflicts = [&](const std::vector<std::pair<ObjectPath, ObjectType>>& found) {
+    for (const auto& [object, type] : found) {
+      Log(LogLevel::kError,
+          "this server's object has a name another principal made first on another server sharing the "
+          "access-control store: that principal's records don't apply to it here and it is not taken over; rename "
+          "or drop it here, or have an administrator RELEASE NAME (SHOW NAME HOLDERS lists conflicts)",
+          {{"object", object.ToString()}});
+    }
+  };
+  log_conflicts(conflicts);
+  if (todo.empty() && released.empty()) {
+    ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
+    Publish(std::move(fresh));
+    return arrow::Status::OK();
+  }
+  // The writes, a chunk of names per store transaction: each re-reads only its own names
+  // (no snapshot load under the store's lock), and what it commits stays committed (the next
+  // start or ATTACH goes on from there). All of it within a time budget.
+  //
+  // A chunk holds the store's version row, and with it every other server's writes, until it
+  // commits; so its size follows how long chunks take here (a loaded or slow host gets smaller
+  // ones), to hold the row about kChunkHold at most.
+  constexpr std::size_t kMaxNamesPerTransaction = 2000;
+  constexpr std::size_t kMinNamesPerTransaction = 250;
+  constexpr auto kChunkHold = std::chrono::milliseconds(250);
+  // Between chunks only (never on a statement's write): hands the store's version row to
+  // writers waiting on it (see the pause below).
+  constexpr auto kChunkGap = std::chrono::milliseconds(50);
+  std::size_t names_per_transaction = kMaxNamesPerTransaction;
+  const auto chunks_began = std::chrono::steady_clock::now();
+  const auto deadline = chunks_began + std::chrono::seconds(60);
+  std::map<std::size_t, std::size_t> chunk_sizes;
+  std::size_t keyed_reads = 0, insert_batches = 0;
+  std::size_t adopted = 0;
+  std::size_t released_count = 0;
+  bool left = false;
+  arrow::Status failed;
+  std::size_t next_todo = 0, next_release = 0;
+  while (next_todo < todo.size() || next_release < released.size()) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      left = true;
+      break;
+    }
+    const std::size_t todo_end = std::min(todo.size(), next_todo + names_per_transaction);
+    const std::size_t release_end =
+        std::min(released.size(), next_release + (names_per_transaction - (todo_end - next_todo)));
+    const auto chunk_began = std::chrono::steady_clock::now();
+    std::vector<std::pair<ObjectPath, ObjectType>> chunk_conflicts;
+    std::size_t chunk_adopted = 0;
+    failed = store_->Write([&](StoreTransaction& txn) -> arrow::Status {
+                     chunk_conflicts.clear();
+                     chunk_adopted = 0;
+                     std::vector<std::string> keys;
+                     for (std::size_t i = next_todo; i < todo_end; ++i) keys.push_back(OwnerKey(todo[i]->type, todo[i]->object));
+                     if (!keys.empty()) ++keyed_reads;
+                     ARROW_ASSIGN_OR_RAISE(auto state, txn.ReadNameState(keys));
+                     // By holder: the names to own and to hold.
+                     std::map<std::string, std::pair<std::vector<std::pair<ObjectPath, ObjectType>>,
+                                                     std::vector<std::pair<ObjectPath, ObjectType>>>>
+                         by_here;
+                     for (std::size_t i = next_todo; i < todo_end; ++i) {
+                       const HeldObject& o = *todo[i];
+                       const auto it = state.find(keys[i - next_todo]);
+                       const bool owned = it != state.end() && it->second.owned;
+                       const Step step = decide(owned, owned ? it->second.owner_kind : OwnerKind::kSystem,
+                                                it != state.end() ? &it->second.holders : nullptr, here_of(o));
+                       if (step == Step::kConflict) {
+                         chunk_conflicts.emplace_back(o.object, o.type);
+                         continue;
+                       }
+                       if (step == Step::kNone) continue;
+                       auto& lists = by_here[here_of(o)];
+                       if (step == Step::kAdopt) {
+                         lists.first.emplace_back(o.object, o.type);
+                         ++chunk_adopted;
+                       }
+                       lists.second.emplace_back(o.object, o.type);
+                     }
+                     for (const auto& [here, lists] : by_here) {
+                       ++insert_batches;
+                       ARROW_RETURN_NOT_OK(txn.AdoptNames(lists.first, lists.second, here));
+                     }
+                     std::map<std::string, std::vector<std::pair<ObjectPath, ObjectType>>> release_by_here;
+                     for (std::size_t i = next_release; i < release_end; ++i) {
+                       release_by_here[released[i].second].push_back(released[i].first);
+                     }
+                     for (const auto& [here, list] : release_by_here) ARROW_RETURN_NOT_OK(txn.ReleaseHolders(list, here));
+                     return arrow::Status::OK();
+                   })
+                 .status();
+    if (!failed.ok()) break;
+    {
+      const auto held = std::chrono::steady_clock::now() - chunk_began;
+      const std::size_t was = names_per_transaction;
+      if (held > kChunkHold) {
+        names_per_transaction = std::max(kMinNamesPerTransaction, names_per_transaction / 2);
+      } else if (held < kChunkHold / 2) {
+        names_per_transaction = std::min(kMaxNamesPerTransaction, names_per_transaction * 2);
+      }
+      if (names_per_transaction != was) {
+        Log(LogLevel::kDebug, "names taken up per store transaction",
+            {{"names", std::to_string(names_per_transaction)},
+             {"last_chunk_ms",
+              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(held).count())}});
+      }
+    }
+    ++chunk_sizes[(todo_end - next_todo) + (release_end - next_release)];
+    adopted += chunk_adopted;
+    released_count += release_end - next_release;
+    next_todo = todo_end;
+    next_release = release_end;
+    if (!chunk_conflicts.empty()) {
+      note_conflicts(chunk_conflicts, false);
+      log_conflicts(chunk_conflicts);
+    }
+    // A pause between chunks, so another server's write waiting on the store's version row
+    // gets its turn: its transaction began before this chunk committed, so PostgreSQL fails
+    // it ("could not serialize") the moment this one commits, and without a gap the next
+    // chunk takes the row again before its retry arrives, chunk after chunk, for the whole
+    // take-up (seconds for tens of thousands of names).
+    if (next_todo < todo.size() || next_release < released.size()) {
+      std::this_thread::sleep_for(kChunkGap);
+    }
+  }
+  const auto refresh_began = std::chrono::steady_clock::now();
+  ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
+  Publish(std::move(fresh));
+  if (adopted > 0) {
+    LogFields fields{{"count", std::to_string(adopted)}};
+    if (objects.size() >= kMaxNamesPerTransaction) {
+      std::string sizes;
+      for (const auto& [size, count] : chunk_sizes) {
+        if (!sizes.empty()) sizes += ",";
+        sizes += std::to_string(size) + "x" + std::to_string(count);
+      }
+      const auto ms = [](const auto& duration) {
+        return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+      };
+      fields.emplace_back("chunk_sizes", std::move(sizes));
+      fields.emplace_back("keyed_reads", std::to_string(keyed_reads));
+      fields.emplace_back("insert_batches", std::to_string(insert_batches));
+      fields.emplace_back("chunk_loop_ms", ms(refresh_began - chunks_began));
+      fields.emplace_back("snapshot_ms", ms(std::chrono::steady_clock::now() - refresh_began));
+    }
+    Log(LogLevel::kInfo, "objects made outside access control are the administrator's on record", fields);
+  }
+  if (released_count > 0) {
+    Log(LogLevel::kInfo, "this server no longer holds names of objects it no longer has",
+        {{"count", std::to_string(released_count)}});
+  }
+  if (left) {
+    Log(LogLevel::kWarning,
+        "not every object's name was taken up in the access-control store within a minute; the next start goes on "
+        "from there", {});
+  }
+  return failed;
+}
+
+std::vector<std::pair<ObjectPath, ObjectType>> RbacEngine::HeldNameConflicts() const {
+  MutexLock lock(owed_mutex_);
+  return conflicts_;
+}
+
+void RbacEngine::NoteCleanupOwed(const ObjectPath& object, ObjectType type) {
+  MutexLock lock(owed_mutex_);
+  owed_cleanups_.emplace_back(object, type);
+}
+
+bool RbacEngine::CleanupOwed(const ObjectPath& object, ObjectType type) const {
+  MutexLock lock(owed_mutex_);
+  return std::any_of(owed_cleanups_.begin(), owed_cleanups_.end(), [&](const auto& owed) {
+    // The object itself, or anything in a schema whose cleanup is owed.
+    return InObject(object, owed.first, owed.second) ||
+           (type == ObjectType::kSchema && InObject(owed.first, object, type));
+  });
+}
+
+void RbacEngine::CleanupDone(const ObjectPath& object, ObjectType type) {
+  MutexLock lock(owed_mutex_);
+  std::erase_if(owed_cleanups_, [&](const auto& owed) { return InObject(owed.first, object, type); });
+}
+
+arrow::Result<RbacEngine::PerServerName> RbacEngine::ClaimPerServerName(const ObjectPath& object, ObjectType type,
+                                                                         const Principal& owner, bool rules_only,
+                                                                         const std::string& definition_hash,
+                                                                         std::optional<OwnerRecord>* previous,
+                                                                         bool* held_added) {
+  PerServerName outcome = PerServerName::kNew;
+  ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& snap) -> arrow::Status {
+    if (held_added) *held_added = false;
+    // In the same store transaction as the records: this server holds the name from the
+    // moment they are its object's.
+    const std::string here = HolderHere(snap, object.catalog);
+    auto hold = [&]() -> arrow::Status {
+      const auto* servers = snap.HoldersOf(type, object);
+      if (servers != nullptr && servers->count(here)) return arrow::Status::OK();
+      if (held_added) *held_added = true;
+      return txn.AddHolder(object, type, here);
+    };
+    // Several servers share the store: a user's object in this server's own catalog is
+    // refused here too, under the store's lock, whatever the plan check saw (a server that
+    // joined since).
+    if (!owner.superuser && snap.SharedMode()) {
+      const auto info = CatalogInfoOf(object.catalog);
+      const bool cluster_mode = snap.server_state() != nullptr && snap.server_state()->cluster_mode;
+      if (!UsersCreateInSharedMode(info ? info->cls : CatalogClass::kLocal, info ? info->type : "",
+                                   type == ObjectType::kView, cluster_mode)) {
+        return arrow::Status::Invalid("Hardcharger blocked this statement: " + LocalCatalogRefusal(object.catalog));
+      }
+    }
+    OwnerRecord record;
+    record.object = object;
+    record.type = type;
+    record.owner_kind = owner.superuser ? OwnerKind::kSystem : OwnerKind::kUser;
+    record.owner_id = owner.superuser ? "" : owner.user_id;
+    record.definition_hash = definition_hash;
+    // A schema's records include what is in it: a schema name with records below it (another
+    // user's table in it, here or on another server) is never a new name to a user.
+    if (NoRecords(ObjectRecords(snap, object, type)) && (owner.superuser || !OthersHold(snap, here, object, type, true))) {
+      outcome = PerServerName::kNew;
+      if (!rules_only) ARROW_RETURN_NOT_OK(txn.UpsertOwner(record));
+      return hold();
+    }
+    const OwnerRecord* current = type == ObjectType::kTrigger ? snap.FindTriggerOwner(object) : snap.FindOwner(object);
+    // The administrator's object of that name (or records nobody owns): the administrator's
+    // new object is that object, as the joining node's CREATE SCHEMA of a schema the cluster
+    // already has. Never a name another principal owns: the new object would be theirs.
+    if (owner.superuser) {
+      if (current != nullptr && current->owner_kind != OwnerKind::kSystem) {
+        return arrow::Status::Invalid(HeldElsewhere(snap, object, type));
+      }
+      outcome = PerServerName::kKept;
+      return hold();
+    }
+    if (!rules_only && current != nullptr && current->owner_kind == OwnerKind::kUser && !owner.user_id.empty() &&
+        current->owner_id == owner.user_id) {
+      outcome = PerServerName::kOwn;
+      if (previous) *previous = *current;
+      ARROW_RETURN_NOT_OK(txn.UpsertOwner(record));
+      return hold();
+    }
+    return arrow::Status::Invalid(HeldElsewhere(snap, object, type));
+  }));
+  ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
+  Publish(std::move(fresh));
+  return outcome;
+}
+
+arrow::Status RbacEngine::CopyObjectAccess(const ObjectPath& object, ObjectType type,
+                                      const ObjectPath& destination, ObjectAccessRecords* previous, bool held_elsewhere) {
+  ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& snap) {
+    if (held_elsewhere && !NoRecords(ObjectRecords(snap, destination, type))) {
+      // Records there of this same object (a prepared rename installs them before it runs
+      // and again when it does) are its own; anything else belongs to another object.
+      const OwnerRecord* from = nullptr;
+      const OwnerRecord* to = nullptr;
+      for (const auto& owner : snap.owners()) {
+        if (owner.type != type) continue;
+        if (SamePath(owner.object, object)) from = &owner;
+        if (SamePath(owner.object, destination)) to = &owner;
+      }
+      if (from == nullptr || to == nullptr || from->owner_kind != to->owner_kind || from->owner_id != to->owner_id) {
+        return arrow::Status::Invalid(HeldElsewhere(snap, destination, type));
+      }
+    }
     if (previous) *previous = ObjectRecords(snap, destination, type);
     // Install the destination's protections before DuckDB exposes the new name.
     // Keep the source protected until the rename commits (other transactions can
@@ -2598,6 +3271,103 @@ arrow::Result<CommandResult> RbacEngine::Execute(const RbacCommand& command, con
       return arrow::Status::OK();
     }));
     return Message(mapping_message);
+  }
+  if (const auto* c = std::get_if<NameHoldersCommand>(&command)) {
+    const ObjectType release_type = c->kind == NameHoldersCommand::Kind::kSchema ? ObjectType::kSchema
+                                    : c->kind == NameHoldersCommand::Kind::kView ? ObjectType::kView
+                                                                                  : ObjectType::kTable;
+    if (c->release) {
+      if (!actor.superuser) {
+        return AccessControlError("Hardcharger blocked RELEASE NAME: only an administrator frees a name");
+      }
+      if (c->target.parts.size() < (release_type == ObjectType::kSchema ? 2u : 3u)) {
+        return AccessControlError("RELEASE NAME needs the full name: catalog.schema" +
+                                  std::string(release_type == ObjectType::kSchema ? "" : ".name"));
+      }
+      ObjectPath path;
+      path.catalog = c->target.parts.front();
+      if (release_type == ObjectType::kSchema) {
+        path.schema_path.assign(c->target.parts.begin() + 1, c->target.parts.end());
+      } else {
+        path.schema_path.assign(c->target.parts.begin() + 1, c->target.parts.end() - 1);
+        path.object_name = c->target.parts.back();
+      }
+      std::string released;
+      ARROW_RETURN_NOT_OK(mutate([&](StoreTransaction& txn, const Snapshot& snap) -> arrow::Status {
+        released.clear();
+        std::string running;
+        for (const auto& [key, entry] : snap.holders()) {
+          if (!(InObject(entry.object, path, release_type, entry.type == ObjectType::kTrigger) ||
+                OwnerKey(entry.type, entry.object) == OwnerKey(release_type, path))) {
+            continue;
+          }
+          for (const auto& s : entry.servers) {
+            if (s == kHoldersUnknown || !snap.HolderRunning(s)) continue;
+            const std::string who = s == HolderHere(snap, entry.object.catalog) ? "this server" : s;
+            if (running.find(who) == std::string::npos) running += (running.empty() ? "" : ", ") + who;
+          }
+        }
+        // A running server's object would be left without records: it is dropped there.
+        if (!running.empty()) {
+          return AccessControlError("Hardcharger blocked RELEASE NAME: running servers hold an object of " +
+                                    path.ToString() + " (" + running +
+                                    "); drop it there. RELEASE NAME frees a name only servers that no longer run, "
+                                    "or servers not on record, hold");
+        }
+        if (const auto* servers = snap.HoldersOf(release_type, path)) {
+          for (const auto& s : *servers) {
+            released += (released.empty() ? "" : ", ") + (s == kHoldersUnknown ? std::string("servers not on record") : s);
+          }
+        }
+        // The name and (a schema) everything in it, on every server.
+        for (const auto& [key, entry] : snap.holders()) {
+          if (InObject(entry.object, path, release_type, entry.type == ObjectType::kTrigger) ||
+              OwnerKey(entry.type, entry.object) == OwnerKey(release_type, path)) {
+            ARROW_RETURN_NOT_OK(txn.ForgetHolders(entry.object, entry.type));
+          }
+        }
+        return RemoveObject(txn, snap, path, release_type);
+      }));
+      Log(LogLevel::kWarning, "an administrator freed a name on every server sharing the access-control store",
+          {{"object", path.ToString()}, {"holders", released}});
+      return Message("Released " + path.ToString() + (released.empty() ? "" : " (held by " + released + ")") +
+                     ": its records are forgotten, and its next creator owns it");
+    }
+    // The administrator sees every name; others the names they own.
+    auto snap = snapshot();
+    CommandResult result;
+    result.column_names = {"name", "type", "owner", "holders", "on_this_server"};
+    auto owner_name = [&](const OwnerRecord* owner) -> std::string {
+      if (owner == nullptr) return "";
+      if (owner->owner_kind == OwnerKind::kSystem) return "(administrator)";
+      if (owner->owner_kind == OwnerKind::kUser) {
+        const UserRecord* user = snap->FindUserById(owner->owner_id);
+        return user != nullptr ? user->name : owner->owner_id;
+      }
+      const RoleRecord* role = snap->FindRoleById(owner->owner_id);
+      return role != nullptr ? role->name : owner->owner_id;
+    };
+    const auto conflicts = HeldNameConflicts();
+    for (const auto& [key, entry] : snap->holders()) {
+      const OwnerRecord* owner =
+          entry.type == ObjectType::kTrigger ? snap->FindTriggerOwner(entry.object) : snap->FindOwner(entry.object);
+      if (!actor.superuser && (owner == nullptr || !snap->IsOwner(actor, *owner))) continue;
+      std::string servers;
+      for (const auto& s : entry.servers) servers += (servers.empty() ? "" : ", ") + s;
+      const bool conflict = std::any_of(conflicts.begin(), conflicts.end(), [&](const auto& k) {
+        return OwnerKey(k.second, k.first) == key;
+      });
+      result.rows.push_back({entry.object.ToString(), HolderTypeName(entry.type), owner_name(owner), servers,
+                             entry.servers.count(HolderHere(*snap, entry.object.catalog)) ? "held"
+                             : conflict && actor.superuser             ? "conflict"
+                                                                       : ""});
+    }
+    // Conflicts whose name has no holders entry left (released meanwhile) still show.
+    for (const auto& [object, type] : conflicts) {
+      if (snap->HoldersOf(type, object) != nullptr || !actor.superuser) continue;
+      result.rows.push_back({object.ToString(), HolderTypeName(type), owner_name(snap->FindOwner(object)), "", "conflict"});
+    }
+    return result;
   }
   if (std::holds_alternative<ShowTenantsCommand>(command)) {
     // The administrator sees every tenant; a tenant's users see their own.

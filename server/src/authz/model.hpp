@@ -5,8 +5,13 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <map>
+#include <string_view>
+#include <unordered_map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -286,6 +291,12 @@ struct Principal {
   // token's, it uses no system privilege (token_holds_no_system_privilege): no account
   // privilege (CREATE USER, ...), no policy exemption, and it never acts as System Admin.
   bool catalog_access_token = false;
+  // The administrator signed in as a node of this cluster (Identity::cluster_node): what
+  // it creates or drops changes no owner or grant record in the store.
+  bool cluster_node = false;
+  // A node's replay of another node's cluster object as its user (Identity::cluster_replay):
+  // what it creates or drops changes no owner or grant record either.
+  bool cluster_replay = false;
 
   static Principal Superuser(std::string name) {
     Principal p;
@@ -334,12 +345,88 @@ struct AccessRequest {
   ObjectType type = ObjectType::kTable;
   Privilege privilege = Privilege::kSelect;
   std::vector<std::string> columns;  // SELECT: the columns read
+  // CREATE of a name the catalog does not have: the records' owner of that name (a dropped
+  // object's, or another server's) gets no right from them to create it.
+  bool not_by_object_owner = false;
 };
 
 struct AccessDecision {
   bool allowed = false;
   std::string reason;           // which grant satisfied it, or what is missing
   std::string satisfying_role;  // role (or "owner") whose grant allowed it
+};
+
+// What the store says about the servers that use it (RbacStore::TouchHolder), as this server
+// read it: the inputs of Snapshot::SharedMode.
+struct ServerBeat {
+  int64_t seen_ms = 0;   // when it last said it runs; 0: it stopped cleanly
+  std::string instance;  // the process that said so
+};
+struct ServerState {
+  bool shared_store = false;   // a PostgreSQL store, which several servers may use
+  bool cluster_mode = false;   // this server is a node of a cluster whose membership is the store
+  bool identity_lost = false;  // another process took this server's holder row (RbacEngine::Beat)
+  std::string local_instance;  // this process
+  std::map<std::string, ServerBeat> servers;  // by holder id
+  int64_t loaded_at_ms = 0;    // when `servers` was read (wall clock)
+};
+
+// The servers holding an object of one name (Snapshot::holders).
+struct NameHolders {
+  ObjectPath object;
+  ObjectType type = ObjectType::kTable;
+  std::set<std::string> servers;
+};
+
+class Snapshot;
+
+// The engine publishes an ATTACH alias before committing its metadata. All
+// authorization snapshots on this instance consult the same pending aliases.
+class PendingAttachments {
+ public:
+  void BeginPlanning();
+  void EndPlanning();
+  class Inspection {
+   public:
+    ~Inspection();
+    Inspection(const Inspection&) = delete;
+    explicit operator bool() const { return owner_ != nullptr; }
+   private:
+    friend class PendingAttachments;
+    explicit Inspection(PendingAttachments* owner) : owner_(owner) {}
+    PendingAttachments* owner_;
+  };
+  // Identity-only inspection reads the public database OID and may publish its
+  // dependency even while a different transaction is changing the metadata.
+  enum class InspectionKind { kContents, kIdentity };
+  Inspection Inspect(const std::string& catalog, uint64_t token, InspectionKind kind = InspectionKind::kContents);
+  uint64_t Begin(const std::string& catalog, const std::string& metadata = {});
+  void NoteMetadata(const std::string& catalog, const std::string& metadata);
+  bool active() const { return active_.load(); }
+  void Classified(uint64_t token, const std::string& catalog, std::optional<std::string> holder);
+  void End(uint64_t token);
+  bool MayList(const std::string& catalog, uint64_t committing_token) const;
+  bool Conflicts(const Snapshot& snapshot, ObjectType type, const ObjectPath& object) const;
+
+ private:
+  mutable std::mutex mutex_;
+  struct Source {
+    bool primary = false;
+    bool identified = false;
+    std::optional<std::string> holder;  // a service or session catalog does not register holders
+  };
+  std::map<std::string, std::map<uint64_t, Source>> aliases_;
+  // Each change covers both its public name and the metadata catalog a lake
+  // opens internally. A replacement may close the previous dependency too.
+  std::map<std::string, std::string> metadata_;
+  std::map<uint64_t, std::set<std::string>> scopes_;
+  bool EligibleLocked(const std::string& scope, uint64_t token) const;
+  bool MayListLocked(const std::string& catalog, uint64_t token) const;
+  uint64_t next_token_ = 0;
+  std::atomic<bool> active_{false};
+  std::condition_variable changed_;
+  size_t planning_ = 0;
+  size_t inspecting_ = 0;
 };
 
 class Snapshot {
@@ -361,6 +448,12 @@ class Snapshot {
 
   int64_t version() const { return version_; }
 
+  // Share unchanged rows and lookup indexes across heartbeat, conflict and version changes.
+  std::shared_ptr<Snapshot> WithVersion(int64_t version) const;
+  // During construction only, when no owner or holder key changed.
+  void ReuseNames(const Snapshot& base);
+  void SetOwners(std::vector<OwnerRecord> owners);
+
   // This snapshot as `version`, with the owner record of `object` (of `type`) replaced by
   // `owner` (nullptr: removed): what the store holds after one owner change committed on
   // top of this one.
@@ -372,23 +465,63 @@ class Snapshot {
   const UserRecord* FindUserById(const std::string& id) const;
   const RoleRecord* FindRoleByName(const std::string& name) const;
   const RoleRecord* FindRoleById(const std::string& id) const;
-  const std::vector<UserRecord>& users() const { return users_; }
-  const std::vector<RoleRecord>& roles() const { return roles_; }
-  const std::vector<MembershipRecord>& memberships() const { return memberships_; }
-  const std::vector<ObjectGrantRecord>& grants() const { return grants_; }
-  const std::vector<OwnerRecord>& owners() const { return owners_; }
-  const std::vector<SystemPrivilegeRecord>& system_privileges() const { return system_privileges_; }
-  const std::vector<RowPolicyRecord>& row_policies() const { return row_policies_; }
-  const std::vector<MaskingPolicyRecord>& masking_policies() const { return masking_policies_; }
-  const std::vector<MaskBindingRecord>& mask_bindings() const { return mask_bindings_; }
-  const std::vector<TenantRecord>& tenants() const { return tenants_; }
-  const std::vector<CatalogTenantRecord>& catalog_tenants() const { return catalog_tenants_; }
-  const std::vector<GroupMappingRecord>& group_mappings() const { return group_mappings_; }
-  const std::vector<ScopedTokenRecord>& scoped_tokens() const { return scoped_tokens_; }
+  const std::vector<UserRecord>& users() const { return records_->users; }
+  const std::vector<RoleRecord>& roles() const { return records_->roles; }
+  const std::vector<MembershipRecord>& memberships() const { return records_->memberships; }
+  const std::vector<ObjectGrantRecord>& grants() const { return records_->grants; }
+  const std::vector<OwnerRecord>& owners() const { return names_->owners; }
+  // The servers holding an object of a name in a catalog each server holds its own copy of
+  // (a store servers share): by OwnerKey. A name with no entry: none on record. The entry
+  // kHoldersUnknown stands for "held by servers not on record" (a name recorded before the
+  // store kept holders): such a name is never taken as free.
+  const std::map<std::string, NameHolders>& holders() const { return *holders_; }
+  const std::set<std::string>* HoldersOf(ObjectType type, const ObjectPath& object) const;
+  void SetHolders(std::map<std::string, NameHolders> holders) {
+    holders_ = std::make_shared<const std::map<std::string, NameHolders>>(std::move(holders));
+  }
+  // This server, as a holder.
+  const std::string& local_holder() const { return local_holder_; }
+  void SetLocalHolder(std::string holder) { local_holder_ = std::move(holder); }
+  // This server's objects whose name another principal made first on another server
+  // (RbacEngine::ReconcileHeldNames), by OwnerKey: that principal's records (owner, grants)
+  // don't apply to them here (Check). Row policies and masks still do.
+  bool ConflictHere(ObjectType type, const ObjectPath& object) const;
+  void SetConflicts(std::shared_ptr<const std::set<std::string>> conflicts) { conflicts_ = std::move(conflicts); }
+  void SetPendingAttachments(std::shared_ptr<PendingAttachments> pending) { pending_ = std::move(pending); }
+  // Whether holder `server` may still hold its names: a database file's ("db:") or a shared
+  // database's ("dbx:") always (their objects outlive the process; freeing them is RELEASE
+  // NAME); any other server unless it stopped (RbacStore::TouchHolder). A server that crashed
+  // holds them until RELEASE NAME.
+  bool HolderLive(const std::string& server) const;
+  // Whether `server` said it runs within kHolderLeaseMs (this server: always).
+  bool HolderRunning(const std::string& server) const;
+  // Whether several servers use this store now: it is PostgreSQL and this server is a cluster
+  // node, or another process said it runs within kHolderLeaseMs, or this server's identity
+  // is in doubt. Then users don't create objects in this server's own catalogs (the plan
+  // check), and the holders' rules apply (conflicts, names held elsewhere). Otherwise this
+  // server is alone: holders are only recorded.
+  bool SharedMode() const;
+  bool identity_lost() const { return server_state_ != nullptr && server_state_->identity_lost; }
+  void SetServerState(std::shared_ptr<const ServerState> state) { server_state_ = std::move(state); }
+  const std::shared_ptr<const ServerState>& server_state() const { return server_state_; }
+  // This snapshot with `state` instead (the registry read again without a data change).
+  std::shared_ptr<const Snapshot> WithServerState(std::shared_ptr<const ServerState> state) const;
+  std::shared_ptr<const Snapshot> WithConflicts(std::shared_ptr<const std::set<std::string>> conflicts) const;
+  static constexpr int64_t kHolderLeaseMs = 20 * 1000;
+  static constexpr int64_t kHolderBeatMs = 5 * 1000;
+  const std::vector<SystemPrivilegeRecord>& system_privileges() const { return records_->system_privileges; }
+  const std::vector<RowPolicyRecord>& row_policies() const { return records_->row_policies; }
+  const std::vector<MaskingPolicyRecord>& masking_policies() const { return records_->masking_policies; }
+  const std::vector<MaskBindingRecord>& mask_bindings() const { return records_->mask_bindings; }
+  const std::vector<TenantRecord>& tenants() const { return records_->tenants; }
+  const std::vector<PrincipalTenantRecord>& principal_tenants() const { return records_->principal_tenants; }
+  const std::vector<CatalogTenantRecord>& catalog_tenants() const { return records_->catalog_tenants; }
+  const std::vector<GroupMappingRecord>& group_mappings() const { return records_->group_mappings; }
+  const std::vector<ScopedTokenRecord>& scoped_tokens() const { return records_->scoped_tokens; }
   // The SYSTEM ADMIN grants that count: to a system-scope user, or to a system-scope role
   // that is not built in. A record that names anything else (a principal that is gone, a
   // tenant's, PUBLIC) is left out when the snapshot is made, so it gives nothing.
-  const std::vector<SystemAdminRecord>& system_admins() const { return system_admins_; }
+  const std::vector<SystemAdminRecord>& system_admins() const { return records_->system_admins; }
   // The user's password must be changed before anything else (its temporary-password record,
   // when it was made for the password the user has now); nullptr when not.
   const PasswordResetRecord* PasswordMustChange(const std::string& user_id) const;
@@ -397,7 +530,7 @@ class Snapshot {
   // used this password is held by it (its credential is the password's fingerprint).
   PasswordStanding PasswordStandingOf(const std::string& user_id, int64_t max_age_days,
                                       int64_t temporary_max_age_hours, int64_t now_ms) const;
-  const std::vector<PasswordResetRecord>& password_resets() const { return password_resets_; }
+  const std::vector<PasswordResetRecord>& password_resets() const { return records_->password_resets; }
   const ScopedTokenRecord* FindScopedToken(const std::string& id) const;
   // The scope of a token that still stands for `user_id` at `now` (its user's
   // own, unexpired, and every token it was minted under still there).
@@ -603,26 +736,40 @@ class Snapshot {
   // disabled user and a tenant's user.
   std::set<std::string> AdministratorGrantedRolesOf(const Principal& principal) const;
 
+  struct Names {
+    std::vector<OwnerRecord> owners;
+    std::unordered_map<std::string, size_t> index;
+  };
+  struct Records {
+    std::vector<UserRecord> users;
+    std::map<ProviderIdentity, size_t> user_by_identity;
+    std::vector<RoleRecord> roles;
+    std::vector<MembershipRecord> memberships;
+    std::vector<ObjectGrantRecord> grants;
+    std::vector<SystemPrivilegeRecord> system_privileges;
+    std::vector<RowPolicyRecord> row_policies;
+    std::vector<MaskingPolicyRecord> masking_policies;
+    std::vector<MaskBindingRecord> mask_bindings;
+    std::vector<TenantRecord> tenants;
+    std::vector<PrincipalTenantRecord> principal_tenants;
+    std::vector<CatalogTenantRecord> catalog_tenants;
+    std::vector<GroupMappingRecord> group_mappings;
+    std::vector<ScopedTokenRecord> scoped_tokens;
+    std::vector<SystemAdminRecord> system_admins;
+    std::vector<PasswordResetRecord> password_resets;
+    std::map<std::string, size_t> user_by_key, user_by_id, role_by_key, role_by_id;
+    std::map<std::string, std::vector<const ObjectGrantRecord*>> grants_by_role;
+  };
+  // The constructor alone fills these records. Each published snapshot is immutable.
+  std::shared_ptr<Records> records_ = std::make_shared<Records>();
+  std::shared_ptr<const Names> names_;
+  std::shared_ptr<const std::map<std::string, NameHolders>> holders_ =
+      std::make_shared<const std::map<std::string, NameHolders>>();
   int64_t version_;
-  std::vector<UserRecord> users_;
-  std::map<ProviderIdentity, size_t> user_by_identity_;
-  std::vector<RoleRecord> roles_;
-  std::vector<MembershipRecord> memberships_;
-  std::vector<ObjectGrantRecord> grants_;
-  std::vector<OwnerRecord> owners_;
-  std::vector<SystemPrivilegeRecord> system_privileges_;
-  std::vector<RowPolicyRecord> row_policies_;
-  std::vector<MaskingPolicyRecord> masking_policies_;
-  std::vector<MaskBindingRecord> mask_bindings_;
-  std::vector<TenantRecord> tenants_;
-  std::vector<PrincipalTenantRecord> principal_tenants_;
-  std::vector<CatalogTenantRecord> catalog_tenants_;
-  std::vector<GroupMappingRecord> group_mappings_;
-  std::vector<ScopedTokenRecord> scoped_tokens_;
-  std::vector<SystemAdminRecord> system_admins_;
-  std::vector<PasswordResetRecord> password_resets_;
-  std::map<std::string, size_t> user_by_key_, user_by_id_, role_by_key_, role_by_id_;
-  std::map<std::string, std::vector<const ObjectGrantRecord*>> grants_by_role_;
+  std::string local_holder_;
+  std::shared_ptr<const ServerState> server_state_;
+  std::shared_ptr<const std::set<std::string>> conflicts_;
+  std::shared_ptr<PendingAttachments> pending_;
 };
 
 // Case-folded key for an object path, used for owner lookup and dedupe.
@@ -631,5 +778,39 @@ std::string ObjectKey(const ObjectPath& path);
 // The key an owner record is stored and found under: ObjectKey for a table, view or
 // schema; a trigger's lives in a key space of its own.
 std::string OwnerKey(ObjectType type, const ObjectPath& path);
+
+// The holder entry of a name recorded before the store kept holders (Snapshot::holders).
+inline constexpr const char* kHoldersUnknown = "*";
+// What a catalog is to servers sharing an access-control store (README "Names on a store servers
+// share"): what decides who holds its names and whether users create objects in it there.
+enum class CatalogClass {
+  kSession,  // temp: a session's own objects
+  kLocal,    // this server's own: memory, a DuckDB or SQLite file, anything not told apart below
+  kNetwork,  // a PostgreSQL or MySQL database named by host, port and database (several servers
+             // may attach it; a database on this host counts too, its host may be a sidecar's)
+  kLake,     // a DuckLake whose metadata is not a local file
+  kService,  // an Iceberg REST catalog, MotherDuck
+};
+// `type` as DuckDB names it, `path` as duckdb_databases() shows it (credentials and all: only
+// ever hashed). Anything this can't tell is kLocal (the strictest).
+CatalogClass ClassifyCatalog(std::string_view name, std::string_view type, std::string_view path);
+// Who holds the names of a catalog of that class: a network database or lake as itself
+// ("dbx:" and a hash of its type, host, port and database: every server attaching it is the
+// same holder), a local one as this server (`local_holder`), a session's or a service's: "".
+std::string CatalogHolder(CatalogClass cls, std::string_view type, std::string_view path,
+                          const std::string& local_holder);
+// Whether a principal other than the administrator may create an object of `type` in a
+// catalog of class `cls` while several servers share the store (Snapshot::SharedMode): in a
+// session's, a lake's or a service's catalog; in a local DuckDB catalog only a macro, view or
+// type (`replayed_kind`) on a cluster node (the cluster's object log makes those on every node).
+bool UsersCreateInSharedMode(CatalogClass cls, std::string_view catalog_type, bool replayed_kind, bool cluster_mode);
+// The refusal for the rest.
+std::string LocalCatalogRefusal(const std::string& catalog);
+// (ClassifyCatalog and its siblings are defined in enforcement.cc.)
+
+// A conflict entry (Snapshot::ConflictHere) for every object of a catalog.
+std::string CatalogConflictKey(const std::string& catalog);
+// Whether a holder's names outlive its process: a database file's or a shared database's.
+bool HolderPersists(const std::string& holder);
 
 }  // namespace hardcharger::authz

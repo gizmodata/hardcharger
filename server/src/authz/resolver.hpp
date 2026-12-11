@@ -36,6 +36,14 @@ class SessionObjectResolver : public ObjectResolver {
   arrow::Status CheckMaskBinding(const ResolvedObject& table, const std::string& column,
                                  const MaskingPolicyRecord& policy) override;
 
+  // A regular view over one source, with row-preserving projections and the
+  // same catalog bindings it has under DuckDB's view binder.
+  struct ScanView {
+    std::string sql;
+    std::vector<std::string> columns;
+  };
+  std::optional<ScanView> ResolveScanView(const QualifiedName& name);
+
   // Does `name` (as a FROM clause names it) find a table macro, as DuckDB would?
   bool IsTableMacro(const QualifiedName& name);
   // Copies of the definitions (one per overload) of the user macro `name` finds: a table

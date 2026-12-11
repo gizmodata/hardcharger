@@ -11,3 +11,8 @@ def test_store_unit_tests_pass():
                                           "Redaction.SharedHelperMasksEveryConnectionStringForm")
     assert len(results) == 11, results
     assert all(results.values()), results
+
+
+def test_snapshot_notifications_respect_publication_order():
+    results = run_unit_tests(gtest_filter="SnapshotNotificationTest.*")
+    assert len(results) == 2 and all(results.values()), results

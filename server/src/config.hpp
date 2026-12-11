@@ -7,14 +7,24 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace hardcharger {
 
+struct LocalClusterPlan;  // local_cluster.hpp
+
 // The request header a reverse proxy carries trusted_proxy_secret in. Always removed from a
 // request before anything reads it.
 inline constexpr const char* kTrustedProxySecretHeader = "X-Hardcharger-Proxy-Secret";
+
+inline constexpr int64_t kInitialBloomMaxBytes = 4LL << 20;
+inline constexpr int64_t kMaxBloomBytes = 64LL << 20;
+inline constexpr int64_t kDefaultBloomMaxBytes = kMaxBloomBytes;
+// bitstring_agg permits at most one billion bits. 64 MiB is the largest
+// power-of-two filter the current SQL builder can represent.
+inline constexpr bool ValidBloomMaxBytes(int64_t bytes) { return bytes >= 8192 && bytes <= kMaxBloomBytes; }
 
 struct Config {
   // Listener
@@ -87,6 +97,9 @@ struct Config {
   // An identity provider's keys: this JWKS, else the one
   // token_allowed_issuer's OpenID configuration names (with an audience and no PEM key).
   std::string token_jwks_uri;
+  // CA certificates (PEM) trusted, in addition to the system's, for the HTTPS calls to the
+  // identity provider (OpenID discovery, JWKS, the OAuth token endpoint), and for nothing else.
+  std::string token_issuer_ca_file;
   // Under access control: a verified sign-in token (not an administrator's) whose user the
   // store lacks creates it, with no grants, when the token's issuer is
   // token_auto_provision_issuer (default: token_allowed_issuer).
@@ -158,12 +171,66 @@ struct Config {
   std::string rbac_opa_url;         // Open Policy Agent decision URL also asked; empty: none
   int64_t rbac_opa_timeout_ms = 2000;
   int64_t rbac_store_timeout_seconds = 10;     // longest one store round trip may take
+  int64_t rbac_store_startup_timeout_seconds = 60;  // retry opening the store at startup this long; 0 = once
   int64_t rbac_max_snapshot_age_seconds = 0;   // store down: refuse store users after this; 0 = never
   bool rbac_store_shared = false;              // several clusters may share the store
   std::string audit_chain_key;      // seals access-control audit records (HMAC-SHA256)
 
-  // Identity of this deployment
+  // Cluster: this deployment's identity, and the node-to-node listener through which the
+  // replicas of one cluster see each other (membership now; distributed queries later).
   std::string cluster_id;  // a UUID shared by a cluster's replicas; empty if unset
+  bool cluster_enabled = true;  // false: retain settings but start no cluster listener or membership
+  std::string cluster_node_name;  // this node's stable name in the cluster; empty: the host name
+  int64_t cluster_port = 0;       // the node-to-node listener; 0: this server joins no cluster
+  std::string cluster_advertise_url;  // how peers reach this node; empty: https://<host name>:<cluster_port>
+  // The base URL clients reach this node's client port at (https://host:port/chargewire):
+  // a client that asks for it then reads this node's share of a distributed scan here,
+  // straight from the node. Empty: its shares go through the coordinator.
+  std::string cluster_client_url;
+  std::string cluster_ca_cert;    // PEM CA that every node certificate chains to
+  std::string cluster_cert;       // this node's certificate chain (PEM): SAN URI hardcharger://<cluster_id>/<node>
+  std::string cluster_key;        // its private key (PEM)
+  std::string cluster_crl_file;   // PEM CRLs for node certificates; empty: none
+  // Where a node certificate carries the node's identity: san_uri (hardcharger://<cluster_id>/<node>,
+  // what cluster-cert writes) or subject_cn (the node's name as the CN, what tools that
+  // cannot write a URI SAN, Helm's genSignedCert among them, can issue).
+  std::string cluster_identity_source = "san_uri";
+  bool cluster_insecure_peers = false;      // development: a plaintext cluster port, trust by secret_key alone
+  std::vector<std::string> cluster_peers;   // static membership: the other nodes' cluster URLs
+  std::string cluster_role = "both";        // coordinator | worker | both
+  // A cluster on this machine for trying distributed queries (local_cluster.hpp): this server
+  // and local_cluster - 1 workers it starts as child processes. 0: off.
+  int64_t local_cluster = 0;
+  std::string local_cluster_directory;  // empty: beside the database (or under the temp directory)
+  // What --local-cluster decided at load time (ports, certificates, shares); null when off.
+  std::shared_ptr<const LocalClusterPlan> local_cluster_plan;
+  int64_t cluster_heartbeat_seconds = 2;    // how often a node records itself and reads the others
+  int64_t cluster_exchange_port = 0;        // the exchange connections' port (0: any free one)
+  // How exchanged rows travel: direct (node-to-node connections), object_store (through
+  // cluster_exchange_location; the nodes never connect to each other) or auto (object_store
+  // when some node can't reach another's exchange port, else direct).
+  std::string cluster_exchange_mode = "direct";
+  std::string cluster_exchange_location;     // s3://, gs://, azure:// URL prefix or a local directory
+  int64_t cluster_exchange_object_wait_seconds = 300;    // a consumer's wait for the producing stage
+  int64_t cluster_exchange_object_retention_hours = 24;  // the sweeper removes statement prefixes older than this
+  std::string cluster_distribution = "auto";  // auto | off | force: whether statements run across the nodes
+  int64_t cluster_exchange_bloom_max_bytes = kDefaultBloomMaxBytes;
+  // A cap on the staged rows a node holds for distributed statements; past it they spill to
+  // Arrow files in the server's private scratch directory (or under cluster_spill_directory).
+  // 0: no cap of their own (they live in the engine's buffer pool, under the memory limit).
+  int64_t cluster_stage_memory_bytes = 0;
+  std::string cluster_spill_directory;  // parent for private spill directories; empty: server scratch
+  // A node drops a result stream another node asked for once that node has taken none of
+  // it for this long: its reader is taken for gone. A reader that is only held back takes a
+  // little of each stream a quarter of this apart (MergedStreams, sql_functions.cc).
+  int64_t cluster_stream_idle_seconds = 60;
+  // A node that others wait for and that does not answer on its cluster port, or sends
+  // nothing (no rows, no heartbeat) on its exchange connections, for this long is given up.
+  int64_t cluster_node_timeout_seconds = 30;
+  // The files the nodes write for a distributed INSERT or CREATE TABLE AS that never commits
+  // (its coordinator died) are removed once they are this old; a write that takes longer than
+  // half of it to write its files fails rather than commit (write_orphans.hpp).
+  int64_t cluster_write_orphan_lease_seconds = 86400;
 
   // Operations
   std::string log_level = "info";  // debug, info, warning, error
@@ -233,6 +300,13 @@ struct Loaded {
 Loaded LoadConfig(int argc, char** argv);
 
 std::string Usage();
+
+// For a local cluster's workers (local_cluster.hpp): the flags (--name=value) of the cluster
+// tuning options this configuration sets to other than their defaults, which every node of a
+// cluster should agree on; and every option's environment variable name (HARDCHARGER_NAME),
+// plus HARDCHARGER_CONFIG and HARDCHARGER_NO_BANNER, none of which a worker inherits.
+std::vector<std::string> LocalClusterForwardedFlags(const Config& config);
+std::vector<std::string> LocalClusterOptionVariables();
 
 // Every option as JSON (name, group, flag, env, yaml_key, type, default, description), for
 // generated documentation: --print-options-json.

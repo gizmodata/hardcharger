@@ -204,6 +204,47 @@ class ServerFileGuard : public dd::FileSystem {
     return Local().CanonicalizePath(path, opener);
   }
 
+  // ---- Open files ----
+  // A file opened here is the local file system's own (OpenFileExtended above checked the
+  // path and passed it on), and what is asked of an open file goes to the file system that
+  // opened it: also when the caller asks the file system it found for the path, which is
+  // this one (as DuckDB's avro reader asks a file's size), and not the handle's.
+  void Read(dd::FileHandle& handle, void* buffer, int64_t nr_bytes, dd::idx_t location) override {
+    handle.file_system.Read(handle, buffer, nr_bytes, location);
+  }
+  void Write(dd::FileHandle& handle, void* buffer, int64_t nr_bytes, dd::idx_t location) override {
+    handle.file_system.Write(handle, buffer, nr_bytes, location);
+  }
+  int64_t Read(dd::FileHandle& handle, void* buffer, int64_t nr_bytes) override {
+    return handle.file_system.Read(handle, buffer, nr_bytes);
+  }
+  int64_t Write(dd::FileHandle& handle, void* buffer, int64_t nr_bytes) override {
+    return handle.file_system.Write(handle, buffer, nr_bytes);
+  }
+  bool Trim(dd::FileHandle& handle, dd::idx_t offset_bytes, dd::idx_t length_bytes) override {
+    return handle.file_system.Trim(handle, offset_bytes, length_bytes);
+  }
+  int64_t GetFileSize(dd::FileHandle& handle) override { return handle.file_system.GetFileSize(handle); }
+  dd::timestamp_t GetLastModifiedTime(dd::FileHandle& handle) override { return handle.file_system.GetLastModifiedTime(handle); }
+  std::string GetVersionTag(dd::FileHandle& handle) override { return handle.file_system.GetVersionTag(handle); }
+  dd::optional<dd::timestamp_t> GetCacheValidUntil(dd::FileHandle& handle) override {
+    return handle.file_system.GetCacheValidUntil(handle);
+  }
+  dd::FileType GetFileType(dd::FileHandle& handle) override { return handle.file_system.GetFileType(handle); }
+  dd::FileMetadata Stats(dd::FileHandle& handle) override { return handle.file_system.Stats(handle); }
+  void Truncate(dd::FileHandle& handle, int64_t new_size) override { handle.file_system.Truncate(handle, new_size); }
+  void FileSync(dd::FileHandle& handle) override { handle.file_system.FileSync(handle); }
+  void AbortFileWrite(dd::FileHandle& handle) override { handle.file_system.AbortFileWrite(handle); }
+  void Seek(dd::FileHandle& handle, dd::idx_t location) override { handle.file_system.Seek(handle, location); }
+  void Reset(dd::FileHandle& handle) override { handle.file_system.Reset(handle); }
+  dd::idx_t SeekPosition(dd::FileHandle& handle) override { return handle.file_system.SeekPosition(handle); }
+  dd::FileWriteMode GetWriteMode(dd::FileHandle& handle) override { return handle.file_system.GetWriteMode(handle); }
+  bool CanSeek() override { return Local().CanSeek(); }
+  bool OnDiskFile(dd::FileHandle& handle) override { return handle.file_system.OnDiskFile(handle); }
+  bool TryGetNetworkThroughput(dd::FileHandle& handle, dd::NetworkThroughputEstimate& result) override {
+    return handle.file_system.TryGetNetworkThroughput(handle, result);
+  }
+
  private:
   static bool StartsWithFile(const std::string& path) {
     return path.size() >= 5 && (path[0] == 'f' || path[0] == 'F') && dd::StringUtil::CIEquals(path.substr(0, 5), "file:");

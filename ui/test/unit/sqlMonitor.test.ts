@@ -65,6 +65,7 @@ describe("monitor sorting", () => {
     session_id: "s",
     username: "admin",
     sql_text: "SELECT 1",
+    distribution: null,
     status: "success",
     error_message: null,
     cancel_reason: null,

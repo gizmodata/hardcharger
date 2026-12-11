@@ -43,6 +43,11 @@
 #include "chargewire/backend.hpp"
 #include "thread_annotations.hpp"
 
+namespace duckdb {
+class ClientContext;
+struct AttachInfo;
+}
+
 namespace hardcharger::authz {
 
 class RbacEngine;
@@ -64,6 +69,13 @@ struct Options {
   std::chrono::milliseconds poll_interval{1000};
   // The longest one store round trip may take (rbac_store_timeout_seconds).
   std::chrono::milliseconds store_timeout{10000};
+  // How long opening the store is retried while it can't be reached
+  // (rbac_store_startup_timeout_seconds); 0: one attempt.
+  std::chrono::seconds store_startup_timeout{0};
+  // This server's name as a holder of per-server names on a store servers share
+  // (Snapshot::holders): stable across restarts.
+  std::string server_holder;
+  bool cluster_mode = false;  // RbacEngine::Options::cluster_mode
   // This server's cluster_id: the store must belong to it unless store_shared.
   std::string cluster_id;
   bool store_shared = false;  // rbac_store_shared
@@ -117,6 +129,13 @@ class PasswordAttempt {
 using PasswordAttempts =
     std::function<std::unique_ptr<PasswordAttempt>(const std::string& user_name, const std::string& session_id)>;
 
+// Ends the server's session `session_id` (its Chargewire id) after access control ended it:
+// the session leaves the session listings and frees its place at once, and a later request
+// on it gets `why` (session_ended). Called on the thread that saw the change (a statement's,
+// or the store poller's), with no access-control lock held; the session's own statement may
+// be the one running there (a user who changed their own password).
+using SessionEnder = std::function<void(const std::string& session_id, const chargewire::Error& why)>;
+
 // One catalog_access rule of a sign-in token: a catalog name or glob ('*', '?') and
 // "read", "write" or "none". The first rule that matches a catalog decides.
 struct CatalogAccessRule {
@@ -145,6 +164,14 @@ struct Identity {
   // The session's Chargewire id (s_...), for audit records; empty for the server's own
   // sessions (the init SQL's).
   std::string session_id{};
+  // The administrator signed in as a node of this cluster (the cluster_node claim): the
+  // session replays what another node ran (cluster objects), so it writes no owner or
+  // grant records; the node that ran the statement first wrote them to the shared store.
+  bool cluster_node = false;
+  // A node's replay of a cluster object as the user who made it (sessions.hpp
+  // kClusterReplayClaim): checked as that user, and like cluster_node it writes no owner or
+  // grant records.
+  bool cluster_replay = false;
 };
 
 // The store user attribute that keeps a provisioned user's token sign-ins readonly
@@ -255,6 +282,37 @@ void BindDuckLakePlanGuard(duckdb_v2_connection_handle connection);
 // grammar or write files. Never GLOBAL.
 bool ReadOnlySessionMaySet(duckdb_v2_connection_handle connection, std::string_view sql);
 
+class CatalogAdoption {
+ public:
+  ~CatalogAdoption();
+  void Attached(duckdb_v2_connection_handle connection);
+  void Commit(duckdb_v2_connection_handle connection);
+
+ private:
+  friend class AccessControl;
+  CatalogAdoption(std::shared_ptr<RbacEngine> engine, std::string alias, std::string metadata, std::vector<std::string> hidden);
+  std::shared_ptr<RbacEngine> engine_;
+  std::string alias_;
+  std::string metadata_;
+  std::vector<std::string> hidden_;
+  uint64_t token_;
+  std::optional<uint64_t> database_id_;
+};
+
+class AccessControl;
+class CatalogMutation {
+ public:
+  ~CatalogMutation();
+  std::shared_ptr<CatalogAdoption> Bound(const std::string& alias, duckdb::ClientContext& context, const duckdb::AttachInfo* info);
+ private:
+  friend class AccessControl;
+  CatalogMutation(AccessControl& access, std::shared_ptr<RbacEngine> engine, bool multiple);
+  AccessControl& access_;
+  std::shared_ptr<RbacEngine> engine_;
+  bool multiple_;
+  bool planning_ = true;
+};
+
 class AccessControl {
  public:
   // Opens the store and loads it. Throws std::runtime_error (never quoting the store's
@@ -278,6 +336,14 @@ class AccessControl {
   // The catalogs the server keeps for itself (instrumentation, logs): sessions bound
   // after this see them only as the administrator.
   void SetHiddenCatalogs(std::vector<std::string> catalogs);
+
+  // On a store servers share: the names this server holds of every catalog each server holds
+  // its own copy of (RbacEngine::ReconcileHeldNames). Run after the init SQL (`startup`) and
+  // after each ATTACH, on a connection of the server's own (not a session's: it lists every
+  // catalog). Logged, never thrown: a store that does not answer leaves them for the next time.
+  void ReconcileHeldNames(duckdb_v2_connection_handle connection, bool startup);
+  std::shared_ptr<CatalogAdoption> BeginCatalogAttachment(const std::string& alias, const std::string& metadata);
+  std::shared_ptr<CatalogMutation> PrepareCatalogMutation(bool multiple = false);
 
   // Without a store: catalog_access rules only (Options::catalog_rules_only).
   bool catalog_rules_only() const { return catalog_rules_only_; }
@@ -351,7 +417,9 @@ class AccessControl {
     std::string user_id;
     std::string tenant_id;
   };
-  TokenStanding CheckToken(const Identity& who) const;
+  // With `ending_session` (a request that only closes one of the token's sessions), a
+  // changed password doesn't refuse the token; everything else still does.
+  TokenStanding CheckToken(const Identity& who, bool ending_session = false) const;
 
   // A sign-in with this credential (Identity::credential) is to a temporary password: its
   // sessions run nothing but the statement that changes it (SessionGuard::PasswordMustChange).
@@ -375,6 +443,15 @@ class AccessControl {
   };
   StoreHealth store_health() const;
 
+  // The store's format, its data version (read now; nullopt when the store doesn't answer)
+  // and the data version of the snapshot this server enforces (hardcharger_server_info()).
+  struct StoreVersions {
+    std::string schema_version;
+    std::optional<int64_t> data_version;
+    int64_t loaded_data_version = 0;
+  };
+  StoreVersions store_versions() const;
+
   // The login guard's sign-in records in the store (login_events.hpp); see RbacStore.
   arrow::Status AppendLoginEvents(const std::vector<LoginEventRecord>& events);
   arrow::Result<std::vector<LoginEventRecord>> LoginEventsSince(int64_t since_ms);
@@ -388,8 +465,15 @@ class AccessControl {
   void SetSignInSummaries(SignInSummaries summaries);
   // Where a user's own password change asks the login guard (unset: nothing limits it).
   void SetPasswordAttempts(PasswordAttempts attempts);
+  // What ends a session in the server when access control ends it (unset: the session only
+  // refuses every later request, and stays listed until its client closes it or it idles out).
+  // Returns once no call of the ender it replaces is running (they run under the same lock),
+  // so what that ender reaches may go once this returns. The ender must not end a session
+  // through access control itself.
+  void SetSessionEnder(SessionEnder ender);
 
  private:
+  friend class SnapshotNotificationTest;
   void OnSnapshot(const Snapshot& snapshot);
   void EndSessionsOf(const std::string& user_id, const std::string& reason);
   friend class SessionGuard;
@@ -406,6 +490,8 @@ class AccessControl {
   PasswordStanding StandingOf(const Snapshot& snapshot, const std::string& user_id) const;
   int64_t password_max_age_days_ = 0;
   int64_t password_temporary_max_age_hours_ = 0;
+  Mutex ender_mutex_;
+  SessionEnder session_ender_ HC_GUARDED_BY(ender_mutex_);
   Mutex sessions_mutex_;
   std::vector<std::weak_ptr<SessionGuard>> sessions_ HC_GUARDED_BY(sessions_mutex_);
   // The snapshot sessions were last compared with.
@@ -462,6 +548,16 @@ class SessionGuard : public std::enable_shared_from_this<SessionGuard> {
   chargewire::StatementOutcome Execute(std::string_view sql, bool has_parameters,
                                     const std::function<chargewire::StatementOutcome()>& run,
                                     const boost::json::value& parameters = {});
+
+  // The pre-bind gate alone, for a statement about to be bound without Execute: the cluster's
+  // planner binds a statement as its caller to place it, before the run that Execute checks.
+  // CheckBeforePlanning refuses, and audits the refusal, exactly as Execute would before
+  // `run` (for a statement that is planned and never run: EXPLAIN DISTRIBUTED). MayBind only
+  // says whether Execute would get as far as `run`: a statement it will refuse is left
+  // unplanned, and Execute refuses, audits and records it as on one node. An access-control
+  // statement, which nothing binds, passes both.
+  void CheckBeforePlanning(std::string_view sql);
+  bool MayBind(std::string_view sql);
 
   // Prepares one statement: an access-control statement is kept to run at execution;
   // anything else passes the pre-bind gate and is prepared by `prepare`.

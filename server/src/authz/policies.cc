@@ -311,7 +311,7 @@ class PolicyRewriter {
  public:
   PolicyRewriter(dd::ClientContext& context, std::shared_ptr<const Snapshot> snapshot,
                  const Principal& principal, const TriggerBodies& trigger_bodies,
-                 std::set<std::string>* exemptions_used)
+                 std::set<std::string>* exemptions_used, bool* applied = nullptr)
       : context_(context),
         snapshot_owner_(std::move(snapshot)),
         snapshot_(*snapshot_owner_),
@@ -321,7 +321,8 @@ class PolicyRewriter {
         restricted_(snapshot_.RestrictsCatalogs(principal)),
         exempt_rows_(snapshot_.ExemptFromPolicies(principal, SystemPrivilege::kExemptRowPolicies)),
         exempt_masks_(snapshot_.ExemptFromPolicies(principal, SystemPrivilege::kExemptMaskingPolicies)),
-        exemptions_used_(exemptions_used) {}
+        exemptions_used_(exemptions_used),
+        applied_(applied) {}
 
   void Rewrite(dd::unique_ptr<dd::LogicalOperator>& plan, bool body = false) {
     entered_body_ = body;
@@ -747,6 +748,7 @@ class PolicyRewriter {
     const auto policies = RowPolicies(path);
     const auto masks = Masks(path);
     if (policies.empty() && masks.empty()) return;
+    if (applied_) *applied_ = true;
 
     // Bind policy SQL against this scan, as DuckDB's binder would: column
     // references resolve to the scan's columns (and add any it lacks). Its functions and
@@ -901,6 +903,7 @@ class PolicyRewriter {
   const bool exempt_rows_;
   const bool exempt_masks_;
   std::set<std::string>* exemptions_used_;  // where to note an exemption that applied, or null
+  bool* applied_;  // set when a row policy or a mask applies to a scan, or null
   // This rewriter is a trigger body's, for its owner.
   bool entered_as_body_ = false;
 };
@@ -948,7 +951,8 @@ void ApplyDefinerPolicies(dd::ClientContext& context, const std::shared_ptr<cons
 
 void ApplyPolicies(dd::ClientContext& context, const std::shared_ptr<const Snapshot>& snapshot,
                    const Principal& principal, dd::unique_ptr<dd::LogicalOperator>& plan,
-                   const TriggerBodies& trigger_bodies, bool body, std::set<std::string>* exemptions_used) {
+                   const TriggerBodies& trigger_bodies, bool body, std::set<std::string>* exemptions_used,
+                   bool* applied) {
   if (!plan) return;
   if (principal.superuser) {
     if (HasDefinerBody(trigger_bodies)) {
@@ -978,7 +982,7 @@ void ApplyPolicies(dd::ClientContext& context, const std::shared_ptr<const Snaps
       !lists(*plan) && !HasDefinerBody(trigger_bodies)) {
     return;
   }
-  PolicyRewriter(context, snapshot, principal, trigger_bodies, exemptions_used).Rewrite(plan, body);
+  PolicyRewriter(context, snapshot, principal, trigger_bodies, exemptions_used, applied).Rewrite(plan, body);
 }
 
 void InstallPolicyContextFunctions(duckdb_v2_instance_handle instance) {

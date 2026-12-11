@@ -29,10 +29,10 @@ using Response = http::response<http::string_body>;
 
 // One POST over `stream`.
 template <class Stream>
-net::awaitable<Response> Post(Stream& stream, const std::string& host, const std::string& target,
+net::awaitable<Response> Post(Stream& stream, const std::string& host_header, const std::string& target,
                               const std::string& body) {
   http::request<http::string_body> request{http::verb::post, target, 11};
-  request.set(http::field::host, host);
+  request.set(http::field::host, host_header);
   request.set(http::field::content_type, "application/json");
   request.body() = body;
   request.prepare_payload();
@@ -53,8 +53,10 @@ PolicyService::PolicyService(std::string url, std::chrono::milliseconds timeout)
     throw std::invalid_argument("rbac_opa_url must be an http:// or https:// URL");
   }
   tls_ = parsed->scheme() == "https";
-  host_ = std::string(parsed->host());
+  // The address without an IPv6 literal's brackets, for the lookup and the TLS name check.
+  host_ = std::string(parsed->host_address());
   port_ = parsed->has_port() ? std::string(parsed->port()) : (tls_ ? "443" : "80");
+  host_header_ = HostHeader(host_, port_, tls_);
   target_ = parsed->encoded_target().empty() ? "/" : std::string(parsed->encoded_target());
 }
 
@@ -87,11 +89,11 @@ PolicyService::Decision PolicyService::Decide(const boost::json::object& input) 
         stream.set_verify_callback(net::ssl::host_name_verification(host_));
         co_await beast::get_lowest_layer(stream).async_connect(endpoints, net::use_awaitable);
         co_await stream.async_handshake(net::ssl::stream_base::client, net::use_awaitable);
-        response = co_await Post(stream, host_, target_, body);
+        response = co_await Post(stream, host_header_, target_, body);
       } else {
         beast::tcp_stream stream(io);
         co_await stream.async_connect(endpoints, net::use_awaitable);
-        response = co_await Post(stream, host_, target_, body);
+        response = co_await Post(stream, host_header_, target_, body);
       }
     };
     net::co_spawn(io, exchange(), [](std::exception_ptr) {});

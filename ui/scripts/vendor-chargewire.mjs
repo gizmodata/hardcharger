@@ -1,15 +1,15 @@
 #!/usr/bin/env node
-// The JavaScript client, @gizmodata/chargewire, is vendored (it was not on npm before 2.3.6):
-// the UI depends on the package that `npm pack` makes from gizmodata/chargewire-js at a pinned
-// commit, kept in vendor/ (and pinned again by package-lock.json's integrity hash).
-// vendor/chargewire-js.json names the commit and the tarball's SHA-256.
+// The JavaScript client, @gizmodata/chargewire, is vendored from the repository in the pin:
+// the UI depends on the package that `npm pack` makes at a pinned commit, kept in vendor/
+// (and pinned again by package-lock.json's integrity hash). vendor/chargewire-js.json names
+// the commit and the tarball's SHA-256.
 //
 //   node scripts/vendor-chargewire.mjs --verify             the tarball matches the pin
 //   node scripts/vendor-chargewire.mjs --verify --rebuild   ...and is what the commit builds to
 //   node scripts/vendor-chargewire.mjs --update <commit>    build <commit> and vendor it
 //
 // --rebuild and --update clone HARDCHARGER_UI_CHARGEWIRE_JS_GIT (default
-// https://github.com/gizmodata/chargewire-js.git; a local checkout's path works too).
+// https://github.com/<pin.repository>.git; a local checkout's path works too).
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -71,7 +71,7 @@ if (values.update) {
     `${JSON.stringify({ ...pin, commit, tarball: built.name, sha256: sha256(target) }, null, 2)}\n`,
   );
   rmSync(built.dir, { recursive: true, force: true });
-  console.log(`vendored ${built.name} from ${pin.repository}@${commit}; now run: npm install`);
+  console.log(`vendored ${built.name} from ${pin.repository}@${commit}; now run: npm install ./vendor/${built.name}`);
   process.exit(0);
 }
 

@@ -30,6 +30,7 @@ import {
   type UploadProgress,
   type UploadResult,
   UploadRefused,
+  resolveDefaults,
   runUpload,
   tableColumns,
   uploadConnection,
@@ -157,28 +158,41 @@ export default function UploadDialog({ request, serial, onClose }: Props) {
   const controller = useRef<AbortController | null>(null);
   const conn = useRef<Connection | null>(null);
   const [keywords, setKeywords] = useState<Set<string>>(new Set());
-  // The session's own catalog and schema: where "Session default" puts the table.
-  const [defaults, setDefaults] = useState({ catalog: "", schema: "main" });
+  // Where "Session default" and "Default" put the table, read from a session opened as the
+  // upload's is (same server, role and mode), for the chosen catalog: undefined while it is
+  // read, null when it can't be (the labels then name nothing).
+  const [defaultsRead, setDefaultsRead] = useState<{
+    catalog: string;
+    where: Awaited<ReturnType<typeof resolveDefaults>> | null;
+  }>();
+  const probeCatalog = catalog === SESSION_DEFAULT ? "" : catalog;
   useEffect(() => {
     let live = true;
-    baseConnection()
-      .then((c) => c.getSession())
+    let opened: Connection | undefined;
+    uploadConnection(
+      (o) => session.openConnection({ ...o, server, ...(request.readOnly === true ? { readOnly: true } : {}) }),
+      role,
+    )
+      .then((c) => {
+        opened = c;
+        return resolveDefaults(c, probeCatalog);
+      })
       .then(
-        (doc) => {
-          const o = doc.options ?? {};
-          if (live) {
-            setDefaults({
-              catalog: typeof o["catalog"] === "string" ? o["catalog"] : "",
-              schema: typeof o["schema"] === "string" && o["schema"] ? o["schema"] : "main",
-            });
-          }
+        (where) => live && setDefaultsRead({ catalog: probeCatalog, where }),
+        (err: unknown) => {
+          if (live) setDefaultsRead({ catalog: probeCatalog, where: null });
+          session.checkSignIn(err);
         },
-        () => {},
-      );
+      )
+      .finally(() => void opened?.close().catch(() => {}));
     return () => {
       live = false;
     };
-  }, [session, baseConnection]);
+  }, [session, server, role, request.readOnly, probeCatalog]);
+  const defaultsNow = defaultsRead?.catalog === probeCatalog ? defaultsRead.where : undefined;
+  const defaults = defaultsNow?.target;
+  const sessionDefaultLabel = defaultsNow ? `Session default (${defaultsNow.session.catalog})` : "Session default";
+  const schemaDefaultLabel = defaults ? `Default (${defaults.schema})` : "Default";
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -274,12 +288,21 @@ export default function UploadDialog({ request, serial, onClose }: Props) {
   const schemaName =
     schemaChoice === NEW_SCHEMA ? newSchema.trim() : schemaChoice === SESSION_DEFAULT ? "" : schemaChoice;
   const catalogName = catalog === SESSION_DEFAULT ? "" : catalog;
-  const targetText = [catalogName || null, schemaName || null, table.trim() || "…"].filter(Boolean).join(".");
+  // Names the session fills in are shown once the server has said what they are.
+  const targetText = [
+    catalogName || defaults?.catalog || null,
+    schemaName || defaults?.schema || null,
+    table.trim() || "…",
+  ]
+    .filter(Boolean)
+    .join(".");
 
   // An append: the table's columns, to match the file's to by name.
   const appendKey =
     mode === "append" && table.trim() && schemaChoice !== NEW_SCHEMA
-      ? JSON.stringify([catalogName || defaults.catalog, schemaName || defaults.schema, table.trim()])
+      ? defaults || (catalogName && schemaName)
+        ? JSON.stringify([catalogName || defaults!.catalog, schemaName || defaults!.schema, table.trim()])
+        : undefined
       : undefined;
   useEffect(() => {
     if (!appendKey) return;
@@ -596,7 +619,7 @@ export default function UploadDialog({ request, serial, onClose }: Props) {
                     setSchemaChoice(SESSION_DEFAULT);
                   }}
                 >
-                  <option value={SESSION_DEFAULT}>{catalogs === null ? "Loading…" : "Session default"}</option>
+                  <option value={SESSION_DEFAULT}>{catalogs === null ? "Loading…" : sessionDefaultLabel}</option>
                   {catalog !== SESSION_DEFAULT && catalogs && !catalogs.includes(catalog) && (
                     <option value={catalog}>{catalog}</option>
                   )}
@@ -616,7 +639,7 @@ export default function UploadDialog({ request, serial, onClose }: Props) {
                     disabled={busy}
                     onChange={(e) => setSchemaChoice(e.target.value)}
                   >
-                    <option value={SESSION_DEFAULT}>Default (main)</option>
+                    <option value={SESSION_DEFAULT}>{schemaDefaultLabel}</option>
                     {schemaChoice !== SESSION_DEFAULT &&
                       schemaChoice !== NEW_SCHEMA &&
                       !(schemas ?? []).includes(schemaChoice) && <option value={schemaChoice}>{schemaChoice}</option>}
