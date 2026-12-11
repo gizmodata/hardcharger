@@ -304,7 +304,7 @@ jobs:
           }
       - name: Unit tests
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
-        run: server/build/hardcharger-unit-tests.exe --gtest_brief=1
+        run: server/build/hardcharger-unit-tests.exe  # each test named: a process that dies names the one it was in
       # The Chargewire client library's own tests (unit, and live against chargewire-duckdb).
       - name: Client library tests
         if: ${{ !cancelled() && steps.chargewire.outcome == 'success' }}
@@ -356,9 +356,26 @@ jobs:
         run: |
           uv venv .venv --python ${{ matrix.test_python }}
           uv pip install --python .venv/Scripts/python.exe -r pyproject.toml
-          # In parallel (pytest-xdist, as server.yml), then the `serial` tests alone.
-          .venv/Scripts/python.exe -m pytest -q -rfE -n 4 -m "not serial and not services and not pty" --durations=10
-          .venv/Scripts/python.exe -m pytest -q -rfE -m "serial and not services and not pty" --durations=5
+          # In parallel (pytest-xdist, as server.yml), then the `serial` tests alone. The tests
+          # that need a test-hooks build (test_hooks) run on Linux only (server.yml's gate).
+          # Both passes run whatever the first gives, so one run shows every failure.
+          # Each pass keeps its servers' logs in a folder of its own (uploaded on a failure).
+          rc=0
+          .venv/Scripts/python.exe -m pytest -q -rfE -n 4 -m "not serial and not services and not pty and not test_hooks" --durations=10 \
+            --basetemp="$RUNNER_TEMP/pytest-parallel" || rc=$?
+          .venv/Scripts/python.exe -m pytest -q -rfE -m "serial and not services and not pty and not test_hooks" --durations=5 \
+            --basetemp="$RUNNER_TEMP/pytest-serial" || rc=$?
+          exit $rc
+      - name: Upload the test servers' logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-server-logs-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/pytest-parallel/**/*.log
+            ${{ runner.temp }}/pytest-serial/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Chargewire conformance suite (Hardcharger)
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         working-directory: third_party/chargewire/conformance

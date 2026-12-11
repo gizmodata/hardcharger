@@ -1,0 +1,128 @@
+# A three-node Hardcharger cluster with Docker Compose: the cluster's certificates minted
+# once by the image's own client, the nodes trusting each other through them, finding each
+# other by service name, and sharing one volume as their lake.
+#
+#   cd docker/cluster
+#   cp .env.example .env            # then set HARDCHARGER_SECRET_KEY and the password
+#   docker compose up -d --wait
+#   hardcharger --no-tls --port 31337 --username hardcharger     # node-a; node-b on 31347, node-c on 31357
+#   SELECT node_name, state, alive FROM hardcharger_cluster_members();
+#
+# Attach the storage the nodes share in init.sql (a DuckLake, Parquet on object storage, or
+# /lake, the volume mounted on every node).
+#
+# The certificates: the `certs` job keeps the CA's key in the `ca` volume, which no node
+# mounts (a node that is broken into gives up its own certificate, not the power to mint
+# more), and puts the CA's certificate and each node's certificate and key in `pki`. The
+# job keeps files that exist. To renew a node's certificate (they last 825 days; the CA
+# 3650), remove its files and run the job again:
+#   docker compose run --rm certs 'rm /pki/node-a.pem /pki/node-a.key'
+#   docker compose up -d --wait --force-recreate node-a
+# (the certs job runs first and mints the missing ones; the node starts on the new files).
+# Changing HARDCHARGER_CLUSTER_ID after the first start needs new certificates for the new
+# id: remove the `ca` and `pki` volumes (docker compose down -v keeps nothing, the lake
+# included; `docker volume rm <project>_ca <project>_pki` removes just those two).
+
+x-node: &node
+  image: ${HARDCHARGER_IMAGE:-ghcr.io/gizmodata/hardcharger:latest}
+  restart: unless-stopped
+  depends_on:
+    certs:
+      condition: service_completed_successfully
+  environment: &node-env
+    HARDCHARGER_ADMIN_USERNAME: hardcharger
+    HARDCHARGER_ADMIN_PASSWORD: ${HARDCHARGER_ADMIN_PASSWORD:?set it in .env}
+    HARDCHARGER_SECRET_KEY: ${HARDCHARGER_SECRET_KEY:?set it in .env (64 hex characters)}
+    HARDCHARGER_CLUSTER_ID: ${HARDCHARGER_CLUSTER_ID:-5f4a3a1e-7f0e-4c9f-9a7e-2f0c7a5a1d11}
+    HARDCHARGER_CLUSTER_PORT: "31339"
+    # The nodes' second port to each other (rows of distributed statements); like the cluster
+    # port it is reached over the compose network and published to no host port.
+    HARDCHARGER_CLUSTER_EXCHANGE_PORT: "31340"
+    HARDCHARGER_CLUSTER_CA_CERT: /pki/cluster-ca.pem
+    HARDCHARGER_CLUSTER_HEARTBEAT_SECONDS: "2"
+    HARDCHARGER_ENABLE_INSTRUMENTATION: "true"
+    HARDCHARGER_LOG_FORMAT: json
+    HARDCHARGER_INIT_SQL_COMMANDS_FILE: /etc/hardcharger/init.sql
+  volumes:
+    - pki:/pki:ro
+    - lake:/lake
+    - ./init.sql:/etc/hardcharger/init.sql:ro
+  healthcheck:
+    # The health port, with bash alone (the image carries no curl).
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/31338 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+    start_period: 20s
+
+services:
+  # The cluster CA and a certificate per node, once (existing files are kept).
+  certs:
+    image: ${HARDCHARGER_IMAGE:-ghcr.io/gizmodata/hardcharger:latest}
+    # The volumes start out root-owned; the files end up the image user's (hardcharger),
+    # and the lake volume becomes writable by it.
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        id=${HARDCHARGER_CLUSTER_ID:-5f4a3a1e-7f0e-4c9f-9a7e-2f0c7a5a1d11}
+        chown hardcharger:hardcharger /ca /pki /lake
+        chmod 0700 /ca
+        if [ ! -f /ca/cluster-ca.pem ]; then
+          hardcharger cluster-cert create-ca --cluster-id "$$id" --out-dir /ca
+        fi
+        cp /ca/cluster-ca.pem /pki/cluster-ca.pem
+        for n in node-a node-b node-c; do
+          if [ ! -f "/pki/$$n.pem" ]; then
+            hardcharger cluster-cert create-node --cluster-id "$$id" --node "$$n" \
+              --ca-cert /ca/cluster-ca.pem --ca-key /ca/cluster-ca.key --out-dir /pki --dns "$$n"
+          fi
+        done
+        chown hardcharger:hardcharger /ca/* /pki/*
+        ls -l /pki
+    volumes:
+      - ca:/ca
+      - pki:/pki
+      - lake:/lake
+
+  node-a:
+    <<: *node
+    environment:
+      <<: *node-env
+      HARDCHARGER_CLUSTER_NODE_NAME: node-a
+      HARDCHARGER_CLUSTER_ADVERTISE_URL: https://node-a:31339
+      HARDCHARGER_CLUSTER_CLIENT_URL: http://127.0.0.1:31337/chargewire   # as published below, for clients on this host
+      HARDCHARGER_CLUSTER_CERT: /pki/node-a.pem
+      HARDCHARGER_CLUSTER_KEY: /pki/node-a.key
+      HARDCHARGER_CLUSTER_PEERS: https://node-b:31339,https://node-c:31339
+    ports:
+      - "127.0.0.1:31337:31337"
+  node-b:
+    <<: *node
+    environment:
+      <<: *node-env
+      HARDCHARGER_CLUSTER_NODE_NAME: node-b
+      HARDCHARGER_CLUSTER_ADVERTISE_URL: https://node-b:31339
+      HARDCHARGER_CLUSTER_CLIENT_URL: http://127.0.0.1:31347/chargewire   # as published below, for clients on this host
+      HARDCHARGER_CLUSTER_CERT: /pki/node-b.pem
+      HARDCHARGER_CLUSTER_KEY: /pki/node-b.key
+      HARDCHARGER_CLUSTER_PEERS: https://node-a:31339,https://node-c:31339
+    ports:
+      - "127.0.0.1:31347:31337"
+  node-c:
+    <<: *node
+    environment:
+      <<: *node-env
+      HARDCHARGER_CLUSTER_NODE_NAME: node-c
+      HARDCHARGER_CLUSTER_ADVERTISE_URL: https://node-c:31339
+      HARDCHARGER_CLUSTER_CLIENT_URL: http://127.0.0.1:31357/chargewire   # as published below, for clients on this host
+      HARDCHARGER_CLUSTER_CERT: /pki/node-c.pem
+      HARDCHARGER_CLUSTER_KEY: /pki/node-c.key
+      HARDCHARGER_CLUSTER_PEERS: https://node-a:31339,https://node-b:31339
+    ports:
+      - "127.0.0.1:31357:31337"
+
+volumes:
+  ca:    # the CA's key: the certs job alone mounts it
+  pki:
+  lake:

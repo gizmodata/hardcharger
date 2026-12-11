@@ -339,14 +339,16 @@ npm run build       # dist/, then checks it: no inline code, hashed assets, noth
 npm run package     # release/hardcharger-ui-<version>.tar.gz, SHA256SUMS, its CONTENT_SHA256
 ```
 
-The JavaScript client, `@gizmodata/chargewire`, is vendored, not installed from a registry (it
-was not on npm when the UI was written; it is from 2.3.6 on). `vendor/` holds the package
-`npm pack` makes from [gizmodata/chargewire-js](https://github.com/gizmodata/chargewire-js) at the
+The JavaScript client, `@gizmodata/chargewire`, is vendored, not installed from a registry.
+`vendor/` holds the package `npm pack` makes from
+[gizmodata/chargewire-js](https://github.com/gizmodata/chargewire-js) at the
 commit pinned in [`vendor/chargewire-js.json`](vendor/chargewire-js.json) (and
 `package-lock.json` pins its hash again). `node scripts/vendor-chargewire.mjs --verify --rebuild`
-rebuilds that commit and checks every file; `--update <commit>` moves the pin. The vendored
-2.3.6 holds the same 25 files, byte for byte, as npm's `@gizmodata/chargewire@2.3.6` (the two
-archives differ only in their tar metadata).
+rebuilds that commit and checks every file; `--update <commit>` moves the pin.
+After an update, run `npm install ./vendor/gizmodata-chargewire-2.5.0.tgz` to refresh
+the installed package and lockfile even when the package version is unchanged.
+The client exposes `ResultStream.statement()`; the editor reads its standard
+statement document before closing the stream to obtain distribution metadata.
 
 SheetJS Community Edition (`xlsx`, Apache-2.0), which reads Excel workbooks for Upload data, is
 published on SheetJS's own CDN: npm's `xlsx` stopped at 0.18.5, which has known vulnerabilities
@@ -392,7 +394,8 @@ CI ([`server.yml`](../.github/workflows/server.yml)) runs the lint, typecheck an
 client's provenance check, and the e2e tests in both browsers against the Linux x86-64 server
 built in the same run, whenever `ui/`, the server's web UI code or the chargewire submodule
 changes, and always on `main` and on tags; a release waits for them. The provenance check
-clones gizmodata/chargewire-js anonymously.
+clones the repository named by the pin anonymously (or
+`HARDCHARGER_UI_CHARGEWIRE_JS_GIT` pointing at a local checkout).
 
 ## 📄 License
 
@@ -415,3 +418,33 @@ When the selected catalog/schema contains TPC-H or TPC-DS tables, the benchmark 
 all 22 or 99 queries. Selection opens a new tab preserving server, role, catalog/schema and row
 limit; it neither runs SQL nor replaces the current tab. Query progress, execution-detail links
 and Monitor tag filters are described in [SQL Monitor](../docs/sql-monitor.md).
+
+Distributed internal SQL uses named filename and nested-SQL binds. Expand an entry's
+**Parameters** to inspect their redacted values; nested SQL has its own formatting toggle.
+The formatter recognizes named `$binds` without changing `$tag$…$tag$` strings.
+SQL copied from these entries needs its parameters to execute. Parameter copies include
+truncation/omission flags; see [capture limits](../docs/sql-monitor.md#a-clusters-nodes-and-distributed-statements).
+
+### Per-tab distribution
+
+On a cluster, the editor toolbar offers **Distribution: Off / Auto / Force**. Off runs
+on this node, Auto distributes when the planner considers it worthwhile, and Force
+requires a distributed plan (unsupported statements can fail). The choice changes
+only this tab's session and leaves the editor and results intact. It is disabled while
+running or in a transaction. Before the session opens it displays **Server default**;
+choosing a mode opens the session. Manual `SET`/`RESET hardcharger.distribution` is
+reflected after the run, and **New session** returns to the server default.
+
+The cluster server exposes read-only `options.hardcharger_distribution` (`off`, `auto`,
+`force`) in its Chargewire session document; clients change it with
+`SET SESSION hardcharger.distribution`. The field is absent on standalone servers.
+The control uses the selected tab's server, including saved remote servers. Older
+servers without the field do not show it.
+
+### Switching a tab's connection
+
+Use **Connection** to move a tab to another connected server while preserving its SQL,
+name and row limit. The old session and results are cleared. Catalog and schema selectors
+load the new connection's defaults immediately; the distribution selector also starts
+fresh and uses that server's default when its editor session opens. Switching is disabled
+while a query, distribution-setting change or transaction is in progress.

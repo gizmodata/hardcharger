@@ -54,6 +54,17 @@ def test_session_detailed_captures_profile_json(server):
     assert has and size > 0
 
 
+@pytest.mark.parametrize("mode", ["standard", "detailed"])
+def test_disabling_capture_on_a_profiled_session(server, mode):
+    session = server.admin()
+    session.execute(sql=f"SET hardcharger.capture_query_profile = '{mode}'")
+    assert session.scalar(sql=f"SELECT 11 AS enabled_{mode}_probe") == 11
+    assert profile_of(session, f"enabled_{mode}_probe")[0]
+    session.execute(sql="SET hardcharger.capture_query_profile = 'off'")
+    assert session.scalar(sql=f"SELECT 12 AS disabled_after_{mode}_probe") == 12
+    assert not profile_of(session, f"disabled_after_{mode}_probe")[0]
+
+
 def test_global_scope_applies_to_new_session(server):
     admin = server.admin()
     admin.execute(sql="SET GLOBAL hardcharger.capture_query_profile = 'standard'")

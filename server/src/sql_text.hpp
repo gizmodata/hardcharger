@@ -50,8 +50,18 @@ struct SettingCommand {
 };
 std::optional<SettingCommand> ParseSettingCommand(const Piece& piece);
 
+// Optional trailing ON CLUSTER on SET/RESET GLOBAL. The forwarded SQL has no suffix.
+struct ClusterSettingCommand {
+  std::string sql;
+  std::string error;
+};
+std::optional<ClusterSettingCommand> ParseClusterSettingCommand(const Piece& piece);
+
 // `KILL SESSION '<id>'`, `"<id>"` or a bare id, any case; returns the id.
 std::optional<std::string> ParseKillSession(const Piece& piece);
+
+// `EXPLAIN DISTRIBUTED <statement>`: returns the statement's text.
+std::optional<std::string> ParseExplainDistributed(const Piece& piece);
 
 // Removes one layer of SQL quoting: 'it''s' -> it's, "a""b" -> a"b, E'..' escapes,
 // $tag$..$tag$ bodies.

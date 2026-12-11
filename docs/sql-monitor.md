@@ -19,10 +19,51 @@ uses it too. Each page has its own observer session with queue bypass explicitly
 so it stays usable when all normal statement slots are occupied and never enters an
 editor's transaction. That session closes when the page is left.
 
+## Query progress
+
+The Query tab observes its own Chargewire statement while it runs; this works without
+instrumentation or administrator access. A local query shows DuckDB's estimated percentage
+when available, otherwise an indeterminate bar. The server enables `enable_progress_bar`
+and disables `enable_progress_bar_print` on new sessions, so tracking does not print to logs.
+Users can override those session settings.
+
+Distributed queries show completed workers, with **Worker progress** expanding their states
+and individual estimates. Multi-stage queries count worker tasks across the stages started
+so far, rather than inventing a whole-query percentage; the bar counts a running worker task by
+its own estimate when it has one. For a distributed statement, the panel
+also says how many of its stages are done. Workers completing may leave merging
+or result transfer. A statement that raced one node against the cluster says which answered first. Status is sampled about every 250 ms while the result is open; observation
+stops on completion, early result closure or cancellation. No monitoring SQL is submitted on
+the editor session.
+
+The CLI shows a transient bar on interactive output/error terminals for queries lasting more
+than half a second. `--quiet` and redirected output suppress it. The bar clears before results
+or errors, and Ctrl-C retains the normal cancellation behavior.
+
 ## Reading SQL Monitor
+
+A cluster node also provides a **Cluster** page at `/ui/cluster`. It can connect
+to an existing cluster through a node's client address and switch between local and
+saved remote servers, including in the standalone desktop workspace. It shows membership,
+node errors and active statements across nodes, with expandable distributed fragments.
+The target server enforces unrestricted-administrator access. A separate observer session
+closes when switching targets or leaving the page. See the
+[desktop cluster guide](desktop-app.md#connect-to-an-existing-cluster) for connection and
+local node setup instructions, and the [distributed query guide](distributed.md) for clusters
+themselves.
+
+On a server started as a local cluster (`hardcharger-server --local-cluster N`), the page also
+has a **Local cluster** panel: each node's process, with **Stop worker**, **Kill** (ends the
+worker as a crash would) and **Start worker**, and **Create TPC-H sample** at scale factor 0.1,
+1 or 10 in a DuckLake every node attaches read-only.
+
+![Cluster page with two live local nodes and active monitoring statements; hostname anonymized](assets/web-ui-cluster-light.png)
 
 ![SQL Monitor with recent outcomes, queue status, available slots, and filters](assets/web-ui-monitor-light.png)
 
+- **Internal** and **Monitoring** row badges use producer-supplied query tags,
+  matching their visibility toggles; a row can carry both. Each row also shows the
+  distributed/local execution indicator, including the node count when distributed.
 - **Queued**: waiting for a concurrency slot. **Executing**: admitted, before its first
   result batch. **Fetching**: the server has fetched a batch and still holds the result.
   All three remain visible regardless of the selected time window.
@@ -34,10 +75,23 @@ editor's transaction. That session closes when the page is left.
   zero queue capacity means an unbounded queue. Administrators may bypass slots; those
   statements are visible but do not consume the enforced slot count. Lowering a live limit
   can leave more slots in use than the new limit until existing work finishes.
-- Choose 1 minute through 24 hours, filter by status or SQL/user/execution ID, pause
+- Choose 1 minute through 24 hours, filter by status or SQL/user/execution ID/query tags, pause
   automatic refresh, or click SQL for its full redacted text, identifiers, row count,
   timeline, cancellation reason, and error. Time filters always retain active work;
-  explicit status and text filters still apply. Monitor queries are hidden by default.
+  explicit visibility, status and text filters still apply. Monitor queries are hidden by default.
+- **Include internal queries** reveals statements tagged `internal: true`: generated
+  cluster fragments, setup, stage reads/cleanup, heartbeat and cluster polling, and UI
+  permission/identity probes. Classification never examines SQL text, so manually running
+  the same SQL stays visible. Older untagged history stays visible too. **Include monitor
+  queries** controls `monitoring: true` (and the existing `page: "sql-monitor"` tag).
+  Each toggle adds its category: either toggle reveals a statement carrying both
+  classifications. These display filters apply before the history cap and do not affect
+  execution, recording or direct query-detail links; tags confer no authority.
+- Search matches tag names and values, case-insensitively, within the loaded time window
+  and history limit. Expand **Query tags** on a row to inspect its JSON; tags also appear
+  in Query Details. For example, run `SET hardcharger.query_tag = '{"job":"daily-sales","team":"finance"}'`
+  in an editor tab, then run the workload and search for `daily-sales`, `team` or `finance`.
+  The editor preserves these session tags; internal UI probes use their own statement tags.
 - Click a report column header to sort; click it again to reverse direction. **Elapsed**
   initially sorts longest first. The default is **Started / Queued**, newest start first,
   using queue time for statements still waiting. **Reset sorting** restores this default.
@@ -105,6 +159,16 @@ metric group (optimizer, parser and planning metrics when present). Units come f
 server's `duckdb_available_metrics()` metadata; missing metrics remain missing, while zero
 measurements are shown as zero. See [DuckDB 2.0 metrics](https://duckdb.org/docs/2.0/dev/metrics).
 
+The SQL editor's **Profile** control, next to the catalog and schema pickers (after
+**Distribution** on a cluster node), sets this for the tab's own session: **Off**, **Standard**
+or **Detailed** runs `SET SESSION hardcharger.capture_query_profile = '…'` on it, so the tab's
+next statements get a profile here and a timeline without typing the `SET`. Detailed captures
+more metrics and costs more. The control shows what the session runs (a `SET` in the tab's SQL
+shows there too), or, before the tab's first run, what a new session would run. The choice
+belongs to the tab: it is set again on a session that replaces a lost one and after
+**New session**. It can't change while a statement runs or a transaction is open, and it is
+hidden on servers without the setting and in read-only sessions, which refuse the `SET`.
+
 The Time column shows an Excel-style gradient data bar behind each duration. Bar length is
 relative to the slowest operator in that plan: red at 50% or more of the maximum, amber from
 10% to below 50%, and blue below 10%. The legend, numbers and labels accompany the colors in
@@ -128,6 +192,118 @@ verbatim. Observer sessions disable their own profile capture to avoid profiling
 browser. Every icon has a tooltip and accessible name. Executing statements have a spinning
 circle in both modes; reduced-motion preferences disable its animation.
 
+### A cluster's nodes and distributed statements
+
+The **Cluster** page shows every node the server knows, as `hardcharger_cluster_members()`
+lists them, with its state and whether it is alive (heard from within five heartbeats), its
+role, running fragments, threads, memory limit, versions, heartbeat age and node errors.
+This node is marked. Store membership entries expire after five minutes without a
+heartbeat, on a cleanup sweep every 30 heartbeats. Restarted processes have new instance
+IDs; older instances disappear after this grace period. Returning nodes register again.
+Explicitly configured peer addresses remain configured even while unreachable.
+SQL Monitor does not repeat or poll this membership table.
+
+On a server that is a node of a [cluster](distributed.md), SQL Monitor’s
+statements table gains a **Nodes** column: a statement that ran across the cluster says on how
+many nodes (`2 nodes`, or `2 nodes · 1 failed`), one run here alone says `this node`. A
+distributed statement's details list its fragments: each node, the fragment's state
+(`running`, `succeeded`, `failed`), rows, duration and error, updated while the fragments run.
+The record comes from the `distribution` column of `hardcharger_live_queries()` and of the
+history's `execution_details`.
+
+In that record, each stage has an entry in `stages` (`stage`, `what`, `state`, `nodes`,
+`started_at`, `finished_at`) and each fragment names its `stage`. A statement the plan-based
+planner distributed also has `"planner": "plan"`, and its stages carry `kind` (`gather`,
+`runtime filter` or `exchange`), `estimated_rows`, `filters` (the runtime filter stages its
+rows are tested against), `on_nodes: false` for one run on the asking node alone, and
+`attempt` (from 2, for a run after a lost node). The record is the statement owner's and
+administrators', as before.
+
+Compare workers within the same stage using **Took**, **Rows**, **Arrow bytes**,
+**Spill bytes** and **Read time**; a stage that exchanges rows between the nodes also shows the
+bytes each node **Sent** and **Received** and how long that took. A long stream read can include waiting for another
+worker to produce rows. Stages can overlap, so adding their durations can exceed
+the query's elapsed time.
+
+The **Query timeline** aligns coordinator and worker statements on a common wall-clock
+axis. The coordinator row covers the parent statement, including time spent waiting.
+A coordinator that also executes a fragment appears in its worker lane. For a distributed
+statement, a **Stages** lane shows each stage as the coordinator saw it
+(from its first fragment sent to its last one finished; a runtime filter built here, too), in
+the order they started, with its kind, the nodes it ran on, its rows and estimate, the runtime
+filters it tests and the attempt it belongs to after a lost node; each node's statements are
+labelled with their stage. Select a bar
+to inspect its profile. Both standard and detailed profiles capture operator spans on engines with
+timestamp support. Where a statement's profile has them, expand its name to see the first start
+and last end of each operator; a statement whose profile has no operator timestamps has nothing
+to expand. The interval includes gaps between
+operator calls and can overlap work on other threads. Operator timing in the profile
+gives the accumulated work. Clocks on separate machines must be synchronized to
+compare absolute positions across workers. Older captures still show recorded
+statement intervals.
+
+The **Distributed execution plan** shows the coordinator's final query at the
+root, followed by all recorded worker stages and their physical operators.
+In **Overlay** view, each step shows translucent bars in the workers' legend
+colors. Stage and operator rows share a linear scale for the selected metric.
+The longest bar identifies the largest recorded worker value across the plan.
+Join rows show their join keys.
+
+Choose **Parallel** to compare workers within a step on that step's own scale.
+All workers start selected. Hiding workers preserves the scale in either view.
+Use **Compare** to switch between time and actual rows. Expand the step to see each worker's value. Stage bars use
+fragment elapsed time or output rows. Operator bars use each worker's recorded
+measurements. Matching operators on the same input branch share a row. When worker plans diverge, the first row of each variant names the workers that took it. Operator times can overlap.
+
+In **Query details**, choose **Open profile** beside a fragment, or select its worker
+and stage from **Execution profile** above the operator tree. **Operator details →
+Choose worker profile** returns to that selector from the coordinator plan. Each
+tree and JSON download belong to the selected execution. Older fragments can be
+inspected in the worker's monitor if they lack a recorded statement ID.
+
+Enable instrumentation on the participating nodes. Before running the workload, use
+`SET hardcharger.capture_query_profile = 'standard'` on the originating session (or choose
+**Profile: Standard** in its editor tab) to capture worker operators. The `'detailed'`
+setting also supports the timeline. Selecting a profile reads the
+stored execution through the coordinator. It requires no direct worker URL.
+
+
+SQL blocks offer **Formatted** and **Original** views, including each internal SQL
+entry. Copy uses the displayed view. The fixed style uses leading commas, four-space
+indentation, lowercase unquoted identifiers and uppercase keywords. Quoted names and
+literal values remain intact; incomplete, truncated or unsupported SQL stays in its
+original form with an explanation. Formatting is local and never reruns the query.
+
+**Internal SQL** is collapsed by default. Expand it to see coordinator statements and
+fragment SQL grouped by the node that executed them, with stages and retry attempts.
+Generated filenames use named scalar binds such as `$hc_file_1`; repeated filenames share
+a bind. Nested SQL uses `$hc_sql_…`. Each entry has a collapsed **Parameters** section
+showing captured values, with a separate Formatted/Original toggle for nested SQL.
+Copied SQL needs its parameters to run; **Copy captured parameters** includes capture
+flags and is a diagnostic snapshot, not a ready-to-submit parameter object.
+
+SQL and parameters use the server's credential redaction. Internal SQL has a 100,000-byte
+limit, while ordinary statement logs retain their 4,000-byte limit. At most 128 coordinator
+statements are captured. Each parameter snapshot captures up to 1,000 values with a
+256,000-byte value budget: up to 4,096 bytes per filename or 100,000 per nested SQL value.
+Truncated values and omitted parameters are labelled; execution uses the full values.
+Peer session setup and nested worker calls are not separate entries. Older executions
+retain their original captures and may have timings without recorded SQL.
+
+The SQL editor shows the live cluster node count beside **Distribution**. It includes
+the connected node and refreshes every five seconds while the editor is visible.
+Query results display an icon with **Distributed · N nodes**, **Ran on this node**, or
+**Execution unknown** when metadata cannot be read. Query Details repeats that indicator
+beside the outcome at the top, in both inline details and separate windows.
+The result indicator comes from the standard
+Chargewire statement document's `distribution` field, via the JavaScript client's
+`ResultStream.statement()`, without submitting another SQL statement. The UI reads
+that snapshot while the row stream is open; the details page follows later updates.
+
+The dedicated **Cluster** page defaults **Hide not-alive nodes** to enabled. Uncheck
+it to inspect stale, stopped or unreachable members; the summary still counts every
+known member and reports how many are hidden.
+
 ## Server Configuration
 
 ![Session and global configuration values with supported edit and reset controls](assets/web-ui-configuration-light.png)
@@ -145,6 +321,13 @@ from the built-in default. Only supported runtime scopes have editing controls. 
 settings remain read-only and need a restart. Runtime changes are not written to YAML and
 are lost on restart. Credentials, private keys and secret-bearing connection strings are
 not included; this is not a full YAML configuration export.
+
+Operational startup rows include cluster topology and heartbeat/stage-memory settings,
+query limits and catalog/schema defaults, listener/Web UI/metrics controls, and guard
+flags. They report the loaded configuration, including dormant cluster settings; automatic
+values may resolve differently at runtime. Infrastructure rows are administrator-only.
+`cluster_peers` is displayed as a JSON array, and credential values in cluster URLs are
+redacted. See the [coverage inventory](settings-coverage.md) for the complete list.
 
 Session reads and edits use `hardcharger_session_settings(session_id)`,
 `hardcharger_set_session_setting(session_id, name, value)` and

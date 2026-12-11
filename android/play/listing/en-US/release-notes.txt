@@ -1,1 +1,1 @@
-Hardcharger 2.14.1: a fix for prepared statements on DuckLake catalogs, which could stop the server. The app includes the updated Hardcharger server.
+Hardcharger 2.15.0: several servers can now run a query together as one cluster (distributed query). The app includes the updated Hardcharger server; on a phone it runs as a single server, as before.

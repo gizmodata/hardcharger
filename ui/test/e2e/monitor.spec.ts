@@ -14,6 +14,44 @@ test("SQL Monitor is disabled without instrumentation and configuration remains 
   await page.getByRole("button", { name: "Server Configuration", exact: true }).click();
   await expect(page.getByTestId("server-configuration-table")).toContainText("hardcharger.max_concurrent_statements");
   await expect(page.getByTestId("server-configuration-table")).not.toContainText(harness.admin.password);
+  await page.getByLabel("Filter server settings").fill("cluster_role");
+  const roleRow = page.getByTestId("server-configuration-table").locator("tbody tr");
+  await expect(roleRow).toHaveCount(1);
+  await expect(roleRow).toContainText("hardcharger.cluster_role");
+  await expect(roleRow).toContainText("both");
+  await expect(roleRow).toContainText("Startup · restart required");
+  await expect(roleRow.getByRole("button")).toHaveCount(0);
+  await page.getByLabel("Filter server settings").clear();
+  for (const name of [
+    "cluster_node_name",
+    "cluster_port",
+    "cluster_advertise_url",
+    "cluster_client_url",
+    "cluster_peers",
+    "cluster_heartbeat_seconds",
+    "cluster_stage_memory_bytes",
+    "cluster_identity_source",
+    "cluster_insecure_peers",
+    "max_result_partitions",
+    "result_batch_rows",
+    "result_retention_seconds",
+    "default_catalog",
+    "default_schema",
+    "host",
+    "port",
+    "health_port",
+    "web_ui",
+    "web_ui_remote_servers",
+    "metrics_port",
+    "metrics_bind_address",
+    "block_sensitive_paths",
+    "block_unredacted_secrets",
+  ]) {
+    const row = page.getByTestId("server-configuration-table").locator(`tr[data-setting="hardcharger.${name}"]`);
+    await expect(row).toHaveCount(1);
+    await expect(row).toContainText("Startup · restart required");
+    await expect(row.getByRole("button")).toHaveCount(0);
+  }
   await page.getByLabel("Filter server settings").fill("enable_instrumentation");
   await expect(page.getByTestId("server-configuration-table").locator("tbody tr")).toHaveCount(1);
 });
@@ -76,19 +114,129 @@ test("SQL Monitor shows outcomes and slots and preserves the editor", async ({ p
   const server = await startOwnServer(["--enable-instrumentation", "--max-concurrent-statements", "2"]);
   const connection = await connect({ url: `${server.url}/chargewire`, ...server.admin, resultPartitions: 1 });
   try {
-    await connection.query("SELECT 42 AS monitor_completed");
+    await connection.query("SELECT 42 AS monitor_completed", undefined, {
+      queryTag: { job: "nightly-revenue", team: "finance", request_id: "monitor-42" },
+    });
+    const internal = { queryTag: { internal: true } };
+    await connection.query("SELECT 101 AS internal_only_probe", undefined, internal);
+    await connection.query("SELECT 102 AS monitoring_only_probe", undefined, { queryTag: { monitoring: true } });
+    await connection.query("SELECT 103 AS both_categories_probe", undefined, {
+      queryTag: { internal: true, monitoring: true },
+    });
+    const noise = [
+      "SELECT * FROM hardcharger_live_queries()",
+      "SELECT HARDCHARGER_IS_FULL_ADMIN() AS full_admin",
+      "SELECT * FROM hardcharger_monitor_info()",
+    ];
+    for (const sql of noise) await connection.query(sql, undefined, internal);
+    await expect(
+      connection.query("SELECT * FROM hardcharger_cluster_live_queries()", undefined, internal),
+    ).rejects.toThrow(/no cluster/);
+    // Identical SQL deliberately run by a user remains visible: classification is tag-only.
+    await connection.query("SELECT * FROM hardcharger_live_queries()");
+    await connection.execute("SET SESSION arrow_output_version = '1.5'", undefined, internal);
+    await connection.query("SELECT sum(i) EXPORT_STATE FROM range(5) t(i)", undefined, internal);
+    // A node's internal calls stay internal even when they fail; this standalone fixture has no cluster.
+    await expect(
+      connection.query("SELECT * FROM hardcharger_cluster_fragments('SELECT 1', 'node-b')", undefined, internal),
+    ).rejects.toThrow(/no cluster/);
+    await expect(
+      connection.query("SELECT * FROM hardcharger_cluster_stage('monitor-test')", undefined, internal),
+    ).rejects.toThrow(/no cluster/);
+    // The plural diagnostic function is user-visible, unlike an internal stage read.
+    await connection.query("SELECT * FROM hardcharger_cluster_stages()");
     try {
       await connection.query("SELECT * FROM missing_monitor_demo_table");
     } catch {
       /* expected SQL error */
     }
     await signIn(page, server.admin, server.url);
+    await runDone(page, `SET hardcharger.query_tag = '{"job":"editor-tag-probe"}'`);
     await runDone(page, "SELECT 7 AS preserved_editor_result");
     await page.getByRole("button", { name: "SQL Monitor", exact: true }).click();
     await expect(page.getByRole("heading", { name: "SQL Monitor" })).toBeVisible();
     const table = page.getByTestId("sql-monitor-table");
+    const categoriesVisible = async (internal: boolean, monitoring: boolean, both: boolean) => {
+      for (const [name, visible] of [
+        ["internal_only_probe", internal],
+        ["monitoring_only_probe", monitoring],
+        ["both_categories_probe", both],
+      ] as const) {
+        await expect(table.getByRole("button", { name: new RegExp(` AS ${name}$`) })).toHaveCount(visible ? 1 : 0);
+      }
+    };
+    await categoriesVisible(false, false, false);
+    await page.getByLabel("Include monitor queries").check();
+    await categoriesVisible(false, true, true);
+    await page.getByLabel("Include monitor queries").uncheck();
+    await categoriesVisible(false, false, false);
     await expect(table).toContainText("monitor_completed");
     await expect(table).toContainText("missing_monitor_demo_table");
+    await expect(page.getByLabel("Include internal queries")).not.toBeChecked();
+    await expect(table).not.toContainText("EXPORT_STATE");
+    await expect(table).not.toContainText("hardcharger_cluster_fragments");
+    await expect(table).not.toContainText("hardcharger_cluster_stage(");
+    await expect(table).toContainText("hardcharger_cluster_stages()");
+    await expect(table).not.toContainText("arrow_output_version");
+    await expect(table).not.toContainText("duckdb_keywords()");
+    await expect(table).not.toContainText("duckdb_functions()");
+    await expect(table.getByRole("button", { name: noise[0], exact: true })).toHaveCount(1);
+    await expect(table.getByRole("button", { name: noise[1], exact: true })).toHaveCount(0);
+    await expect(
+      table.getByRole("button", { name: "SELECT * FROM hardcharger_cluster_live_queries()", exact: true }),
+    ).toHaveCount(0);
+    // A server on its own says nothing of where a statement ran, as before clustering.
+    await expect(
+      table.locator("tbody tr").filter({ hasText: "monitor_completed" }).getByTestId("execution-indicator"),
+    ).toHaveCount(0);
+    const filter = page.getByLabel("Filter monitored queries");
+    await filter.fill("editor-tag-probe");
+    const editorRow = table.locator("tbody tr").filter({ hasText: "preserved_editor_result" });
+    await expect(editorRow).toHaveCount(1);
+    await editorRow.getByText("Query tags", { exact: true }).click();
+    await expect(editorRow).toContainText('"job":"editor-tag-probe"');
+    for (const value of ["nightly-revenue", "FINANCE", "request_id", "monitor-42"]) {
+      await filter.fill(value);
+      await expect(table.locator("tbody tr")).toHaveCount(1);
+      await expect(table).toContainText("monitor_completed");
+    }
+    await table.getByText("Query tags", { exact: true }).click();
+    await expect(table).toContainText('"job":"nightly-revenue"');
+    await filter.clear();
+    await page.getByLabel("Include internal queries").check();
+    await categoriesVisible(true, false, true);
+    await expect(table.getByRole("button", { name: noise[0], exact: true })).toHaveCount(2);
+    for (const sql of [...noise.slice(1), "SELECT * FROM hardcharger_cluster_live_queries()"]) {
+      await expect(
+        table
+          .locator("tbody tr")
+          .filter({ has: page.getByRole("button", { name: sql, exact: true }) })
+          .locator(".query-kind-badge")
+          .filter({ hasText: /^Internal$/ })
+          .first(),
+      ).toBeVisible();
+    }
+    await expect(table).toContainText("EXPORT_STATE");
+    await expect(table).toContainText("hardcharger_cluster_fragments");
+    await expect(table).toContainText("hardcharger_cluster_stage(");
+    await expect(table).toContainText("arrow_output_version");
+    await expect(table).toContainText("duckdb_keywords()");
+    await expect(table).toContainText("duckdb_functions()");
+    await expect(table.locator("tbody tr").filter({ hasText: "EXPORT_STATE" }).locator(".query-kind-badge")).toHaveText(
+      "Internal",
+    );
+    await page.getByLabel("Include monitor queries").check();
+    await categoriesVisible(true, true, true);
+    await expect(table.locator(".query-kind-badge").filter({ hasText: "Monitoring" }).first()).toBeVisible();
+    await page.getByLabel("Include internal queries").uncheck();
+    await categoriesVisible(false, true, true);
+    await expect(table.locator(".query-kind-badge").filter({ hasText: "Monitoring" }).first()).toBeVisible();
+    await page.getByLabel("Include monitor queries").uncheck();
+    await categoriesVisible(false, false, false);
+    await expect(table).not.toContainText("EXPORT_STATE");
+    await expect(table).not.toContainText("hardcharger_cluster_fragments");
+    await expect(table).not.toContainText("hardcharger_cluster_stage(");
+    await expect(table).toContainText("hardcharger_cluster_stages()");
     await expect(table).toContainText("Succeeded");
     await expect(table).toContainText("Failed");
     await expect(page.locator(".monitor-page").getByRole("alert")).toHaveCount(0);
@@ -120,6 +268,10 @@ test("SQL Monitor shows outcomes and slots and preserves the editor", async ({ p
     await expect(table.locator("tbody tr")).toHaveCount(1);
     await table.getByRole("button", { name: /monitor_completed/ }).click();
     await expect(page.getByRole("region", { name: "Statement details" })).toContainText("Succeeded");
+    await expect(page.getByRole("region", { name: "Statement details" })).toContainText('"job":"nightly-revenue"');
+    await expect(
+      page.getByRole("region", { name: "Statement details" }).getByTestId("execution-indicator"),
+    ).toHaveCount(0);
     await page.getByLabel("Filter monitored queries").clear();
     const artifactDir = path.resolve("../desktop/artifacts/sql-monitor");
     mkdirSync(artifactDir, { recursive: true });

@@ -1,4 +1,5 @@
 #include "settings.hpp"
+#include "local_cluster.hpp"
 
 #include <arrow/api.h>
 #include <boost/json.hpp>
@@ -9,6 +10,7 @@
 #include "catalog_log.hpp"
 #include "instrumentation.hpp"
 #include "version.hpp"
+#include "redact.hpp"
 
 namespace hardcharger {
 
@@ -71,6 +73,26 @@ std::string ValidJsonTag(const std::optional<std::string>& value, const std::str
 }
 
 std::string Bool(bool value) { return value ? "true" : "false"; }
+
+std::string RedactedUrls(const std::vector<std::string>& values) {
+  boost::json::array urls;
+  for (const auto& value : values) urls.emplace_back(RedactCredentials(value));
+  return boost::json::serialize(urls);
+}
+
+std::string DistributionName(int mode) { return mode == 0 ? "off" : mode == 2 ? "force" : mode == 3 ? "cluster" : "auto"; }
+
+int ParseDistribution(const std::string& value) {
+  std::string v = value;
+  for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (v == "off") return 0;
+  if (v == "auto") return 1;
+  if (v == "force") return 2;
+  // The cluster or nothing: auto's choice, but a statement auto would keep on one node fails
+  // instead of running there (the cluster's side of a race against one node).
+  if (v == "cluster") return 3;
+  throw Error(ErrorCode::kSqlError, "hardcharger.distribution must be auto, off, force or cluster, not '" + value + "'", "22023");
+}
 
 std::string ProfileModeName(int mode) { return mode == 2 ? "detailed" : mode == 1 ? "standard" : "off"; }
 
@@ -192,6 +214,173 @@ std::vector<Setting> Build() {
                                                                        : r.config.capture_query_profile == "standard" ? 1
                                                                                                                       : 0);
                }});
+  s.push_back({.name = "distribution",
+               .scope = SettingScope::kSessionOrGlobal,
+               .input_type = "VARCHAR",
+               .option = "cluster_distribution",
+               .default_value = kDefaults.cluster_distribution,
+               .description = "Run a statement across the cluster's nodes when the planner can (auto), never "
+                              "(off), or fail one it can't (force).",
+               .get_session = [](const Session& x) -> O {
+                 auto v = x.settings().distribution;
+                 return v ? O(DistributionName(*v)) : std::nullopt;
+               },
+               .get_global = [](const Runtime& r) -> O { return DistributionName(r.distribution.load()); },
+               .set_session = [](Session& x, const O& v) {
+                 std::optional<int> mode;
+                 if (v) mode = ParseDistribution(*v);
+                 x.UpdateSettings([&](Session::Settings& s) { s.distribution = mode; });
+               },
+               .set_global = [](Runtime& r, const O& v) {
+                 const int mode = v ? ParseDistribution(*v) : ParseDistribution(r.config.cluster_distribution);
+                 // 'cluster' is the race's own session mode ("the cluster or nothing"): for every
+                 // session it would refuse whatever stays on one node (SELECT 42, the catalog calls).
+                 if (mode == 3) {
+                   throw Error(ErrorCode::kSqlError,
+                               "hardcharger.distribution 'cluster' is a session setting; SET GLOBAL takes auto, off or force",
+                               "22023");
+                 }
+                 r.distribution = mode;
+               }});
+  s.push_back({.name = "exchange_bloom_max_bytes",
+               .scope = SettingScope::kSessionOrGlobal,
+               .input_type = "INTEGER",
+               .option = "cluster_exchange_bloom_max_bytes",
+               .default_value = number(kDefaults.cluster_exchange_bloom_max_bytes),
+               .description = "Maximum bytes per exchange Bloom filter, rounded down to a power of two.",
+               .get_session = [](const Session& x) -> O {
+                 auto v = x.settings().exchange_bloom_max_bytes;
+                 return v ? O(std::to_string(*v)) : std::nullopt;
+               },
+               .get_global = [](const Runtime& r) -> O { return std::to_string(r.exchange_bloom_max_bytes.load()); },
+               .set_session = [](Session& x, const O& v) {
+                 std::optional<int64_t> value;
+                 if (v) value = ParseSetInt(v, "exchange_bloom_max_bytes");
+                 if (value && !ValidBloomMaxBytes(*value)) throw Error(ErrorCode::kSqlError, "hardcharger.exchange_bloom_max_bytes must be between 8192 and 67108864", "22023");
+                 x.UpdateSettings([&](Session::Settings& s) { s.exchange_bloom_max_bytes = value; });
+               },
+               .set_global = [](Runtime& r, const O& v) {
+                 const int64_t value = v ? ParseSetInt(v, "exchange_bloom_max_bytes") : r.config.cluster_exchange_bloom_max_bytes;
+                 if (!ValidBloomMaxBytes(value)) throw Error(ErrorCode::kSqlError, "hardcharger.exchange_bloom_max_bytes must be between 8192 and 67108864", "22023");
+                 r.exchange_bloom_max_bytes = value;
+               }});
+  s.push_back(
+      {.name = "race_delay_ms",
+       .scope = SettingScope::kSession,
+       .input_type = "INTEGER",
+       .default_value = "1000",
+       .description = "With distribution 'auto', an aggregating statement starts on this node alone and the distributed plan joins "
+                      "the race after this many milliseconds; the first to finish answers (-1: no race, 0: both at once).",
+       .get_session = [](const Session& x) -> O {
+         auto v = x.settings().race_delay_ms;
+         return v ? O(std::to_string(*v)) : std::nullopt;
+       },
+       .set_session =
+           [](Session& x, const O& v) {
+             std::optional<int64_t> delay;
+             if (v) delay = ParseSetInt(v, "race_delay_ms", -1);
+             if (delay && (*delay < -1 || *delay > 600000))
+               throw Error(ErrorCode::kSqlError, "race_delay_ms must be between -1 and 600000", "22023");
+             x.UpdateSettings([&](Session::Settings& s) { s.race_delay_ms = delay; });
+           }});
+  s.push_back(
+      {.name = "race_min_rows",
+       .scope = SettingScope::kSession,
+       .input_type = "BIGINT",
+       .default_value = "1000000",
+       .description = "A statement whose scans read fewer rows than this (by the optimizer's "
+                      "estimate) runs on this node alone, with no race: the cluster can't win it.",
+       .get_session = [](const Session& x) -> O {
+         auto v = x.settings().race_min_rows;
+         return v ? O(std::to_string(*v)) : std::nullopt;
+       },
+       .set_session =
+           [](Session& x, const O& v) {
+             std::optional<int64_t> rows;
+             if (v) rows = ParseSetInt(v, "race_min_rows");
+             if (rows && *rows < 0) throw Error(ErrorCode::kSqlError, "race_min_rows must be 0 or more", "22023");
+             x.UpdateSettings([&](Session::Settings& s) { s.race_min_rows = rows; });
+           }});
+  s.push_back(
+      {.name = "race_max_rows",
+       .scope = SettingScope::kSession,
+       .input_type = "BIGINT",
+       .default_value = "2000000000",
+       .description = "A statement whose scans read more rows of their tables than this (whatever their filters "
+                      "keep) is planned across the cluster at once, with no race: one node can't win it (0: no bound).",
+       .get_session = [](const Session& x) -> O {
+         auto v = x.settings().race_max_rows;
+         return v ? O(std::to_string(*v)) : std::nullopt;
+       },
+       .set_session =
+           [](Session& x, const O& v) {
+             std::optional<int64_t> rows;
+             if (v) rows = ParseSetInt(v, "race_max_rows");
+             if (rows && *rows < 0) throw Error(ErrorCode::kSqlError, "race_max_rows must be 0 or more", "22023");
+             x.UpdateSettings([&](Session::Settings& s) { s.race_max_rows = rows; });
+           }});
+  s.push_back(
+      {.name = "stage_retries",
+       .scope = SettingScope::kSession,
+       .input_type = "INTEGER",
+       .default_value = "2",
+       .description = "How many times a distributed SELECT whose node was lost (killed, frozen "
+                      "past cluster_node_timeout_seconds, cut off) runs again without it, at the same snapshot, before it "
+                      "fails naming the nodes (0: never).",
+       .get_session = [](const Session& x) -> O {
+         auto v = x.settings().stage_retries;
+         return v ? O(std::to_string(*v)) : std::nullopt;
+       },
+       .set_session =
+           [](Session& x, const O& v) {
+             std::optional<int64_t> retries;
+             if (v) retries = ParseSetInt(v, "stage_retries");
+             if (retries && (*retries < 0 || *retries > 10))
+               throw Error(ErrorCode::kSqlError, "stage_retries must be between 0 and 10", "22023");
+             x.UpdateSettings([&](Session::Settings& s) { s.stage_retries = retries; });
+           }});
+  s.push_back({.name = "exchange_bloom",
+               .scope = SettingScope::kSession,
+               .input_type = "BOOLEAN",
+               .default_value = "true",
+               .description = "Bloom-filter the big side of an exchanged join by the other side's keys before its rows travel.",
+               .get_session = [](const Session& x) -> O {
+                 auto v = x.settings().exchange_bloom;
+                 return v ? O(Bool(*v)) : std::nullopt;
+               },
+               .set_session = [](Session& x, const O& v) {
+                 std::optional<bool> value;
+                 if (v) value = ParseSetBool(v, "exchange_bloom");
+                 x.UpdateSettings([&](Session::Settings& s) { s.exchange_bloom = value; });
+               }});
+  s.push_back({.name = "ndv_estimates",
+               .scope = SettingScope::kSession,
+               .input_type = "BOOLEAN",
+               .default_value = "true",
+               .description = "Estimate a distributed statement's joins and GROUP BYs over lake tables from distinct-count sketches of their key columns.",
+               .get_session = [](const Session& x) -> O {
+                 auto v = x.settings().ndv_estimates;
+                 return v ? O(Bool(*v)) : std::nullopt;
+               },
+               .set_session = [](Session& x, const O& v) {
+                 std::optional<bool> value;
+                 if (v) value = ParseSetBool(v, "ndv_estimates");
+                 x.UpdateSettings([&](Session::Settings& s) { s.ndv_estimates = value; });
+               }});
+  s.push_back({.name = "ndv_background",
+               .scope = SettingScope::kSession,
+               .input_type = "BOOLEAN",
+               .default_value = "true",
+               .description = "With ndv_estimates: take missing sketches behind the statement (it plans with DuckDB's estimates meanwhile) instead of before planning it.",
+               .get_session = [](const Session& x) -> O {
+                 auto v = x.settings().ndv_background;
+                 return v ? O(Bool(*v)) : std::nullopt;
+               },
+               .set_session = [](Session& x, const O& v) {
+                 std::optional<bool> value;
+                 if (v) value = ParseSetBool(v, "ndv_background");
+                 x.UpdateSettings([&](Session::Settings& s) { s.ndv_background = value; });
+               }});
   s.push_back({.name = "bypass_queue",
                .scope = SettingScope::kSession,
                .input_type = "BOOLEAN",
@@ -226,9 +415,7 @@ std::vector<Setting> Build() {
                  .set_session = [name, session_tag](Session& x, const O& v) {
                    const std::string value = ValidJsonTag(v, name);
                    x.UpdateSettings([&](Session::Settings& s) { (session_tag ? s.session_tag : s.query_tag) = value; });
-                   if (session_tag && x.runtime().instrumentation != nullptr) {
-                     x.runtime().instrumentation->SessionTagChanged(x, value);
-                   }
+                   if (session_tag) x.RecordSessionTag();
                  }});
   }
   s.push_back({.name = "max_concurrent_statements",
@@ -376,6 +563,29 @@ std::vector<Setting> Build() {
            .get_global = config_value([](const Runtime& r) { return r.instance_id; })});
   startup({.name = "cluster_id", .input_type = "VARCHAR", .option = "cluster_id", .description = "UUID shared by the replicas of one cluster (empty when unset).",
            .get_global = config_value([](const Runtime& r) { return r.config.cluster_id; })});
+  // Reports whether this server is a cluster member, not the option alone: the option
+  // defaults to true, but a server without a cluster_port runs standalone.
+  startup({.name = "cluster_enabled", .input_type = "BOOLEAN", .option = "cluster_enabled",
+           .default_value = Bool(false),
+           .description = "Whether this server is a cluster member: the cluster_enabled option is true and "
+                          "cluster_port is nonzero. Setting the option to false preserves cluster settings but "
+                          "runs standalone; restart required.",
+           .get_global = config_value([](const Runtime& r) { return Bool(r.cluster != nullptr); })});
+  startup({.name = "cluster_role", .input_type = "VARCHAR", .option = "cluster_role",
+           .default_value = kDefaults.cluster_role,
+           .description = "Configured node role: coordinator, worker or both. Restart required.",
+           .get_global = config_value([](const Runtime& r) { return r.config.cluster_role; })});
+  startup({.name = "local_cluster", .input_type = "INTEGER", .option = "local_cluster",
+           .default_value = number(kDefaults.local_cluster),
+           .description = "Nodes of the cluster this server runs on this machine for trying distributed queries "
+                          "(0: off). Restart required.",
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.local_cluster); })});
+  startup({.name = "local_cluster_directory", .input_type = "VARCHAR", .option = "local_cluster_directory",
+           .description = "Where the local cluster keeps its certificates, workers' files and sample data (empty when off).",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) {
+             return r.config.local_cluster_plan ? r.config.local_cluster_plan->directory.string() : std::string();
+           })});
   startup({.name = "enable_metrics", .input_type = "BOOLEAN", .option = "enable_metrics",
            .default_value = Bool(kDefaults.enable_metrics),
            .description = "Runtime metrics are collected and served (/metrics, hardcharger_metrics()).",
@@ -412,6 +622,102 @@ std::vector<Setting> Build() {
            .get_global = config_value([](const Runtime& r) {
              return r.catalog_log ? r.catalog_log->schema() : std::string();
            })});
+  // Additional operational configuration: fixed at startup, with topology visible only to admins.
+  startup({.name = "cluster_node_name", .input_type = "VARCHAR", .option = "cluster_node_name",
+           .default_value = kDefaults.cluster_node_name,
+           .description = "Configured node name (empty: use the host name when joining).",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return r.config.cluster_node_name; })});
+  startup({.name = "cluster_port", .input_type = "INTEGER", .option = "cluster_port",
+           .default_value = number(kDefaults.cluster_port),
+           .description = "Configured node-to-node listener port (0: none; dormant when cluster_enabled is false).",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_port); })});
+  startup({.name = "cluster_advertise_url", .input_type = "VARCHAR", .option = "cluster_advertise_url",
+           .default_value = kDefaults.cluster_advertise_url,
+           .description = "Configured URL peers use for this node (empty: derive from the host and cluster port).",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return RedactCredentials(r.config.cluster_advertise_url); })});
+  startup({.name = "cluster_client_url", .input_type = "VARCHAR", .option = "cluster_client_url",
+           .default_value = kDefaults.cluster_client_url,
+           .description = "Configured URL clients use to read this node's result shares (empty: through the coordinator).",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return RedactCredentials(r.config.cluster_client_url); })});
+  startup({.name = "cluster_peers", .input_type = "VARCHAR", .option = "cluster_peers",
+           .default_value = RedactedUrls(kDefaults.cluster_peers),
+           .description = "Configured static peer URLs as a JSON array; credential values are redacted.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return RedactedUrls(r.config.cluster_peers); })});
+  startup({.name = "cluster_heartbeat_seconds", .input_type = "INTEGER", .option = "cluster_heartbeat_seconds",
+           .default_value = number(kDefaults.cluster_heartbeat_seconds),
+           .description = "Seconds between cluster heartbeats and membership reads.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_heartbeat_seconds); })});
+  startup({.name = "cluster_exchange_port", .input_type = "INTEGER", .option = "cluster_exchange_port",
+           .default_value = number(kDefaults.cluster_exchange_port),
+           .description = "Port of this node's exchange connections (0: any free port).",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_exchange_port); })});
+  startup({.name = "cluster_exchange_mode", .input_type = "VARCHAR", .option = "cluster_exchange_mode",
+           .default_value = kDefaults.cluster_exchange_mode,
+           .description = "How exchanged rows travel: direct, object_store or auto.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return r.config.cluster_exchange_mode; })});
+  startup({.name = "cluster_exchange_location", .input_type = "VARCHAR", .option = "cluster_exchange_location",
+           .default_value = "",
+           .description = "URL prefix or shared directory of object_store exchanges.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return RedactCredentials(r.config.cluster_exchange_location); })});
+  startup({.name = "cluster_exchange_object_wait_seconds", .input_type = "INTEGER", .option = "cluster_exchange_object_wait_seconds",
+           .default_value = number(kDefaults.cluster_exchange_object_wait_seconds),
+           .description = "Seconds a consuming stage waits for the producing stage's objects.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_exchange_object_wait_seconds); })});
+  startup({.name = "cluster_exchange_object_retention_hours", .input_type = "INTEGER", .option = "cluster_exchange_object_retention_hours",
+           .default_value = number(kDefaults.cluster_exchange_object_retention_hours),
+           .description = "Hours after which the sweeper removes leftover exchange prefixes.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_exchange_object_retention_hours); })});
+  s.push_back({.name = "cluster_spill_directory", .scope = SettingScope::kGlobal,
+               .input_type = "VARCHAR", .option = "cluster_spill_directory", .default_value = "",
+               .description = "Parent for private distributed spill files on this node (empty: server scratch). Changes require no retained stages; RESET restores startup configuration.",
+               .admin_only = true,
+               .get_global = [](const Runtime& r) -> O { return r.stages.spill_root(); },
+               .set_global = [](Runtime& r, const O& v) {
+                 if (!r.set_cluster_spill_directory) throw Error(ErrorCode::kSqlError, "spill storage is not initialized");
+                 try { r.set_cluster_spill_directory(v ? *v : r.config.cluster_spill_directory); }
+                 catch (const std::exception& e) { throw Error(ErrorCode::kSqlError, e.what()); }
+               }});
+  startup({.name = "cluster_stage_memory_bytes", .input_type = "INTEGER", .option = "cluster_stage_memory_bytes",
+           .default_value = number(kDefaults.cluster_stage_memory_bytes),
+           .description = "Cap in bytes on the staged rows a node holds in the engine's buffer pool (0: none, the memory limit is the limit); excess spills to cluster_spill_directory.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_stage_memory_bytes); })});
+  startup({.name = "cluster_stream_idle_seconds", .input_type = "INTEGER", .option = "cluster_stream_idle_seconds",
+           .default_value = number(kDefaults.cluster_stream_idle_seconds),
+           .description = "Seconds a node keeps a result stream another node reads without that node taking any of it.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_stream_idle_seconds); })});
+  startup({.name = "cluster_node_timeout_seconds", .input_type = "INTEGER", .option = "cluster_node_timeout_seconds",
+           .default_value = number(kDefaults.cluster_node_timeout_seconds),
+           .description = "Seconds a node that others wait for may not answer on its cluster port, or send nothing on its exchange connections, before they give it up.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_node_timeout_seconds); })});
+  startup({.name = "cluster_write_orphan_lease_seconds", .input_type = "INTEGER", .option = "cluster_write_orphan_lease_seconds",
+           .default_value = number(kDefaults.cluster_write_orphan_lease_seconds),
+           .description = "Seconds after which the files of a distributed INSERT or CREATE TABLE AS that never committed are removed from the lake; a write taking over half of it fails.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return std::to_string(r.config.cluster_write_orphan_lease_seconds); })});
+  startup({.name = "cluster_identity_source", .input_type = "VARCHAR", .option = "cluster_identity_source",
+           .default_value = kDefaults.cluster_identity_source,
+           .description = "Where node certificates carry their identity: san_uri or subject_cn.",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return r.config.cluster_identity_source; })});
+  startup({.name = "cluster_insecure_peers", .input_type = "BOOLEAN", .option = "cluster_insecure_peers",
+           .default_value = Bool(kDefaults.cluster_insecure_peers),
+           .description = "Allow plaintext cluster peers authenticated by the shared token key (development only).",
+           .admin_only = true,
+           .get_global = config_value([](const Runtime& r) { return Bool(r.config.cluster_insecure_peers); })});
   startup({.name = "max_result_partitions", .input_type = "INTEGER", .option = "max_result_partitions",
            .default_value = number(kDefaults.max_result_partitions),
            .description = "Maximum result partitions offered to a client (1: never split).",

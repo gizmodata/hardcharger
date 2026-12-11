@@ -11,6 +11,8 @@ dependencies = [
   "psycopg[binary]>=3.3.6",
   "pexpect>=4.9.0",
   "pyarrow>=26.0.0",
+  # Writes Iceberg tables as another engine would, behind the tests' own REST catalog (iceberg_catalog.py).
+  "pyiceberg[sql-sqlite]>=0.12.0",
   "pyjwt>=2.15.1",
   "pytest>=9.1.1",
   "pytest-xdist>=3.8.0",
@@ -21,9 +23,12 @@ dependencies = [
 testpaths = ["."]
 markers = [
   "performance: throughput gates (slow)",
+  "native_speed: a test whose sizes only fit its limits at an unsanitized build's speed; the sanitizer jobs (ASan, TSan) deselect it, every other job runs it",
   "services: needs Docker: the containers in docker-compose.yml (PostgreSQL, S3), or containers the test starts and stops itself; fails, never skips, without them",
   "serial: runs alone, after the parallel (pytest-xdist) pass: timing gates, and counts over a whole shared database",
   "rbac_store: takes the `store` fixture, so it runs on the store HARDCHARGER_TEST_RBAC_STORE picks (CI: PostgreSQL, then the DuckDB file)",
   "pty: drives the client at a terminal through pexpect.spawn, which needs a pty: Windows has none, and its CI deselects these by marker",
   "web_ui: needs a build that embeds the web UI (-DHARDCHARGER_WEB_UI=<hardcharger-ui tarball>); fails, never skips, without it",
+  "helm: renders the Helm chart, so it needs the helm CLI; fails, never skips, without it",
+  "test_hooks: needs a server with the tests' hooks (HARDCHARGER_TEST_BINARY): the hardcharger-server-test-hooks target, or a build with -DHARDCHARGER_TEST_HOOKS=ON, which no release is; fails, never skips, without it (test_hooks_gate.py runs them all)",
 ]

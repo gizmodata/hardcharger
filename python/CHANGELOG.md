@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-11
+
+- Downloads Hardcharger server 2.15.0 by default. Several servers can now run a statement together as one cluster (distributed query); a server that is not a cluster node works as in 2.14.
+
 ## [2.14.1] - 2026-12-01
 
 - Downloads Hardcharger server 2.14.1 by default. The server no longer crashes on prepared statements on DuckLake catalogs.

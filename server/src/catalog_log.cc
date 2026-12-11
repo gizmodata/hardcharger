@@ -137,9 +137,8 @@ void CatalogLog::Attach() {
     // Next to the database file; in the working directory for an in-memory database.
     const auto& database = runtime_.config.database;
     const bool file = !database.empty() && database != ":memory:";
-    path = (file ? std::filesystem::path(database).parent_path() / "hardcharger_logs.db"
-                 : std::filesystem::path("hardcharger_logs.db"))
-               .string();
+    path = Utf8NativePath(file ? PathFromUtf8(database).parent_path() / "hardcharger_logs.db"
+                               : std::filesystem::path("hardcharger_logs.db"));
   }
   file_ = path;
   // READ_WRITE: an instance opened read-only would otherwise open it read-only too.

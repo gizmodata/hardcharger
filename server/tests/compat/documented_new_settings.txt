@@ -1,0 +1,33 @@
+# Settings new since the baseline release that are documented (README.md or docs/); one name a line.
+# The gate fails on a new setting not listed here. Add a name only once its documentation is in.
+hardcharger.cluster_advertise_url
+hardcharger.cluster_client_url
+hardcharger.cluster_enabled
+hardcharger.cluster_exchange_location
+hardcharger.cluster_exchange_mode
+hardcharger.cluster_exchange_object_retention_hours
+hardcharger.cluster_exchange_object_wait_seconds
+hardcharger.cluster_exchange_port
+hardcharger.cluster_heartbeat_seconds
+hardcharger.cluster_identity_source
+hardcharger.cluster_insecure_peers
+hardcharger.cluster_node_name
+hardcharger.cluster_node_timeout_seconds
+hardcharger.cluster_peers
+hardcharger.cluster_port
+hardcharger.cluster_role
+hardcharger.cluster_spill_directory
+hardcharger.cluster_stage_memory_bytes
+hardcharger.cluster_stream_idle_seconds
+hardcharger.cluster_write_orphan_lease_seconds
+hardcharger.distribution
+hardcharger.exchange_bloom
+hardcharger.exchange_bloom_max_bytes
+hardcharger.local_cluster
+hardcharger.local_cluster_directory
+hardcharger.ndv_background
+hardcharger.ndv_estimates
+hardcharger.race_delay_ms
+hardcharger.race_max_rows
+hardcharger.race_min_rows
+hardcharger.stage_retries

@@ -1,5 +1,6 @@
 import {
   Activity,
+  Network,
   Settings,
   Braces,
   Database,
@@ -15,12 +16,15 @@ import {
 import { Suspense, lazy, useState } from "react";
 
 import { useAdminAccess } from "../lib/adminConnection";
+import { localServerId } from "../lib/servers";
+import { useClusterConnection } from "../lib/useClusterConnection";
 import { useStoredSize } from "../lib/storedSize";
 import type { Page } from "../lib/route";
 import { loadModule } from "../lib/stale";
 import type { Theme } from "../lib/theme";
 import { useSession } from "../session";
 import { AboutDialog } from "./AboutDialog";
+import { ClusterPill } from "./ClusterPill";
 import { ByGizmoData, TrademarkNotice, Wordmark } from "./Brand";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { DataExplorer } from "./DataExplorer";
@@ -57,6 +61,7 @@ function storedHidden(): boolean {
 // The pages are loaded when first shown (the query page carries the editor, which is most of
 // the app's size). A file that is gone after an upgrade becomes a StaleBuildError, which the
 // page's error boundary turns into reloads and, failing those, a "new version" notice.
+const ClusterPage = lazy(loadModule("cluster", () => import("./ClusterPage")));
 const QueryPage = lazy(loadModule("query", () => import("./QueryPage")));
 const SqlMonitorPage = lazy(loadModule("monitor", () => import("./SqlMonitorPage")));
 const ServerConfigurationPage = lazy(loadModule("configuration", () => import("./ServerConfigurationPage")));
@@ -103,6 +108,10 @@ export function Layout({ theme, page, go }: Props) {
   // The administrator, or a user while one of their tabs acts as System Admin (as its session
   // last answered): the admin pages are offered, and open sessions of their own that do too.
   const access = useAdminAccess();
+  // A server on its own shows no Cluster page, pill or control: it looks as it did before
+  // clustering. Without a local server the Cluster page monitors a remote cluster.
+  const inCluster = useClusterConnection(local ? localServerId : undefined);
+  const clusterPage = !local || inCluster === true;
 
   const nav = (target: Page, label: string, icon: React.ReactNode, disabled = false) => (
     <button
@@ -121,7 +130,7 @@ export function Layout({ theme, page, go }: Props) {
 
   return (
     <div className="app">
-      <header className="app-header">
+      <header className={`app-header${local && inCluster ? " app-header-cluster" : ""}`}>
         <div className="header-left">
           <button
             type="button"
@@ -139,6 +148,7 @@ export function Layout({ theme, page, go }: Props) {
           </a>
           <nav className="header-nav" aria-label="Pages">
             {nav("query", "Query", <Database size={15} />)}
+            {clusterPage && nav("cluster", "Cluster", <Network size={15} />)}
             {local && nav("sessions", "Sessions", <Users size={15} />)}
             {local && access.allowed && (
               <>
@@ -155,6 +165,7 @@ export function Layout({ theme, page, go }: Props) {
           </nav>
         </div>
         <div className="header-right">
+          {local && inCluster && <ClusterPill go={go} />}
           <span
             className="chip"
             title={local ? "Server version" : "Hardcharger UI version (no server behind it)"}
@@ -294,6 +305,15 @@ export function Layout({ theme, page, go }: Props) {
               </ErrorBoundary>
             </div>
           )}
+          {page === "cluster" && clusterPage && (
+            <div className="page">
+              <ErrorBoundary scope="page" resetKey="cluster">
+                <Suspense fallback={<p className="loading-line">Loading…</p>}>
+                  <ClusterPage />
+                </Suspense>
+              </ErrorBoundary>
+            </div>
+          )}
           {(page === "monitor" || page === "configuration") && local && (
             <div className="page">
               <ErrorBoundary scope="page" resetKey={page}>
@@ -303,7 +323,9 @@ export function Layout({ theme, page, go }: Props) {
               </ErrorBoundary>
             </div>
           )}
-          {(page === "not-found" || (!local && page !== "query")) && (
+          {(page === "not-found" ||
+            (!local && page !== "query" && page !== "cluster") ||
+            (page === "cluster" && inCluster === false)) && (
             <div className="page error-page error-page-page">
               <h2>No such page</h2>
               <button type="button" className="btn btn-primary" onClick={() => go("query")}>

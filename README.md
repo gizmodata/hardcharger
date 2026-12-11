@@ -75,7 +75,7 @@ Enterprise in GizmoSQL is in every Hardcharger build.
   performance changes from GizmoData on top: join planning for OR conditions under `DISTINCT`
   and for timestamp-to-date keys, integer range filters, filtered scans, read-ahead, substring
   search and regex extraction
-  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.1/docs/optimizations.md)).
+  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.4/docs/optimizations.md)).
   DuckDB's SQL syntax, extensions and file format are unchanged.
 - ⚡ **Chargewire on the wire.** A query and its first rows come back in one HTTP round trip.
   Large results stream as Arrow IPC, compressed with LZ4 or zstd when asked, and can be resumed. Bulk ingest
@@ -86,6 +86,10 @@ Enterprise in GizmoSQL is in every Hardcharger build.
 - 🔭 **Observable.** Instrumentation into a DuckDB file or PostgreSQL, catalog logging (also
   into DuckLake), a Prometheus `/metrics` endpoint, query profiles and `KILL SESSION`.
 - 🧩 **Configured your way.** Flags, `HARDCHARGER_*` environment variables, or a YAML file.
+- 🌐 **Distributed query.** Run queries and lake writes across the nodes of a cluster over
+  shared data (DuckLake, Iceberg, Parquet), with the single node's answer. A cost-based
+  planner decides per statement whether one node or the cluster runs it
+  ([guide](docs/distributed.md)). A server that isn't a cluster node runs as before.
 
 📖 **[The documentation](https://docs.hardcharger.gizmodata.com)** covers installing, connecting
 from every client, security, operations and the full reference.
@@ -147,6 +151,16 @@ web UI in a separate window. It also bundles the `hardcharger` CLI. Pick the des
 for an interactive computer, or the command-line packages for terminals, automation,
 containers and operating-system services. Both remain supported.
 
+Since Hardcharger 2.15 the app adds **Settings → Join a cluster** for the local server and a
+**Cluster** page in the SQL workspace for monitoring local or remote nodes. The setup
+images below show the actual form with example settings and a concealed shared key.
+See [connecting to and joining a cluster](docs/desktop-app.md#connect-to-an-existing-cluster).
+
+<p align="center">
+  <img src="docs/assets/desktop-cluster-setup-light.png" alt="Desktop cluster setup, light theme: example node identity, peer addresses, certificates and distribution settings" width="49%">
+  <img src="docs/assets/desktop-cluster-setup-dark.png" alt="Desktop cluster setup, dark theme, with the shared key concealed" width="49%">
+</p>
+
 For v2.1.0+, desktop release artifacts use the **`Hardcharger-desktop-…`** prefix:
 the macOS `.dmg` is signed and notarized, and the Windows `.msi` is signed. The existing
 Windows `Hardcharger-windows-…msi` installs the command-line tools. Linux users continue
@@ -159,7 +173,7 @@ settings import/export, and the difference between closing and quitting.
 ## 🌐 Built-in web UI
 
 <p align="center">
-  <img src="docs/assets/web-ui-query-light.png" alt="Hardcharger's web UI, light theme: the schema browser with the server and its catalogs, two editor tabs, and a query's results" width="49%">
+  <img src="docs/assets/web-ui-query-light.png" alt="Hardcharger's web UI, light theme: the schema browser, named editor tabs, query results, and Cluster navigation" width="49%">
   <img src="docs/assets/web-ui-query-dark.png" alt="Hardcharger's web UI, dark theme" width="49%">
 </p>
 
@@ -176,8 +190,17 @@ HARDCHARGER_ADMIN_PASSWORD='change-me' hardcharger-server --web-ui --tls-cert se
 - ✍️ **SQL editor**: up to 20 tabs, each with its own session (its own transaction, temporary
   tables and settings). Ctrl/⌘+Enter runs the statement at the cursor (a bar in the margin
   marks it) or exactly the selection; ⇧ runs all, with a result tab per result set and
-  Messages. Cancel stops the statement on the server and says how far a script got. An open
+  Messages. Right-click **Format SQL** (Alt+Shift+F) formats the selection or whole script
+  with leading commas, lowercase identifiers and uppercase keywords; Undo restores it.
+  SQL details, including internal SQL, offer **Formatted / Original** views. Cluster tabs
+  offer **Distribution: Off / Auto / Force**, applied only to that tab’s session.
+  Cancel stops the statement on the server and says how far a script got. An open
   or failed transaction shows as a badge, with Commit and Rollback, straight from the server.
+- ⏳ **Live query progress** in the Web UI and interactive CLI: DuckDB's estimated
+  percentage for local queries, worker completion counts for distributed queries, and
+  expandable worker details in the UI. Multi-stage counts describe work started so far;
+  completing the workers can still leave merging or result transfer. The CLI clears its
+  transient bar before printing results and suppresses it with `--quiet` or redirected output.
 - 📊 **Results grid** for up to a million rows, in DuckDB's own formatting: sort (NULLs last),
   filter, resize columns, and select cells, ranges or rows like a spreadsheet, with the full
   keyboard. Ctrl/⌘+C copies so a paste into Excel or Google Sheets lands as cells (in every
@@ -185,6 +208,16 @@ HARDCHARGER_ADMIN_PASSWORD='change-me' hardcharger-server --web-ui --tls-cert se
 - 🔭 **SQL Monitor (v2.1.0+)** for unrestricted administrators: live queued, executing and fetching
   statements, recent outcomes and timeouts, queue status and available concurrency slots
   (`--enable-instrumentation`), captured query profiles, and separate query-detail windows.
+  **Include internal queries** reveals
+  generated aggregate-state and session-setup traffic hidden by default. Rows show
+  **Internal** and **Monitoring** badges from explicit query tags, a distributed/local
+  indicator, and expandable tags. Search matches user tag names and values as well as SQL.
+  Query results show a distributed/local execution icon from the Chargewire statement
+  response. Distributed details have a collapsible **Internal SQL** section grouped by
+  node, including coordinator stages and retry attempts. Generated filenames use named binds;
+  expand **Parameters** for their values or nested SQL, with separate formatting controls.
+  Open **SQL details** directly from a Query result or script message to inspect that
+  execution and its profile, including on remote servers, without rerunning SQL.
   **Server Configuration (v2.1.0+)** shows current session/global values, edits and resets
   settings at supported runtime scopes, and identifies startup settings that need a restart.
   Both tabs are available in a browser through `--web-ui` and in the desktop SQL workspace.
@@ -208,6 +241,10 @@ HARDCHARGER_ADMIN_PASSWORD='change-me' hardcharger-server --web-ui --tls-cert se
 - 🗺️ **GEOMETRY** values as WKT (as DuckDB's `ST_AsText` writes them), and a **Map** view of the
   rows shown on a built-in world basemap (nothing loaded from other sites), with a map of a
   single value in the cell inspector.
+- 🧪 **Benchmark queries**: when the selected catalog/schema contains the TPC-H or TPC-DS
+  tables, choose any of the 22 or 99 example queries from the **Benchmark** selector.
+  Queries use explicit ANSI joins and open in a new tab with the same server, role and
+  schema; review the SQL, then Run. Detection checks table names, not data completeness.
 - 📁 **Saved queries** in folders, kept in the browser, with export and import as a file;
   **Run as** one of your roles under access control.
 - 📐 A resizable editor and side panel (drag, keyboard, double-click to reset; kept in the
@@ -245,6 +282,17 @@ The UI's source is in [`ui/`](ui/README.md), built and tested with the server in
 <p align="center">
   <img src="docs/assets/web-ui-monitor-light.png" alt="SQL Monitor: recent query outcomes, time-window and status filters, queue status and available statement slots" width="49%">
   <img src="docs/assets/web-ui-configuration-light.png" alt="Server Configuration: selected editor session, session and global values, runtime edit controls and setting descriptions" width="49%">
+</p>
+
+On a cluster node, the **Cluster** page defaults **Hide not-alive nodes** to enabled;
+uncheck it to inspect stopped or unreachable members. It shows membership, node health and active
+statements across the cluster. These captures use two live local nodes; the displayed
+machine hostname is anonymized as `demo.example`. The same page is available in the
+desktop SQL workspace, including for remote connections with the local server stopped.
+
+<p align="center">
+  <img src="docs/assets/web-ui-cluster-light.png" alt="Cluster page, light theme: two healthy Hardcharger 2.8.0 nodes and active monitoring statements" width="49%">
+  <img src="docs/assets/web-ui-cluster-dark.png" alt="Cluster page, dark theme: node membership, health and active work" width="49%">
 </p>
 
 ## 📱 iPhone and iPad app
@@ -292,6 +340,10 @@ The same server runs on Android phones and tablets (Android 9 or later), with it
 Android's secure storage. Get it on [Google Play](https://play.google.com/store/apps/details?id=com.gizmodata.hardcharger), or build it from
 [`android/`](android/README.md).
 
+The cluster screenshots come from a Hardcharger 2.15 pre-release build. Capture commands
+and image hashes for the November 5, 2026 capture are recorded in the
+[screenshot manifest](docs/assets/readme-screenshots.json).
+
 ## 🚀 Performance
 
 Measured on one machine (Apple M5 Max) against GizmoSQL 1.41 with the same data
@@ -322,6 +374,15 @@ and the runs follow none of the TPC-H run rules or metrics. Derived from the TPC
 not an official TPC-H result and not comparable to published TPC-H results, as these results
 do not comply with the TPC-H specification. TPC-H™ is a trademark of the Transaction Processing
 Performance Council (TPC).
+
+Across a cluster: the 22 queries derived from TPC-H at scale factor 1000, data in a DuckLake on
+Amazon S3 (not an official TPC-H result, as above; [details](docs/distributed.md#performance)):
+
+| Configuration | Total, 22 queries |
+|---|---:|
+| Hardcharger, 8 × AWS m8gd.8xlarge (32 vCPU, 128 GB each) | **105.6 s** |
+| Hardcharger, 1 × AWS m8gd.8xlarge | 675.8 s |
+| DuckDB, 1 × AWS r9gd.16xlarge (64 vCPU) | 118.1 s |
 
 ## ⚙️ How it's fast
 
@@ -1428,7 +1489,13 @@ $ hardcharger --command "SELECT execution_id, status, cancel_reason, sql_text FR
 start time and the uptime for everyone; the host (hostname, OS, CPU model and count,
 memory), the listen addresses and ports, TLS and mutual TLS, the server certificate's
 SHA-256 fingerprint, the web UI, the access-control store and the session count for an
-administrator without `catalog_access` rules (NULL for everyone else):
+administrator without `catalog_access` rules (NULL for everyone else). For that administrator
+it also has the stores' versions: `rbac_store_schema_version` (the access-control store's
+format), `rbac_store_data_version` (its change counter, read when asked: NULL when the store
+doesn't answer), `rbac_loaded_data_version` (the version of the grants this server enforces:
+behind the store's until it next polls, which shows whether a replica has picked up a grant
+or revoke yet) and `instrumentation_store_schema_version`; NULL without the store or with
+instrumentation off:
 
 ```console
 $ hardcharger --command "SELECT hardcharger_version, CAST(uptime AS VARCHAR) AS uptime, cpu_model, cpu_count, memory_total_bytes, session_count FROM hardcharger_server_info()"
@@ -1534,6 +1601,13 @@ Each statement is checked inside DuckDB against its own plan, after binding and 
 before optimizing, so nested SQL, views and macros can't route around a grant. Anything the
 check can't classify is refused. Changes reach every replica within about a second.
 
+Storage paths are checked before binding can open a file or URL. Direct JSON string binds
+(`$path`, `$1` or `?`, including lists of placeholders) use the same location checks as
+literal paths. Prepared statements recheck the supplied values on every execution.
+Computed expressions and unresolved values, including Arrow path parameters, still require
+the broader storage privileges used for unknown paths. The filesystem-level sensitive-file
+guard remains active for binds too, including statements run by administrators.
+
 Some things DuckDB runs while it binds a statement, before there is a plan to check: a table
 function's arguments, a PRAGMA's parameters, an `AT` clause, `EXECUTE`'s values, and the body of
 any user macro the statement calls, with the caller's arguments. Those are checked first, on the
@@ -1553,6 +1627,12 @@ own, so whatever path they are handed they need `READ FILESYSTEM`, `READ OBJECT 
 `READ HTTP` everywhere (a location grant can't bound them); grant those to the roles that use them
 when upgrading from 2.13.3, where `EXECUTE` and a location grant were enough. A user's own table
 macro named like them is a macro, and is unaffected.
+
+The functions that send SQL text to an attached database (`postgres_query`, `postgres_execute`,
+`mysql_query`, `mysql_execute`, and the like) run it as the login the database was attached
+with, and access control does not read the text: a role granted `EXECUTE` on one reads, changes
+and drops whatever that login may in that database, whatever its grants, row policies and
+masks say. Treat `EXECUTE` on them as administrator rights over that database.
 
 DuckLake's functions act on the whole catalog they name, so besides `EXECUTE` on the function a
 user needs a privilege on that catalog, granted `ON CATALOG` (a grant on one of its schemas or
@@ -2171,6 +2251,13 @@ anything it has to write:
   PostgreSQL store the server also adds libpq's `connect_timeout`, TCP keepalives,
   `tcp_user_timeout` and a `statement_timeout` to the connection string, each unless the
   string sets it already.
+- **At startup the server waits for the store**, for up to
+  `rbac_store_startup_timeout_seconds` (default 60; 0 tries once): while the store can't be
+  reached yet (PostgreSQL still starting, a failover, a refused or timed-out connection, too
+  many connections), it tries again after 0.5 s, 1 s, 2 s and so on, up to 10 s apart,
+  logging each attempt, and exits with the last error at the limit. Errors a retry can't fix
+  (a wrong password, a missing database, a bad connection string) end startup at once. Only
+  startup waits: statements still fail after `rbac_store_timeout_seconds`.
 - **Access-control statements and DDL fail** while the store is unreachable. A `CREATE
   TABLE` or `CREATE VIEW` records its owner in the store before it runs: when that can't
   be done, the statement fails and creates nothing, so no object is ever left without an
@@ -2195,6 +2282,69 @@ the first server that opens it, and a server with another `cluster_id` refuses t
 cluster share it as before. To share users, roles and grants between clusters on purpose,
 set `rbac_store_shared: true` on the clusters that join. A server with no `cluster_id`
 opens any store, with a warning when the store belongs to a cluster.
+
+### Servers sharing one access-control store
+
+Several servers can use one PostgreSQL store: replicas of a deployment, the nodes of a
+cluster, or deployments that share users on purpose (`rbac_store_shared`). Users, roles and
+grants are then one set for all of them, but each server's DuckDB catalogs (memory or its
+database file, `temp`, and attached DuckDB, SQLite, PostgreSQL or MySQL databases) are
+still its own, and one name's owner and grants are one record for every server. So while
+several servers run on one store, or the server is a cluster node:
+
+- **Users create in shared catalogs.** A user's `CREATE` (tables, views, schemas, macros,
+  sequences, types, `CREATE TABLE ... AS`, `OR REPLACE`), `ALTER ... RENAME`, `COPY FROM
+  DATABASE` and `IMPORT DATABASE` into a server's own catalog, or into an attached
+  PostgreSQL or MySQL database, is refused with `catalog <name> is this server's own, and
+  several servers share this access-control store: only an administrator creates objects in
+  it. Use a shared catalog (DuckLake or Iceberg) or ask an administrator`. Users create in a
+  DuckLake whose metadata is in PostgreSQL, MySQL or object storage (attached by its path or
+  through a DuckLake secret), in an Iceberg REST catalog, in MotherDuck, and in `temp`, as
+  before. A DuckLake whose metadata is a local file is the server's own. On a cluster node, the
+  views, macros and types the object log replays to every node are allowed in DuckDB
+  catalogs too.
+- **Administrators are unchanged.** An administrator makes what users need in a server's own
+  catalog and gives it to them (`ALTER TABLE ... OWNER TO`, grants).
+- **What users already have keeps working.** Objects users made while their server ran alone
+  stay theirs: their owners and the roles granted them read, write, grant and drop them as
+  before. Only creating, replacing or renaming is the administrator's. `CREATE INDEX` on a
+  table one may `ALTER` stays allowed: an index has no owner or grants of its own and takes no
+  name in access control (it lives and goes with its table), so no other server's records
+  can meet it.
+
+A server alone on its store (its own DuckDB store, or a PostgreSQL store no other server is
+using) works as in 2.14: users create objects in its own catalogs, and a restart is not
+another server. "Alone" is read from the store before each creating statement: once another
+server has been heard from in the last 20 seconds (servers beat every 5; the time of each
+beat is the store's own clock, so servers whose clocks disagree still agree on who runs),
+creating in own catalogs is the administrator's, and it is the users' again once the other
+server has stopped.
+
+The store records which servers hold an object of each name in their own catalogs. A server
+is known by an id kept next to its database file (`<database>.holder-id`), else by its
+cluster and `cluster_node_name`, else by its host and port; two running servers with one
+identity are refused (the second does not start). A server with a database file keeps
+holding its names while it is stopped (a restart); a server in memory holds nothing once
+stopped. An attached PostgreSQL or MySQL database, or a DuckLake, is one holder for every
+server that attaches it.
+
+- A drop or rename lets a name's records go only once no other server holds it.
+- An administrator's `DROP TABLE | VIEW | SCHEMA IF EXISTS` on a server without the object
+  is refused while another server, running or stopped with its database file, holds it:
+  drop it there. `RELEASE NAME TABLE | VIEW | SCHEMA <catalog.schema[.name]>` frees a name
+  that only servers no longer running, or servers not on record (a store an earlier version
+  wrote), hold: its records go, and its next creator owns it.
+- An object made outside access control (init SQL, an attached file) under a name another
+  principal made first on another server is a conflict: logged as an error, and that
+  principal's records don't reach it. A catalog whose objects can't be listed (its database
+  is unreachable at startup or attach) is a conflict as a whole until it is listed. `SHOW
+  NAME HOLDERS` lists the names with their owners and holders (an administrator sees every
+  name and this server's conflicts; a user the names she owns).
+
+DuckDB may run a `CREATE TABLE ... AS` into an attached PostgreSQL database inside that
+database, as one query (`postgres_query`), also under `EXPLAIN ANALYZE`: it is checked as a
+creation like any other (`CREATE TABLE` on the schema, the rule above) and its creator owns
+it. That query is the statement's own: it needs no `EXECUTE` on `postgres_query`.
 
 ### RBAC and instrumentation store formats
 
@@ -2387,6 +2537,7 @@ registered for it must be replaced.
 | `oauth_provider_name` | none | The provider's name for people; without it the UI says "single sign-on" |
 | `oauth_instance_id` | none | Starts every `state` with `<id>.`, for a proxy on another origin that receives the provider's redirects for several servers and forwards each to its server's callback (set `oauth_redirect_uri` to the proxy and `oauth_base_url` to the server) |
 | `oauth_max_flows` | `10000` | Sign-ins in progress at once (also at most 100 per client address); beyond, `429` |
+| `token_issuer_ca_file` | none | A PEM file of CA certificates trusted, in addition to the system's, for the calls to the identity provider (OpenID discovery, JWKS, the token endpoint) and for nothing else. For a provider whose certificate a private CA issued; certificate and host name checks stay on |
 
 The server sends the provider a code request with `state`, PKCE (S256) and a `nonce`, exchanges
 the code itself, and signs the user in with the ID token exactly as `token_exchange` would:
@@ -2549,6 +2700,695 @@ proxy that ends TLS takes the certificate with it. Sign-ins with a certificate a
 the audit log (`kind: authentication`, `method: client_certificate`, the identity and the
 certificate's thumbprint).
 
+## 🧩 Clusters
+
+<a href="https://gizmodata.com/cloud"><img src="docs/assets/gizmodata-cloud-badge.png" alt="Run it on GizmoData Cloud" height="40"></a>
+
+Distributed clusters are coming soon to [GizmoData Cloud](https://gizmodata.com/cloud), the
+easiest way to run them. To run a cluster yourself, start with the
+**[distributed query guide](docs/distributed.md)**: what it is, when to use it, a cluster on
+one machine in one command, setting one up, how the planner decides, and the settings. This
+section is the full reference.
+
+Several Hardcharger servers can act as one cluster, executing supported queries across
+nodes over shared data such as DuckLake or file-backed sources. Each node knows its peers,
+roles and health; node certificates establish trust through the cluster's own CA.
+The **Cluster** page shows membership and active work. **SQL Monitor** shows query history
+and each query’s distributed fragments and internal SQL.
+
+### Distributed architecture
+
+```mermaid
+flowchart TB
+  CLIENT["Clients<br/>Apps, browser, CLI and drivers"]
+  subgraph CLUSTER["Hardcharger cluster"]
+    C["Query coordinator<br/>Authorize, plan, merge / commit<br/>DuckDB 2.0"]
+    subgraph EXEC["Fragment execution"]
+      direction LR
+      W1["Worker A<br/>DuckDB 2.0"]
+      W2["Worker B<br/>DuckDB 2.0"]
+      W1 <-->|"Arrow exchange"| W2
+    end
+    C <-->|"Fragments / Arrow results"| EXEC
+  end
+  CLIENT <-->|"SQL / Arrow results<br/>HTTPS client port"| C
+  CLIENT -. "Optional direct result reads" .-> EXEC
+  DATA[("Shared data<br/>DuckLake / shared files")]
+  META[("Optional PostgreSQL<br/>Access control, membership<br/>Replicated-object log")]
+  C --> DATA
+  EXEC --> DATA
+  CLUSTER -.-> META
+```
+
+All node-to-node arrows use **Chargewire over cluster-CA mutual TLS** on the cluster port.
+Nodes share a cluster UUID and secret key. The optional direct result path uses a worker's
+client port and the client's own token.
+
+The coordinator is the node handling the client's statement. Nodes can be configured as
+`coordinator`, `worker`, or `both` (the default), so the coordinator can execute fragments too.
+Workers read their assigned data and exchange Arrow batches when the plan requires it;
+DuckLake fragments use the coordinator's pinned snapshot. Results normally return through
+the coordinator. Eligible scans can expose worker-held partitions directly to clients that
+request remote result locations.
+
+The PostgreSQL access-control store is separate from the shared data and DuckLake metadata.
+It provides discovery and object replication; a cluster using static `cluster_peers` can
+run without it, but has no replicated-object log. Nodes need consistent catalogs, secrets
+and settings and access to the same data. Client traffic uses each node's client listener;
+node-to-node traffic uses the separate cluster listener with cluster-CA mutual TLS.
+
+### Example node configuration
+
+```yaml
+cluster_enabled: true                            # false keeps these settings but runs standalone
+cluster_id: 5f4a3a1e-7f0e-4c9f-9a7e-2f0c7a5a1d11   # the UUID every node shares
+cluster_node_name: node-a                          # stable per node (default: the host name)
+cluster_port: 31339                                # the node-to-node listener
+cluster_exchange_port: 31340                       # node-to-node rows (default 0: any free port)
+cluster_advertise_url: https://node-a.internal:31339
+cluster_client_url: https://node-a.example:31337/chargewire   # optional: a scan's shares go straight to clients
+cluster_ca_cert: /etc/hardcharger/cluster-ca.pem   # every node certificate chains to it
+cluster_cert: /etc/hardcharger/node-a.pem          # SAN URI hardcharger://<cluster_id>/node-a
+cluster_key: /etc/hardcharger/node-a.key
+rbac_store_uri: postgresql://hardcharger@db/hardcharger   # where membership lives
+```
+
+Set `cluster_enabled: false` to run standalone without deleting this configuration.
+Set it back to `true` and restart to rejoin. The desktop's Standalone / Join selector
+writes this same boolean. The CLI equivalent is `--cluster-enabled=false`; the environment
+variable is `HARDCHARGER_CLUSTER_ENABLED=false`. This is a startup option.
+`hardcharger_settings()` lists it as `hardcharger.cluster_enabled`, with scope `STARTUP`
+and `settable = false`; its value there is whether the server is a cluster member, so a
+server without a `cluster_port` (or with the option `false`) lists `false`. The table is not a complete YAML option inventory; see the
+[configuration visibility audit](docs/settings-coverage.md).
+
+For compatibility, `cluster_enabled` defaults to `true`: existing configs with a nonzero
+`cluster_port` continue joining, while `cluster_port: 0` still means no listener. Disabling
+clustering stops its listener, membership, peer communication and distributed execution;
+saved cluster transport settings are validated when re-enabled. The deployment UUID and
+shared token key remain in use for authentication/store identity, and saved certificate/key
+files retain their sensitive-path protection. `cluster_distribution: off` is different:
+it keeps a node in the cluster while running its client queries locally by default.
+
+- **The cluster port** is a second Chargewire listener. Only a certificate that chains to
+  `cluster_ca_cert` can connect (mutual TLS, required), and only one whose SAN URI is
+  `hardcharger://<this cluster_id>/<node name>` signs in: as the administrator, which is what
+  a node is to another node. A certificate for another cluster, or one that carries an
+  e-mail or DNS identity, is refused; `cluster_crl_file` revokes node certificates (reloaded
+  when the file changes). A node checks the certificate of every node it dials the same way,
+  and that it names the node it means to reach: a node whose certificate is revoked or names
+  another node is no live member (`hardcharger_cluster_members()` shows why) and is sent no
+  work until its certificate is accepted again. A node certificate is nobody on the client
+  port, even where the cluster CA also issues client certificates, and the tokens the nodes
+  mint for one another's work are taken on the cluster port only, and only when they name this
+  `cluster_id`. Keep the cluster port off the public ingress.
+- **Revoking a node** takes away its certificate's part, not what its configuration holds: every
+  node has the shared `secret_key` (which signs every access token and encrypts the cluster's
+  object log) and the store's credentials (`rbac_store_uri`). When a node's machine, disk or
+  configuration may be in the wrong hands, revoke it completely:
+  1. Add its certificate to `cluster_crl_file` on every node (reloaded within a few seconds).
+  2. Rotate `secret_key`: set a new one on every remaining node and restart them together
+     (nodes with different keys refuse each other's tokens). Every access token signed with
+     the old key, users' and scoped tokens' included, stops working: clients sign in again,
+     and scoped tokens are made again with `CREATE SCOPED TOKEN`. The cluster's object log
+     was encrypted with the old key, and a node cannot read those records with the new one:
+     list the cluster's objects first (`hardcharger_cluster_objects()`) and make them again
+     after the restart.
+  3. Rotate the store's credentials: create a new login for the PostgreSQL store, point
+     `rbac_store_uri` on every remaining node at it, restart, then drop or change the old one.
+  4. Rotate any storage credentials (secrets for object storage, the DuckLake metadata
+     database) the node held.
+- **The exchange port** (`cluster_exchange_port`) is where nodes send each other rows
+  directly: connections of their own framing, one per direction between two nodes, under
+  the same mutual TLS as the cluster port (the cluster CA, the node certificates and their
+  identity rules, `cluster_crl_file`). A changed certificate, key, CA or CRL file is
+  reloaded within a few seconds, and open connections are checked again under a new CRL
+  (one whose certificate is now revoked ends). A connection holds no thread until it is
+  through its TLS handshake; at most 256 (16 from one address) may be in it at once, for at
+  most 5 seconds each. It is not a Chargewire listener and nobody signs in on it. With `0` (the
+  default) a node listens on any free port and tells the other nodes which; set a fixed
+  port wherever a firewall, security group or network policy sits between the nodes, and
+  open it between them as you do the cluster port (the Helm chart and the compose example
+  use 31340). Nodes dial the host of each other's `cluster_advertise_url`. A node that
+  cannot be reached there fails the statement with "node ... can't be reached on its
+  exchange connection at host:port (its cluster_exchange_port: is that port open between
+  the nodes?)", and one that goes silent is given up after `cluster_node_timeout_seconds`.
+  Rows travel in DuckDB's own serialization, and each frame of rows says what it is written
+  as: while the nodes run different server versions (a rolling upgrade), a statement that
+  sends rows between two of them fails with an error naming both formats rather than
+  misreading a row; run it again when the nodes run the same version.
+  Keep it off the public ingress too.
+- **Exchanging through object storage** (`cluster_exchange_mode: object_store`): the nodes
+  never connect to each other for rows. Each producing task writes ONE object per exchange
+  (its partitions one after another, Arrow IPC, with an index of byte ranges and row counts)
+  and a small commit marker under a random per-statement prefix of
+  `cluster_exchange_location`; consumers read only their own partitions' byte ranges. Use it
+  for nodes behind NAT or firewalls that can't accept connections from each other (such a
+  node opens no exchange port at all). A task's object counts once its marker is written,
+  so a consumer never reads half of one; a `SELECT` that loses a node is planned again
+  without it and run again as a whole, under a new prefix (see "A lost node costs a retry" below).
+  Direct mode stays the default: object storage adds latency (tens
+  of milliseconds per statement on S3, more on a slow link) and request costs.
+  `cluster_exchange_mode: auto` exchanges directly when the coordinating node can reach
+  every node's exchange port and through `cluster_exchange_location` otherwise.
+
+  ```yaml
+  cluster_exchange_mode: object_store            # direct (default) | object_store | auto
+  cluster_exchange_location: s3://my-cluster-exchange/hardcharger   # or gs://, azure://, a shared directory
+  cluster_exchange_object_wait_seconds: 300      # how long a consumer waits for the producing stage
+  cluster_exchange_object_retention_hours: 24    # the hourly sweeper removes prefixes older than this
+  init_sql_commands: "LOAD httpfs; CREATE SECRET exchange (TYPE s3, KEY_ID '<key id>', SECRET '<secret>', REGION 'us-east-1', SCOPE 's3://my-cluster-exchange/hardcharger')"
+  ```
+
+  (On AWS, an instance role through `PROVIDER credential_chain` keeps keys out of the file.)
+
+  The location must be the same on every node, and the credentials are the server's own
+  DuckDB secrets (`CREATE SECRET` in `init_sql_commands`, or a persistent secret); never
+  put a key in the URL (the server refuses one). No statement can read, list or write
+  under the location, the administrator's included, although the server holds a secret
+  for it. Give the cluster a bucket (or prefix) of its own that only the nodes' credentials
+  can reach, keep default encryption on (S3 encrypts new objects with SSE-S3 by default;
+  set a bucket default for SSE-KMS), and add a lifecycle rule that expires objects under the
+  location after a day as a backstop: a statement removes its own prefix when it ends, and
+  the sweeper removes what a crashed coordinator left. Objects are written in a versioned
+  format (`hardcharger-exchange-object` version 1): nodes of different releases read each
+  other's objects, and a node that meets a version it does not know fails the statement
+  with "task N wrote its rows in exchange object format version V (server X), and this
+  server (Y) reads version 1" rather than misreading rows. Rows are Arrow IPC, except for an
+  exchange of aggregate states between the two phases of a split aggregate, which Arrow
+  cannot carry: those objects hold DuckDB's own serialization, and a node of a release that
+  serializes differently fails the statement naming both formats. A consumer that waits longer
+  than `cluster_exchange_object_wait_seconds` fails naming the tasks that committed nothing.
+  In direct mode a statement's stages send each other rows over the exchange port: by hash
+  of a join or grouping key, so that every row of a key meets on one node, or every row to
+  every node for a small side of a join. In `object_store` mode, and in `auto` when a node
+  cannot be reached, the same exchanges go through the location: each node's task writes one
+  object per exchange, the coordinating node writes the exchange's manifest once every task
+  of the feeding stage has committed, and only then do the stages that
+  read it start. A node with no exchange port in a `direct` cluster, or `auto` with no
+  location, leaves the nodes nothing to exchange through: their stages give their rows to
+  the asking node only.
+- **Membership** lives in the PostgreSQL access-control store (`rbac_store_uri`): each node
+  records itself and reads the others every `cluster_heartbeat_seconds` (2 by default), and
+  records itself as `gone` when it stops. Store rows with no heartbeat for five minutes
+  are pruned on the cleanup sweep (every 30 heartbeats). A returning node registers
+  again. Each restart has a new instance ID, so recent stopped instances can appear
+  during that grace period. Without a store, `cluster_peers` lists the other
+  nodes' cluster URLs and each node asks each peer for its row over the cluster port. A
+  DuckDB-file store serves one server and holds no cluster.
+- **`hardcharger_cluster_members()`** (unrestricted administrators) lists every node this one
+  knows: `node_name`, `instance_id` (the process), `url`, `role`, `state` (`joining`, `ready`,
+  `draining`, `gone`, or `unreachable` for a peer that doesn't answer), `alive` (heard from
+  within five heartbeats), `source` (`self`, `store`, `peer`), versions, `hostname`,
+  `started_at`, `heartbeat_at`, `heartbeat_age_seconds`, `threads`, `memory_limit_bytes`,
+  `running_fragments` and `fragment_slots` (the node's share of distributed statements), and
+  `error` (why a peer doesn't answer).
+- **Cluster-wide views.** `hardcharger_cluster_query('<sql>')` runs the SQL on every live node
+  (this one included, over its own cluster port) as the administrator and returns each node's
+  rows with `node_name` and `node_url` in front; a node that doesn't answer is one row with
+  `node_error`, and a statement without rows gives one row per node that ran it. So
+  `SELECT node_name, name, value FROM hardcharger_cluster_query('SELECT name, value FROM duckdb_settings()')`
+  compares settings across the cluster, and `duckdb_extensions()` or `duckdb_secrets()` the
+  same way. `hardcharger_cluster_sessions()` and `hardcharger_cluster_live_queries()` are
+  every node's `hardcharger_sessions()` and `hardcharger_live_queries()` by node, for the SQL
+  Monitor. `KILL SESSION '<id>'` and `hardcharger_cancel('<id>')` for a session this node
+  doesn't have ask the other nodes, so an administrator acts on any session from any node.
+- **DELETE, UPDATE and MERGE find their rows across the nodes.** The write itself is not
+  distributed: only finding the rows is. `DELETE FROM <lake table> WHERE ...` and
+  `UPDATE <lake table> SET ... WHERE ...` find their rows across the nodes (each scans its
+  share of the table's files for the `WHERE`, and computes an `UPDATE`'s new values), and
+  `MERGE INTO <lake table> USING ... ON ...` finds its matched pairs the same way; then the
+  asking node changes those rows by row id in one statement: one transaction, one DuckLake
+  snapshot. That transaction begins before the rows are found, and the nodes find them at
+  its snapshot: a writer that commits into the table in between makes this one fail at its
+  commit with DuckLake's transaction conflict (SQLSTATE `40001`, safe to retry), as against
+  a one-node statement, so no update is lost. `DELETE ... USING`, `UPDATE ... FROM`, `RETURNING`, a `MERGE` joined by
+  `USING (columns)` and a statement without a `WHERE` run on one node as before.
+- **A scan's shares can go straight to the client.** A `SELECT` over shared files that
+  needs no merge (no aggregate, and no `ORDER BY`, `LIMIT` or `DISTINCT` over the union) is
+  split by file across the nodes; a client that reads partitions where the servers hold
+  them (`hardcharger --follow-locations`, or `Chargewire-Result-Locations: remote` on the
+  request) then gets the coordinator's share as partition 0 and every other node's share
+  as a partition held on that node, read there with the same session and statement ids
+  and the client's own token, all at once. The rows never pass through the coordinator.
+  Each node says where clients reach it in `cluster_client_url`
+  (`https://node-a.example:31337/chargewire`; the Helm chart's `cluster.clientUrl`, with
+  `$(POD_NAME)`); a node without one has its share merged on the coordinator as before.
+  `EXPLAIN DISTRIBUTED` says `pass_through` for a plan that can.
+- **What one node makes, every node makes.** The objects DuckDB keeps per process are
+  replicated through the store: a persistent secret, an `ATTACH` or `DETACH`, an `INSTALL`
+  or `LOAD`, and a macro, view or type made in a catalog every node has its own copy of (the
+  in-memory default, a local DuckDB file; a DuckLake holds its own for everyone). The node
+  that ran the statement records it, encrypted with the shared `secret_key`, in the cluster's
+  object log; every node replays new records in order through its own cluster port, within a
+  heartbeat, and a node that joins later replays the whole log before it is ready. A record
+  replays as the user who made it (with the role they acted with, System Admin included), in
+  the catalog, schema and search path their session had, with the object's own name written
+  as it resolved there (`memory.sandbox.v`, never a `v` another schema has) and an `ENUM` made
+  from a query recorded with the labels it gave: each node checks it as that user's own
+  statement, and one the user may no longer run there (a privilege revoked since, a scoped
+  token expired or revoked, a user dropped) is refused and shown as not applied. Temporary
+  objects, tables and anything in a shared catalog are not replicated.
+  `hardcharger_cluster_objects()` shows the log (kind, name, who, where, applied here, and why
+  not) and never a statement's text. The log needs the PostgreSQL store; a peer-list cluster
+  has no log.
+- **Distributed statements.** With `cluster_distribution: auto` (the default in a
+  cluster; `SET hardcharger.distribution = 'off' | 'auto' | 'force'` per session or
+  `SET GLOBAL`), a `SELECT` over sources every node can read (a DuckLake table,
+  `read_parquet`, `read_csv`, `read_json`, or a view over them) runs across the live nodes
+  and gives the single node's answer. The planner starts from DuckDB's own optimized plan
+  of the statement, planned as the caller, and decides operator by operator where each
+  part runs:
+  - **Scans** are split by file, each node taking a share of about the same size. Parquet
+    files (read with `read_parquet`, or a DuckLake table's) that are too few or too uneven
+    for that are split by row numbers instead: when whole files would leave a node with
+    nothing, or one with half as much again as its share (one big file, two files for
+    three nodes, one file with most of the rows; up to 16 files, or two for each node).
+    Every node then reads the same range of each file's rows, cut along the files' row
+    groups, and skips the row groups of the other nodes' ranges. A file that is one row
+    group cannot be cut, and files with a column of their own named `file_row_number` are
+    not: those are shared out whole. So are a DuckLake table's files when the scan reads
+    rows of the table that are not in a file yet (inlined rows), and, in `auto`, sources
+    under 256 MiB, which are not worth the look at their files' footers. `EXPLAIN
+    DISTRIBUTED` says where a source is cut ("shared out by row numbers cut at ..."). The
+    footers are read when the statement is planned and kept on the asking node, each under
+    its file's path, size and modification time (a DuckLake data file never changes: its
+    path and size), in at most 8 MiB with the least recently used out first, so later plans
+    of the same files read none of them; a file rewritten in place is read again. The same
+    line says how many were read for this plan ("footers read to plan it: 0, kept from
+    earlier plans: 2"). Two
+    DuckLake tables joined on a key their files are clustered on are split by ranges of
+    that key instead, so matching ranges are joined on the same node. A DuckLake table is
+    read at the snapshot the asking node saw when it planned (`AT (VERSION => n)`),
+    whatever lands in the lake meanwhile.
+  - **Small sources** (the other sides of a join) are read whole by every node, from shared
+    storage; a table only the asking node has is read there and its rows are sent to the
+    nodes.
+  - **Aggregates** are computed as partial states on the nodes and finished once.
+    `ORDER BY ... LIMIT n` and `LIMIT n` are applied on every node first and once more over
+    what the nodes send.
+  - **Joins and aggregates whose inputs are too big to read whole or to gather** are
+    repartitioned between the nodes by the hash of their keys, over the exchange port, so
+    that every row of a key meets on one node; the small side of a join can be sent to
+    every node instead. **Window functions** with a `PARTITION BY` are computed on the
+    nodes the same way, each partition whole on one node.
+  - **Subqueries that DuckDB works out once and reads twice** (a correlated subquery such as
+    TPC-H Q17's `l_quantity < (SELECT 0.2 * avg(l_quantity) ... WHERE l_partkey = p_partkey)`
+    becomes a CTE with two readers) are planned both ways: the CTE worked out once, where its
+    readers then run on the asking node, and a copy of the CTE's plan for each reader, so
+    that their scans run on every node. The cheaper plan is kept, and `placement` says which,
+    with both estimates (`CTE x: each of its 2 readers has a copy of its plan (estimated at
+    81.96 s, against 134.18 s with the CTE worked out once)`). A CTE written `AS
+    MATERIALIZED`, or one with a volatile function such as `random()`, is never copied, and a
+    statement estimated at under half a second with the CTE worked out once keeps it without
+    planning the copies (they could not save what planning them takes).
+  - **The rest** (the last sort, what must see every row at once) runs on the asking node
+    over the rows the nodes send.
+
+  Each choice is costed from the plan's estimates, and in `auto` a statement stays on one
+  node when that is the cheaper plan; `force` distributes whatever can be, and fails a
+  statement that cannot, saying why. `EXPLAIN DISTRIBUTED <statement>` shows whether the
+  statement would be distributed and why not, the plan stage by stage (`placement`: what
+  each stage computes, where it runs, its estimated rows, and where its rows go: `-> hash`,
+  `-> broadcast` or `-> gather`), the estimates the planner changed, the files and nodes,
+  and the SQL every stage runs. Every stage runs on each node as the user who asked, under
+  that node's access control, never as the administrator; a node that answers with an
+  error fails the statement, which is never a partial answer. The SQL Monitor sees the
+  stages: `hardcharger_live_queries()` and the history's `execution_details` carry a
+  `distribution` JSON on a distributed statement, with the nodes asked and each stage's
+  and fragment's state, rows, duration and error, updated while they run.
+  `hardcharger_cluster_fragments('<sql>')` is the table function the plans use and may be
+  called directly: one query (a SELECT) on every node as yourself, with the role `SET ROLE`
+  made active, rows by node.
+
+  **Writes.** `INSERT INTO <lake table> SELECT ...` (with a column list or `BY NAME` too),
+  `CREATE [OR REPLACE] TABLE <lake table> AS SELECT ...` and `COPY (SELECT ...) TO ...` plan
+  their SELECT like a query. When the rows to write are made on the nodes (no aggregate,
+  `ORDER BY`, `LIMIT` or `DISTINCT` over all of them), every node writes its share as one
+  Parquet file under the lake's `DATA_PATH`, in `hardcharger-writes/<table key>/` (a
+  directory named from a hash of the schema's and table's names, never from the names
+  themselves), and the asking node registers the
+  files as one snapshot (`ducklake_add_data_files`); if any node fails, nothing is
+  registered. When the final rows exist only on the asking node (an aggregate, an
+  `ORDER BY`), they are computed across the nodes and written there in one statement.
+  `COPY (SELECT ...) TO ...` always writes its file(s) on the asking node, where the
+  statement says, as one node would. `CREATE TABLE AS` creates the table from the SELECT's
+  shape and registers the files into it in one transaction, so readers see either the old
+  table (or none) or the complete new one, never an empty one. If the coordinator dies
+  before that commit nothing becomes visible. A write that fails or is cancelled takes
+  back the files its nodes wrote; the files of one whose coordinator died are removed by the
+  first live node once they are older than `cluster_write_orphan_lease_seconds` (24 hours by
+  default) and DuckLake lists them as referenced by no snapshot. That sweep lists every file
+  under the lake's `DATA_PATH` every quarter of the lease, and at least once an hour
+  (`ducklake_delete_orphaned_files` in dry-run mode); on object storage that is one LIST request
+  per 1,000 files, so a lake of 10 million files pays for about 240,000 LIST requests a day. Only files that
+  this cluster's write journal names for that very lake are ever removed: before any node writes, the
+  coordinator records each file in the cluster store (`hardcharger_cluster.writes`), and forgets them once
+  the write commits or takes them back. They are also files named `hc-q_...parquet` in the lake's own
+  `hardcharger-writes/` directory, which only these writes make, and in no other attached lake's
+  `DATA_PATH`. A lake sharing a data path with another lake therefore never loses that lake's files,
+  attached here or not; a cluster without the PostgreSQL store (peers listed in `cluster_peers`)
+  keeps no journal, and its sweep removes nothing. Nothing else is ever removed: never a committed
+  write's, DuckLake's own or anything else in the lake; and a write that takes longer than
+  half that lease to write its files fails rather than commit them. Writes by users of the
+  access-control store, not only by administrators, are
+  planned this way too, as that user: the whole statement is checked as the user first (a
+  missing grant gets the one-node refusal, word for word), the rows to write or to change are
+  found across the nodes as the user, and written as the user's write would be. A store user
+  holds no right to the lake's files, so for its `INSERT` and `CREATE TABLE AS` the asking node
+  gives each node a claim, signed with the cluster's key, on the one Parquet file it is to
+  write; the node writes that file, from the rows it reads as the user, and nothing else (any
+  other path, another format, a second session with the same claim and an expired claim are
+  refused). The asking node then checks each file is there with the rows and columns its node
+  wrote and registers them in the user's transaction, as for an administrator. A write whose reading applies a row or masking policy to the user, or reads a view
+  with its owner's rights, runs on one node, so the policy applies exactly once
+  (`EXPLAIN DISTRIBUTED` and `force` give the reason without naming the policy). These write
+  forms run on one node in this version: `INSERT ... VALUES`, an `INSERT` or `CREATE TABLE AS`
+  with a `WITH` clause (`WITH ... INSERT INTO t SELECT ...`, `INSERT INTO t WITH ... SELECT ...`,
+  `CREATE TABLE t AS WITH ...`), `INSERT ... ON CONFLICT`, `RETURNING` on any write,
+  `DELETE ... USING`, `UPDATE ... FROM`, a `DELETE` or `UPDATE` without a `WHERE`, a write
+  inside an open transaction, and a write to a table that is not a DuckLake table.
+
+  **Memory and waiting.** Rows a statement keeps on a node between its parts are let go
+  when the statement ends; `hardcharger_cluster_stages()` lists what a node holds. They are kept in the
+  engine's buffer pool: they count against the node's memory limit, and DuckDB evicts them
+  to its `temp_directory` when it needs the room, like its own data. A cluster node sets a
+  sixteenth of its memory limit (at most 4 GiB) aside for the batches on their way between
+  nodes, and DuckDB's own `memory_limit` is the rest. The planner weighs what a plan
+  holds in memory against that: a join's hash table and an aggregate's groups are built by
+  the node that has their rows, and what would be over that node's memory DuckDB writes to
+  its `temp_directory` and reads back, which the plan's cost counts as time, so a plan that
+  keeps them within memory is preferred. For a part of a plan that runs on every node, the
+  node with the least memory counts. A node with less than 128 MiB cannot write them out and
+  fails with DuckDB's "Out of Memory" once they pass about a quarter of its memory: a plan
+  that leaves more than that on such a node is taken only when there is no other, and
+  `EXPLAIN DISTRIBUTED` then says so (a `memory:` line in `placement`, which also says when
+  a plan is costed with something written to disk).
+  With `cluster_stage_memory_bytes`
+  set, the rows past that cap spill to Arrow files in the node's private scratch
+  directory (or under `cluster_spill_directory`) instead, read back memory-mapped and
+  refused to every statement like the server's other files. A node drops a result stream
+  that the node reading it has taken nothing of for `cluster_stream_idle_seconds` (60 by
+  default): that reader is taken for gone. A reader that is only held back (its statement
+  is busy with another of its inputs, or its own client reads slowly) loses nothing: it
+  goes on taking a little of each stream, a quarter of that time apart, until it has room
+  again. A node that others wait for and that is not there any more is not waited for either:
+  a node that died without closing its connections, froze, or was cut off stops answering
+  on its cluster port, and after `cluster_node_timeout_seconds` of that (30 by default) the
+  nodes waiting for it give it up. A node that computes for a long time before its first
+  row answers all the while and is waited for; a cancelled statement stops waiting within
+  a few seconds.
+
+  **What runs on one node.** A statement the planner cannot place runs on the asking node
+  (`force` makes it fail with the reason): one that has bind parameters, or is not a
+  `SELECT` or one of the writes above; one that calls a table function of the server
+  (`hardcharger_sessions()` and the others answer for the node that is asked); one that calls a
+  volatile function (`nextval`, `random`, `uuid` and the like, also inside a macro: each node would
+  call it on its own); one that a row or masking policy applies to for the caller, or that reads a view with its owner's rights;
+  and one whose rows would lose a `TIMETZ` offset or an unnamed struct field, or change a
+  `BIT` value, on the way between nodes (cast the value first, or name the field).
+- **Iceberg tables.** A table of an Iceberg catalog is shared out over the nodes as a
+  DuckLake table is: by its data files, or by ranges of row numbers in them where the files
+  are too few or too uneven. Each node reads the table from the catalog itself, and every
+  part of the plan, on every node, reads it at one snapshot: the one the table was at when
+  the statement was planned, which is what one node reads in a transaction that starts
+  then. A commit to the table while the statement runs changes nothing of its answer. The
+  delete files of that snapshot (position and equality deletes) are applied by whichever
+  node reads the rows, and `EXPLAIN DISTRIBUTED` names the snapshot in `placement`. A
+  version the statement names (`AT (VERSION => ...)`) is read by every node; a table read
+  `AT (TIMESTAMP => ...)` is read by the asking node, which sends its rows to the other
+  nodes' parts of the plan. The statement runs on one node, and `EXPLAIN DISTRIBUTED` says
+  why, when a table has no snapshot, its catalog does not say which snapshot it is at, or
+  its columns were changed after that snapshot was written. The parts run as the caller on
+  every node, as for any table, and writes to an Iceberg table run on the asking node.
+- **One node races the cluster.** With `hardcharger.distribution = 'auto'`, an eligible
+  `SELECT` with aggregates, `GROUP BY` or `LIMIT` starts at once on the asking node.
+  For a grouped `HAVING`, automatic racing also checks that the estimated aggregate
+  states fit in half the asking node's memory budget. The same budget applies to a
+  semi or anti hash join when its build side scans a file-backed table with a residual
+  comparison between join keys. An explicit race delay overrides these cost checks.
+  If a racing query has not finished after
+  `hardcharger.race_delay_ms` (default 1000), a second session on the node, as the same user
+  with `hardcharger.distribution = 'cluster'`, plans and runs it across the nodes. The
+  local run can answer as soon as its first batch is ready. A cluster win sends the same SQL straight to
+  normal distributed planning on a repeat. A local win over a cluster side that was still
+  running keeps the same SQL racing, so a repeat never costs more than the one-node run. `0` starts both sides together and `-1` disables racing. SQL Monitor records the
+  winner when both sides ran, and its statement document's `cluster_side` says how the
+  cluster's side stood then: `won`, `running` (a measured loss, so the SQL races again) or `finished`.
+  The plan's own estimates skip races neither side can lose: a statement whose scans read fewer rows than
+  `hardcharger.race_min_rows` (default 1,000,000) runs on the asking node alone, and one
+  that reads more than `hardcharger.race_max_rows` rows of its tables (default 2,000,000,000;
+  `0`: no bound; every row a scan reads counts, whatever its filters keep) is planned across
+  the nodes at once, planned on its distinct-count sketches (taken first if missing), unless
+  the plan estimates one node at under half the cluster plan's cost (then it runs on the
+  asking node, and `reason` gives both estimates). `EXPLAIN DISTRIBUTED`'s `race` row gives the
+  estimate and the choice, and its plan and `would_distribute` follow that choice. The
+  race's cluster side takes the plan with a stage on the
+  nodes whenever there is one (the race measures whether it pays). Writes never race.
+- **A lost node costs a retry, not the statement.** When a node
+  dies, freezes past `cluster_node_timeout_seconds` or is cut off while a distributed
+  `SELECT` runs, and no row has reached the client yet, the statement is planned again
+  without it, every lake read at the snapshot the first run read, and run again: at most
+  `hardcharger.stage_retries` times (default 2, `0`: never). Then it fails naming every
+  node it lost. Stages a node holds for a push exchange are let go when the statement
+  ends, is cancelled, or within twice `cluster_node_timeout_seconds` after its
+  coordinator is gone (`hardcharger_cluster_exchange_endpoint()` counts `stages` and
+  `stages_released_by_lease`). Every session a node opened on another (its fragments,
+  stages and races) ends there once that node has been gone for
+  `cluster_node_timeout_seconds` (`sessions_ended_by_lease`).
+- **Session state and type fidelity.** If a worker would lack the caller's transaction,
+  session variables, temporary objects, role selection or session settings, `auto` keeps
+  the statement on the asking node. It also keeps a query on one node if its rows would
+  lose a `TIMETZ` offset or the name of an unnamed struct field (such as a Parquet union
+  tag), or change a `BIT` value, on the way between nodes. `EXPLAIN DISTRIBUTED` gives the reason. For SELECTs,
+  `force` reports an error when distribution is unsafe, and session mode `cluster` reports
+  an error whenever `auto` would choose one node.
+- **Runtime filters.** Before the rows of one side of an equi-join leave their node (for an
+  exchange, or for the node that joins them), the rows whose keys cannot be on the other
+  side are dropped: every node builds a Bloom filter of the other side's keys (256-bit
+  blocks, as in Parquet's split-block filters), the asking node ORs them, and each scan
+  tests its rows against the result. A filter has false positives, never false negatives,
+  and where memory is short it gives up and lets every row pass. `EXPLAIN DISTRIBUTED`
+  lists each filter as a stage of its own, and a statement's record names them
+  (`"kind": "runtime filter"`). Off with `SET hardcharger.exchange_bloom = false`.
+  Set `hardcharger.exchange_bloom_max_bytes` for a session or globally, or
+  `cluster_exchange_bloom_max_bytes` at startup, to cap a filter's size (64 MiB by
+  default): 8192 through 67108864 bytes, rounded down to a power of two. The planner uses
+  less for smaller key sets.
+- **Distinct-count estimates.** The planner
+  (`SET hardcharger.ndv_estimates = false` turns them off)
+  estimates equi-joins and `GROUP BY`s over DuckLake tables from sketches of the key columns
+  instead of DuckDB's guesses (which, for a lake, assume one side's keys contain the other's and
+  often count a join's output as its groups): a HyperLogLog (2^12 registers, about 1.6% error)
+  and a Theta sketch (the 4,096 smallest hashes) per column and data file, merged for any set
+  of files, whose intersection measures how many keys two join sides share. The sketches are
+  taken the first time a column is a join or group key, on the nodes, as the caller, from at
+  most 64 files of a table (an even sample beyond that), and kept on the asking node under
+  the file's identity and delete file, so a new snapshot is never estimated from stale ones
+  (at most 64 MiB, counted against the memory limit, least recently used out first; not kept
+  across restarts). They are taken only for statements the planner may plan for the caller
+  (no row or masking policy or owner-rights view in play), only of columns the statement
+  reads. A group key computed from columns (`year(o_orderdate)`, `upper(label)`) is counted
+  as no more values than its columns' combinations, and a date part (`year`, `quarter`,
+  `month`, `day`, `extract`, `date_part`, `date_trunc`) as no more than its domain (12
+  months) or the range between its column's minimum and maximum in the table's statistics
+  (the years from the first date to the last); where the scan keeps no such statistics (a
+  DuckLake catalog attached at a snapshot), a year's or truncated date's column is sketched
+  too, and its distinct values bound it. `EXPLAIN DISTRIBUTED` lists every estimate it changed (`estimate: ...`). The same
+  sketches are SQL functions: `hardcharger_ndv_sketch(hash)` and `hardcharger_ndv_union(sketch)`
+  (aggregates), `hardcharger_ndv_estimate(sketch)` and `hardcharger_ndv_overlap(a, b)`; hash
+  integers as `hash(CAST(x AS BIGINT))` so every integer type hashes alike.
+  A join side that is a small DuckLake table under filters (at most 64 files and 64 MiB of
+  data) is read at plan time, as the caller, for the rows and keys its filters really keep,
+  since DuckDB guesses a filter's selectivity (and multiplies correlated ones): TPC-H's
+  `p_brand = 'Brand#23' AND p_container = 'MED BOX'` keeps 204 of 200,000 parts, and the join
+  with lineitem is estimated at 6,076 rows (true 6,088) where DuckDB said 1.2 million. The
+  read is kept per snapshot and filter, and `EXPLAIN DISTRIBUTED` shows what it cost
+  (`estimate: filtered part read at plan time as the caller: 33 files, 6889663 bytes, 15 ms`).
+  A plan never waits for a column's sketches (`SET hardcharger.ndv_background = false` makes it
+  wait): it keeps DuckDB's estimate for that column, says
+  `estimate: t.c being sketched in the background (...)`, and queues the files; one worker per
+  server reads them one at a time on that server and rests as long as each read took, so later
+  plans find them. While any column of a statement is being sketched, `EXPLAIN DISTRIBUTED`
+  also says so in an item of its own, next to `would_distribute`
+  (`estimates`: `provisional: 2 columns are still being sketched in the background, and the
+  plan may change once they are in`): what it shows is what a run would do now, and a run
+  after the sketches are in may be planned differently, on one node instead of several or
+  the other way round. The worker reads as the server; what it stores is given only to plans that
+  passed the caller's checks above, for columns the statement reads.
+  Parquet sources (`read_parquet` over files, a glob or a list) are sketched the same way, each
+  file kept under its path, size and modification time, listed as the caller
+  (`read_blob`, `parquet_file_metadata`: their own file access applies), so a file rewritten in
+  place is a new file to the store.
+- **A query across the nodes, by hand.** `HARDCHARGER_CLUSTER_RANK()` and
+  `HARDCHARGER_CLUSTER_SIZE()` give a node its place among the live nodes and their count, so
+  the same SQL run on every node through `hardcharger_cluster_query()` takes its own share of
+  a scan, and DuckDB's aggregate states merge the shares on the asking node:
+
+  ```sql
+  SELECT g, finalize(list_reduce(list(to_aggregate_state(s::VARIANT, 'sum', ['BIGINT'])), lambda x, y: combine(x, y))) AS total
+  FROM hardcharger_cluster_query($$
+    SELECT g, sum(i) EXPORT_STATE AS s FROM read_parquet('s3://lake/t/*.parquet', filename = true)
+    WHERE hash(filename) % HARDCHARGER_CLUSTER_SIZE() = HARDCHARGER_CLUSTER_RANK() GROUP BY g
+  $$) GROUP BY g;
+  ```
+
+  The answer is the single node's, exactly, for `sum`, `count`, `avg`, `min`, `max`,
+  `approx_count_distinct` and every other combinable aggregate; the planner above writes
+  this for you.
+- **`hardcharger_cluster_check()`** compares what the nodes must agree on, and reports one row
+  per item with `ok`, `differs` (each node's value), `missing` (which nodes lack it) or
+  `unreachable`: Hardcharger and DuckDB versions, loaded extensions and their versions,
+  secrets (name, type, provider and persistence, never a value), attached catalogs, the
+  settings that change a query's answer (`TimeZone`, collation, ordering, extension
+  policy), and each node's clock against this one's.
+- **`cluster_role`**: `coordinator` (takes clients), `worker` (runs fragments) or `both`, the
+  default. Changes require a restart. Inspect it as `hardcharger.cluster_role` in
+  `hardcharger_settings()` or the Web UI's Server Configuration tab.
+- **A local cluster from one server, for testing.** `hardcharger-server --local-cluster 3`
+  starts the server and two worker copies of the same binary on this machine, joined as one
+  cluster (`node-1` is the server you started; `node-2` and `node-3` are its workers). It
+  mints a throwaway cluster CA and node certificates at each start (keys 0600, the CA's key
+  deleted once the certificates are made), and every worker listens on 127.0.0.1 only, on
+  ports it picks. Each node gets a fair share of the threads and memory. The workers stop
+  when the server stops, crashes included. Everything lives in `--local-cluster-directory`
+  (default: `<database>-local-cluster` beside a database file): a folder and a log per
+  node, the certificates and the sample lakes. As an unrestricted administrator,
+  `SELECT * FROM hardcharger_local_cluster()` lists the processes,
+  `SELECT * FROM hardcharger_local_cluster_stop('node-3')` stops a worker (add `'kill'` to
+  kill it as a crash would), `SELECT * FROM hardcharger_local_cluster_start('node-3')` starts
+  it again, and `SELECT * FROM hardcharger_local_cluster_sample('1')` writes TPC-H at scale
+  factor 1 (`'0.01'`, `'0.1'`, `'1'` or `'10'`) to a DuckLake every node attaches read-only as
+  `tpch_sf1`, the way nodes share a lake in production. The web UI's Cluster page has the
+  same controls. All nodes share one machine, so a local cluster checks that distributed
+  queries work; it is not a speed test. It needs a PostgreSQL access-control store if access
+  control is on, and it can't be combined with joining another cluster.
+- **A cluster on one machine, in two commands.** `hardcharger cluster init --dir ./lab` writes a
+  three-node lab: a cluster id, the CA and a certificate per node, one plain YAML per node
+  (`node-1.yaml`: its client port 31337 and cluster port 31338, the next node two ports up, its
+  peers, the shared administrator password and secret key) and an `init.sql` every node runs,
+  where you attach the storage the nodes share. `hardcharger cluster up --dir ./lab` starts the
+  nodes as child processes with their log lines prefixed by node (their pids in
+  `./lab/cluster-up.pids`), and stops them all on Ctrl-C, when the terminal goes away, or when
+  one of them stops on its own (a port taken); or start one with
+  `hardcharger-server --config ./lab/node-2.yaml`. Then
+  `hardcharger --no-tls --port 31337 --username hardcharger` and
+  `SELECT node_name, state, alive FROM hardcharger_cluster_members()`. `--nodes`, `--base-port`,
+  `--host` and `--no-web-ui` change the defaults; with `--host` set to another machine's name
+  or address, every node listens on every interface, the plaintext client ports included.
+  The lab's node certificates last 825 days: `hardcharger cluster init --overwrite` writes a
+  new set (and a new password and secret key) when they run out.
+- **A cluster on Kubernetes, in one command.** The Helm chart in `helm/hardcharger` runs a
+  cluster as a StatefulSet: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.0 --set cluster.nodes=3` gives
+  three nodes named after their pods, a cluster CA and a certificate per node minted by the
+  chart (kept across upgrades; the CA's key in a Secret no pod mounts), the peer list from the
+  pods' stable names, a generated administrator password and secret key, and a Service for
+  clients; the cluster port stays inside the cluster. Set `rbacStore.uri` for a PostgreSQL
+  store (then membership and the object log live there and no peer list is needed),
+  `server.initSql` to attach the storage the nodes share, and `cluster.certificates: secret`
+  with `cluster.certificatesSecret` to bring certificates of your own (cert-manager, or
+  `hardcharger cluster-cert`). Every value is a server option under its own name. The chart's
+  node certificates carry the node's name as their CN, which `cluster_identity_source:
+  subject_cn` takes as the identity (the default, `san_uri`, reads the
+  `hardcharger://<cluster_id>/<node name>` URI); with `subject_cn`, the cluster CA alone says
+  which cluster a certificate belongs to, so give every cluster its own CA.
+- **A cluster with Docker Compose.** `docker/cluster/compose.yml` runs three nodes of the
+  release image on one machine: a `certs` job mints the cluster CA and a certificate per node
+  with the image's own `hardcharger cluster-cert` (the CA's key in a volume no node mounts,
+  the node files in one they all do), the nodes find each other by service name, share a
+  `lake` volume and an `init.sql`, and node-a's client port is 127.0.0.1:31337 (node-b 31347,
+  node-c 31357). Copy `.env.example` to `.env`, set the password and the secret key (Compose
+  refuses to start while either is empty), `docker compose up -d --wait`. The file's header
+  says how to renew a node's certificate and what changing the cluster id takes.
+- **Certificates without cert-manager.** The command-line client mints them:
+  `hardcharger cluster-cert create-ca --cluster-id <uuid> --out-dir pki` writes the cluster CA
+  (`pki/cluster-ca.pem`, `pki/cluster-ca.key`; its subject names the cluster), and
+  `hardcharger cluster-cert create-node --cluster-id <uuid> --node node-a --ca-cert pki/cluster-ca.pem --ca-key pki/cluster-ca.key --out-dir pki --dns node-a.internal --ip 10.0.0.11`
+  a node's certificate and key (`pki/node-a.pem` carries the CA too, as `cluster_cert` wants a
+  chain), with the identity URI, the node's name and the names and addresses peers reach it
+  under. Keys are P-256 and readable by their owner only.
+- **Development**: `cluster_insecure_peers: true` runs the cluster port in plaintext and trusts
+  any holder of the shared `secret_key` as a node (`cluster_peers` are then `http://` URLs).
+  The server warns at startup; never use it where the network isn't yours.
+
+A cluster implies `allow_cross_instance_tokens` (every node validates every node's tokens).
+
+### Runtime settings across the cluster
+
+Append `ON CLUSTER` to an explicit `SET GLOBAL` or `RESET GLOBAL` to apply a runtime
+setting on every known node, from any node. Both DuckDB and Hardcharger settings work:
+
+```sql
+SET GLOBAL threads = 8 ON CLUSTER;
+SET GLOBAL memory_limit = '24GB' ON CLUSTER;
+SET GLOBAL hardcharger.query_timeout = 120 ON CLUSTER;
+SET GLOBAL hardcharger.cluster_spill_directory = '/mnt/nvme/hardcharger' ON CLUSTER;
+RESET GLOBAL hardcharger.query_timeout ON CLUSTER;
+```
+
+An unrestricted administrator is required. Without the suffix, `SET GLOBAL` changes
+only the connected node; session settings still apply only to that session. Existing
+session overrides retain their normal precedence over global defaults. Startup-only
+settings cannot be changed this way, and these commands must be executed directly,
+not prepared.
+
+The command snapshots the known members, including the connected node, and checks
+reachability before applying anything. A live replacement supersedes historical rows
+for the same node name; two live instances sharing a name are rejected as ambiguous.
+An unavailable member fails preflight with no
+setting changes. Each node then uses its normal setting validation; success returns
+`node_name` and `status` rows. This is **best effort, not atomic**: a later rejection or
+connection failure reports each node's outcome and warns that changes may be partial.
+A failed or timed-out response does not prove that the setting was not applied; inspect
+that node before retrying. Nodes joining after the snapshot are not included.
+
+Changes affect running servers only. They are not saved to configuration or replayed
+when a node restarts or joins. Persist the desired startup values in each node's
+configuration. Hardcharger `RESET GLOBAL` restores each node's own startup value;
+DuckDB settings follow DuckDB's normal reset rules.
+
+Earlier distributed previews automatically logged DuckDB global settings when using the
+PostgreSQL store. New `SET`/`RESET` statements no longer enter that log; `ON CLUSTER` is the
+explicit runtime control in both store-backed and peer-list clusters. Historical setting
+records already in the object log still replay for compatibility, including on restart.
+
+### Distributed spill storage
+
+To put distributed stage and exchange spill files on local NVMe, choose a parent directory
+with any of the usual configuration entry points (CLI overrides environment, which
+overrides YAML):
+
+```yaml
+cluster_spill_directory: /mnt/nvme/hardcharger
+```
+
+```sh
+export HARDCHARGER_CLUSTER_SPILL_DIRECTORY=/mnt/nvme/hardcharger
+hardcharger-server --cluster-spill-directory /mnt/nvme/hardcharger
+```
+
+At runtime, `SET GLOBAL hardcharger.cluster_spill_directory = '/mnt/nvme/hardcharger'`
+changes the connected node; append `ON CLUSTER` for all known nodes. The path is evaluated
+on each node's filesystem. The empty string selects the server's private scratch directory.
+`hardcharger_settings()` reports the configured parent, and the startup `cluster stages`
+log records the actual spill directory.
+
+Each process creates a unique private child below that parent, so nodes may use the same
+parent safely. SQL file access to those children is blocked. Normal shutdown removes the
+process's children, preserving the parent and unrelated files. Retired children remain
+protected until shutdown; an abrupt process termination can leave files for the operator
+to clean up. Changing the directory requires no retained stages;
+release the relevant statement results first. Invalid destinations leave the current
+spill directory intact. `RESET GLOBAL hardcharger.cluster_spill_directory` restores the
+node's startup configuration.
+
+This controls Hardcharger's distributed spill files. DuckDB's own operator spill remains
+separate and uses DuckDB's `temp_directory` setting. For example,
+`SET GLOBAL temp_directory = '/mnt/nvme/duckdb' ON CLUSTER` applies DuckDB's setting on
+each node, subject to DuckDB's runtime restrictions. Give each DuckDB instance its own
+physical directory; sharing a path string is appropriate when each node has its own
+local filesystem.
+
 ## 🏗️ Architecture
 
 ```mermaid
@@ -2603,6 +3443,19 @@ cd server/tests
 uv venv .venv && uv pip install --python .venv/bin/python -r pyproject.toml
 .venv/bin/python -m pytest -q                                    # -m "not services" without Docker
                                                                  # -m "not web_ui" on a build without the UI
+                                                                 # -m "not test_hooks" on a build without
+                                                                 # -DHARDCHARGER_TEST_HOOKS=ON (never a release)
+```
+
+The tests marked `test_hooks` need a server that reads the tests' own variables, which the
+build that ships does not. `hardcharger-server-test-hooks` is that server from the same
+build directory (two sources compiled once more, built on request, never packaged), and
+`test_hooks_gate.py` runs every such test on it, failing unless each ran and passed:
+
+```bash
+cmake --build server/build --target hardcharger-server-test-hooks
+cd server/tests
+HARDCHARGER_TEST_BINARY=../build/hardcharger-server-test-hooks .venv/bin/python test_hooks_gate.py
 ```
 
 The Chargewire conformance suite runs against the same build:
@@ -2628,6 +3481,22 @@ The access-control suites run on PostgreSQL by default; `HARDCHARGER_TEST_RBAC_S
 
 The web UI's lint, typecheck, unit and browser tests (Chromium and WebKit, against a server
 build that embeds it) are in [ui/README.md](ui/README.md#end-to-end-tests).
+
+A cluster test also compares all 99 DuckDB TPC-DS queries at SF1 with
+single-node execution, using two local cluster nodes and shared Parquet files:
+
+```bash
+cd server/tests
+HARDCHARGER_TEST_TPCDS_REPORT=/tmp/hardcharger-tpcds/comparison.json \
+  .venv/bin/python -m pytest -q -s -n 0 test_cluster_tpcds.py
+.venv/bin/python -m pytest -q -n 0 test_cluster_tpcds_oracle.py
+```
+
+The 99 comparisons run each query on one node and under default planning. Reports
+distinguish actual distribution from a run on one node and retain SQL, plans and errors
+for each case. This is correctness coverage, with deterministic top-level ordering, not a
+certified TPC benchmark. Execution errors remain failures, not skips or expected failures;
+see [the TPC-DS coverage notes](docs/distributed-tpcds.md) for what it checks and its limits.
 
 The client's 1.x shell script runs on its own too (`bash server/tests/test_client_shell.sh`).
 Suites that need PostgreSQL or the S3 gateway fail, never skip, when those aren't there.

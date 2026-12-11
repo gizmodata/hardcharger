@@ -1,0 +1,47 @@
+{
+  "captured_at": "2026-11-05T19:13:23+00:00",
+  "source_repository": "gizmodata/hardcharger",
+  "source_note": "Captured from the 2.15.0 distributed-query development source (server 2.8.0 base); screenshot harness changes accompany this manifest. No product code changed for capture.",
+  "server_version": "2.8.0",
+  "chargewire_commit": "16237566eb9565a2dcdf02a2f9e8125919a2691c",
+  "server_binary_sha256": "7c2f3b850ba3d9a61b5e4a9d2daf63d1f128358189e6924baf0e6e5fb6a5d287",
+  "embedded_ui_archive_sha256": "54991a9d23acd6d5e79d1e6eafe4307bc5170325556a5e12ee148a9ae72d7bba",
+  "ios_server_library_sha256": "68534995a787bd9fd107375e6e298752082a9292d129cda924931ed3e705c85a",
+  "commands": [
+    "npm --prefix desktop test -- preview.spec.ts cluster.spec.ts",
+    "HARDCHARGER_UI_TEST_SERVER_BINARY=<absolute path to server/build/hardcharger-server> HARDCHARGER_UI_TEST_RBAC_STORE_URI=<test PostgreSQL URI> npm --prefix ui run test:e2e -- --project=chromium screenshots.spec.ts documentation-screenshots.spec.ts upload.spec.ts --grep screenshots --output=/tmp/hc-readme-web",
+    "HARDCHARGER_UI_TEST_SERVER_BINARY=<absolute path to server/build/hardcharger-server> HARDCHARGER_UI_TEST_RBAC_STORE_URI=<test PostgreSQL URI> npm --prefix ui run test:e2e -- --project=chromium cluster.spec.ts --output=/tmp/hc-readme-cluster",
+    "CMAKE_BUILD_PARALLEL_LEVEL=6 ios/scripts/build-server-ios.sh iphonesimulator",
+    "ios/scripts/generate-project.sh",
+    "ios/scripts/screenshots.sh /tmp/hc-readme-ios 'Hardcharger README iPhone' 'Hardcharger README iPad'"
+  ],
+  "desktop_note": "Dashboard design preview with sample status. Cluster setup is the actual form with a mocked native backend and example configuration. The setup region is cropped; the save toolbar is made non-sticky only during capture so it does not overlap the fields. Shared keys are concealed.",
+  "web_note": "Chromium captures of real temporary servers with synthetic data. Cluster views use two live local nodes. Only the machine hostname in node labels is replaced with demo.example before capture; node health and query data are unchanged.",
+  "ios_note": "Current-source arm64 simulator build with matching cached dependency installations. Dedicated iPhone 17 Pro and iPad Pro 13-inch (M5) simulators on iOS 26.4. TPC-H SF0.01 sample data; ephemeral server ports. Sharing QR code contains only a temporary LAN URL, no credentials. Status bar fixed to 9:41/full battery. No physical-device or App Store build.",
+  "files": {
+    "desktop-preview-light.png": "ebe889cef8f9530e942b0c15364e80fd3bf04474db593500a1d87f813bd62f14",
+    "desktop-preview-dark.png": "ba1fb9331859022c817ea6680555aa4c456e6dee4d48db045ed5ffa7e335f780",
+    "desktop-cluster-setup-light.png": "7e577a36f175ac2fde5030becdfe09fdfb3b68a02d724964f1b3550351cc7fdc",
+    "desktop-cluster-setup-dark.png": "f9e35fd0281c891bf92f0fc345d42934812584d1f41f736dd061a141ec31f761",
+    "web-ui-query-light.png": "0ae712cf1bd05746c93f00938b7b0f4254321378c93cefa6f1540385583b784d",
+    "web-ui-query-dark.png": "175d42b946bee80cb97b2456b177825020589ceb15869e2c6d262a7acd87a58e",
+    "web-ui-upload-light.png": "e41239875e65a31581a8674ba599e3917b133e14a531eb07222b62bd7525429b",
+    "web-ui-upload-dark.png": "cb92b4c87ae6ddbe937cc9ba8cc74c970e3551ea09ed1799859267bbe8cbf439",
+    "web-ui-api-light.png": "3c7a297163cac87f4fdc4ac99b58c5eebf10c3a737c77773e7940a9d699ff7aa",
+    "web-ui-api-dark.png": "624e79d63cecba5381f8ac2f0d769f4b1aff07b6a33a13b510c771ac95de058c",
+    "web-ui-monitor-light.png": "c5a0d1da14482c9083c51c88ba8ea395100b44c9fa64f852f946d6b9519de565",
+    "web-ui-configuration-light.png": "f7ecc265f1d2fe75a15d8a371f68eeb3f8b3a8f1ea806cb2ada5a6f0e987be73",
+    "web-ui-cluster-light.png": "c2fa595b0cfaa890f5c0c73365e61d86e083c2a334856fd823ab2fccdc4044ff",
+    "web-ui-cluster-dark.png": "9a17d080229fd7c98d5094d10249b7a766edb5c4c6dd1dbd659228cd28babcc6",
+    "ios-iphone-console-light.png": "d78c0b9294a570a41770637337e6f5c90c42a4d51c797bdb71bcbe27d2785039",
+    "ios-iphone-server-dark.png": "502a587d1d6091b0f3c45f47bc6b1e3f14444a7ed2fe0ce6b83e89b755bc493c",
+    "ios-iphone-share-light.png": "dfdadb6dba711c8df6fd9cdbf4a80347146642280755b1126c865da130217227",
+    "ios-iphone-splash-dark.png": "1435f423f6ab46cd8aa0aac6f78e5aa41a8b23db12d36143a1ff5e119f2a9a85",
+    "ios-ipad-webui-light.png": "1e9bf3052008ae2986ba45a4c9c0257b165753c5ca340ad7c9b4109f01b9cf38"
+  },
+  "additional_documentation_files": {
+    "web-ui-monitor-dark.png": "28edff9b2420640ac53eecb2f4bd8994332481d01111d01798dc40b70ed2eb6e",
+    "web-ui-configuration-dark.png": "c02f6e8a0b8374475903c82bac221648c2a39b2bac89ac95ff88c92e866098cb"
+  },
+  "cluster_controls_update": "2026-11-05: recaptured both Cluster themes with Hide not-alive nodes enabled by default, using the real two-node cluster browser test."
+}

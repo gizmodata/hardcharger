@@ -13,8 +13,10 @@
 #include <stdexcept>
 
 #include "audit.hpp"
+#include "cluster.hpp"
 #include "logging.hpp"
 #include "patterns.hpp"
+#include "platform.hpp"
 
 namespace hardcharger {
 
@@ -42,7 +44,7 @@ bool SameSecret(std::string_view a, std::string_view b) {
 }
 
 std::string ReadFile(const std::string& path) {
-  std::ifstream in(path);
+  std::ifstream in(PathFromUtf8(path));
   if (!in) {
     throw std::runtime_error("cannot read " + path);
   }
@@ -101,6 +103,11 @@ authz::Identity IdentityOf(const chargewire::Principal& principal) {
     who.catalog_access = std::move(parsed);
   }
   who.scope_id = text("scope_id");
+  // Only the cluster port's authenticator (a node's certificate) and the node's own minted
+  // token carry it; a token minted for a user's fragments has it removed.
+  who.cluster_node = who.superuser && principal.claims.contains("cluster_node");
+  // Only a node's own minted token carries it (the client port refuses it: PortTokens).
+  who.cluster_replay = principal.claims.contains("hardcharger_cluster_replay");
   who.certificate_thumbprint = principal.certificate_thumbprint;
   if (const auto* idp = principal.claims.if_contains("idp"); idp && idp->is_object()) {
     if (const auto* issuer = idp->as_object().if_contains("iss"); issuer && issuer->is_string()) {
@@ -428,6 +435,12 @@ chargewire::Principal Authenticator::AuthenticateCertificate(std::string_view id
     Audit(LogLevel::kInfo, "signed in with a client certificate", audit);
     return principal;
   };
+  // A cluster node's certificate signs in on the cluster port alone (ClusterAuthenticator):
+  // on this port it is nobody, whatever mtls_admin_identities or the store say.
+  if (IsNodeIdentity(name)) {
+    throw Error(ErrorCode::kUnknownCertificateIdentity,
+                "the certificate's identity '" + name + "' is a cluster node's: nodes sign in on the cluster port");
+  }
   // The administrator's certificate identities (compared ignoring ASCII case, as user
   // names are), with or without access control.
   for (const auto& admin : certificate_admins_) {

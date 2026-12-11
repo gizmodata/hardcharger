@@ -20,6 +20,12 @@
 #include "audit.hpp"
 #include "auth.hpp"
 #include "authz/authz.hpp"
+#include "authz/store.hpp"
+#include "cluster.hpp"
+#include "cluster_memory.hpp"
+#include "local_cluster.hpp"
+#include "exchange_stage.hpp"
+#include "write_orphans.hpp"
 #include "config.hpp"
 #include "duckdb_sql.hpp"
 #include "embedding.hpp"
@@ -203,6 +209,7 @@ std::shared_ptr<hc::OAuthBrowserSignIn> MakeBrowserSignIn(const hc::Config& c, c
   }
   options.authorization_endpoint = provider.endpoints.authorization_endpoint;
   options.token_endpoint = provider.endpoints.token_endpoint;
+  options.ca_file = c.token_issuer_ca_file;
   options.sign_in = [authenticator](std::string_view id_token) { return authenticator->ExchangeToken(id_token); };
   hc::Log(hc::LogLevel::kInfo, "browser sign-in is on (register this redirect URI with the identity provider)",
           {{"redirect_uri", options.redirect_uri}, {"provider", c.oauth_provider_name}});
@@ -236,7 +243,7 @@ class ExitMarker {
   explicit ExitMarker(const hc::Config& config) {
     if (config.read_only || config.database.empty() || config.database == ":memory:") return;
     path_ = config.database + ".hardcharger-metrics-state";
-    std::ifstream in(path_);
+    std::ifstream in(hc::PathFromUtf8(path_));
     std::string line;
     bool was_running = false;
     while (std::getline(in, line)) {
@@ -255,7 +262,7 @@ class ExitMarker {
 
  private:
   void Write(const char* state) {
-    std::ofstream out(path_, std::ios::trunc);
+    std::ofstream out(hc::PathFromUtf8(path_), std::ios::trunc);
     out << "state=" << state << "\nunclean_exits=" << unclean_exits_ << "\n";
   }
   std::string path_;
@@ -373,13 +380,14 @@ void InstallCollectors(hc::Runtime& runtime, hc::Backend& backend, const ExitMar
       try {
         const auto row = QueryRow(connection->get(),
                                   "SELECT current_setting('memory_limit'), current_setting('threads')::DOUBLE, "
-                                  "coalesce(sum(memory_usage_bytes), 0)::DOUBLE, "
                                   "coalesce(sum(temporary_storage_bytes), 0)::DOUBLE FROM duckdb_memory()");
-        if (row.size() != 4) throw std::runtime_error("no settings row");
+        if (row.size() != 3) throw std::runtime_error("no settings row");
         limit = ParseBytes(row[0]);
         threads = std::stod(row[1]);
-        usage = std::stod(row[2]);
-        temporary = std::stod(row[3]);
+        temporary = std::stod(row[2]);
+        // duckdb_memory() reads its tags one after another. A busy pool can reuse the
+        // same bytes under a different tag between reads; the engine tracks its total separately.
+        usage = static_cast<double>(hc::EngineMemoryUsageBytes(backend.instance()));
       } catch (const std::exception&) {
         ok = false;
       }
@@ -407,10 +415,23 @@ void InstallCollectors(hc::Runtime& runtime, hc::Backend& backend, const ExitMar
   });
 }
 
+bool IsBoundClusterNode(const chargewire::AppRequest& request) {
+  if (!request.principal || request.principal->role != "admin" || request.principal->certificate_thumbprint.empty()) return false;
+  const auto* node = request.principal->claims.if_contains("cluster_node");
+  return node && node->is_string() && !node->as_string().empty();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   chargewire::InitializeProcess();  // first: before anything uses OpenSSL
+  // UTF-8 arguments on Windows too (a spill directory or database path with "é").
+  std::vector<std::string> arguments = hc::Utf8Arguments(argc, argv);
+  std::vector<char*> utf8_argv;
+  for (auto& argument : arguments) utf8_argv.push_back(argument.data());
+  utf8_argv.push_back(nullptr);
+  argc = static_cast<int>(arguments.size());
+  argv = utf8_argv.data();
   hc::Loaded loaded;
   try {
     loaded = hc::LoadConfig(argc, argv);
@@ -445,7 +466,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     case hc::Action::kVerifyAuditLog: {
-      std::ifstream in(loaded.audit_log);
+      std::ifstream in(hc::PathFromUtf8(loaded.audit_log));
       if (!in) {
         std::cerr << "cannot read " << loaded.audit_log << "\n";
         return 1;
@@ -517,6 +538,13 @@ int main(int argc, char** argv) {
     for (const auto& note : loaded.notes) {
       hc::Log(hc::LogLevel::kInfo, note);
     }
+    // --local-cluster: the workers start now, beside this server's own startup; they stop
+    // with it (local_cluster.hpp), and on their own if it dies.
+    std::unique_ptr<hc::LocalCluster> local_cluster;
+    if (config.local_cluster_plan) {
+      local_cluster = std::make_unique<hc::LocalCluster>(config.local_cluster_plan);
+      local_cluster->StartAll();
+    }
     // Before DuckDB opens anything: a scan of a DuckLake table with many files holds more
     // open than the 1024 that containers and services start with (issue #8).
     if (const auto files = hc::RaiseOpenFileLimit()) {
@@ -554,8 +582,34 @@ int main(int argc, char** argv) {
       options.policy_service_url = config.rbac_opa_url;
       options.policy_service_timeout = std::chrono::milliseconds(config.rbac_opa_timeout_ms);
       options.store_timeout = std::chrono::seconds(config.rbac_store_timeout_seconds);
+      options.store_startup_timeout = std::chrono::seconds(config.rbac_store_startup_timeout_seconds);
       options.cluster_id = config.cluster_id;
       options.store_shared = config.rbac_store_shared;
+      // This server as a holder of per-server names on a store servers share: stable across
+      // restarts, never the per-start instance id. With a database file, an id kept next to it
+      // (<database>.holder-id: the file holds its objects, wherever it is served from); else a
+      // cluster node, its cluster and node name; else (in memory) its host and port. Two
+      // running servers with one identity are refused (RbacStore::RegisterHolder).
+      if (!config.database.empty() && config.database != ":memory:" && config.database.rfind("md:", 0) != 0 &&
+          !config.read_only) {
+        const std::filesystem::path id_path = config.database + ".holder-id";
+        std::ifstream in(id_path);
+        std::string id;
+        if (in && std::getline(in, id) && id.size() >= 8) {
+          options.server_holder = "db:" + id;
+        } else {
+          id = hc::RandomUuid();
+          std::ofstream out(id_path, std::ios::trunc);
+          out << id << "\n";
+          if (out.flush()) options.server_holder = "db:" + id;
+        }
+      }
+      if (options.server_holder.empty() && !config.cluster_node_name.empty()) {
+        options.server_holder = "node:" + config.cluster_id + "/" + config.cluster_node_name;
+      }
+      if (options.server_holder.empty()) options.server_holder = hc::HostName() + ":" + std::to_string(config.port);
+      // A cluster node whose membership is this store: several servers use it by design.
+      options.cluster_mode = config.cluster_port > 0 && config.cluster_peers.empty();
       options.max_snapshot_age = std::chrono::seconds(config.rbac_max_snapshot_age_seconds);
       options.password_min_length = config.password_min_length;
       options.password_min_character_classes = config.password_min_character_classes;
@@ -605,6 +659,8 @@ int main(int argc, char** argv) {
               "no secret_key: access tokens are valid on this process only, until it restarts");
     }
     hc::Runtime runtime(config, instance_id);
+    runtime.local_cluster = local_cluster.get();
+    runtime.exchange_bloom_max_bytes = config.cluster_exchange_bloom_max_bytes;
     if (config.enable_metrics) runtime.metrics.Enable();
     // Sign-in and tokens deal with the store's users; rules-only access control has none.
     const auto store_access = access && !access->catalog_rules_only() ? access : nullptr;
@@ -616,16 +672,28 @@ int main(int argc, char** argv) {
         out.push_back({"hardcharger_rbac_store_up", {}, health.up ? 1.0 : 0.0});
         out.push_back({"hardcharger_rbac_snapshot_age_seconds", {}, health.snapshot_age_seconds});
       });
+      runtime.rbac_versions = [store_access] {
+        const auto versions = store_access->store_versions();
+        return hc::Runtime::RbacVersions{versions.schema_version, versions.data_version, versions.loaded_data_version};
+      };
     }
     auto tokens = std::make_shared<hc::JwtTokenService>(
         secret_key, std::chrono::seconds(config.token_lifetime_seconds), instance_id,
         config.allow_cross_instance_tokens, hc::ParseLogLevel(config.auth_log_level), store_access);
+    if (config.cluster_port != 0 && !config.cluster_id.empty()) tokens->BindToCluster(config.cluster_id);
     if (store_access) {
-      // CREATE SCOPED TOKEN signs with the server's key.
+      // CREATE SCOPED TOKEN signs with the server's key. A weak reference: the token service
+      // holds this access control, and a strong one back would keep both alive for good.
       store_access->SetScopedTokenSigner(
-          [tokens](const std::string& user, const std::string& scope_id, int64_t expires_at,
-                   const std::string& certificate_thumbprint) {
-            return tokens->IssueScoped(user, scope_id, expires_at, certificate_thumbprint);
+          [weak_tokens = std::weak_ptr<hc::JwtTokenService>(tokens)](
+              const std::string& user, const std::string& scope_id, int64_t expires_at,
+              const std::string& certificate_thumbprint) {
+            const auto signer = weak_tokens.lock();
+            if (!signer) {
+              throw chargewire::Error(chargewire::ErrorCode::kServerDraining,
+                                      "the server is stopping: it no longer signs tokens");
+            }
+            return signer->IssueScoped(user, scope_id, expires_at, certificate_thumbprint);
           });
     }
     // The limits on failed password sign-ins, shared through the store's records with the
@@ -705,8 +773,9 @@ int main(int argc, char** argv) {
     }
     auto backend = std::make_shared<hc::Backend>(runtime, access);
     const hc::IdentityProvider provider = hc::DiscoverIdentityProvider(config);
+    auto client_tokens = std::make_shared<hc::PortTokens>(tokens, hc::PortTokens::Listener::kClient);
     auto authenticator = std::make_shared<hc::Authenticator>(
-        config, store_access, [tokens](std::string_view token) { return tokens->Validate(token); },
+        config, store_access, [client_tokens](std::string_view token) { return client_tokens->Validate(token); },
         provider.jwks, login_guard);
     backend->StartHealthCheck();
 
@@ -721,6 +790,16 @@ int main(int argc, char** argv) {
         metrics_endpoint->Start();
       }
     }
+
+    // The membership and the exchange (made further down, with the cluster port) outlive both
+    // servers, so they are declared before them: the servers' sessions are destroyed with the
+    // servers, after "stopped", and what a session still holds then points into these (an
+    // exchange stage's release locks the exchange service; a peer link given back locks its
+    // peer's pool). Declared after them, they went first, and a stage session that no client
+    // had closed (its asking node had stopped) aborted the node at exit: "mutex lock failed:
+    // Invalid argument". Both are made from `runtime` and their options alone.
+    std::unique_ptr<hc::ClusterRegistry> cluster;
+    std::unique_ptr<hc::ExchangeService> exchange_service;
 
     chargewire::ServerOptions server_options = ServerOptionsFrom(config);
     // The web UI's contract and its relay to other servers (web_relay.hpp), on the UI's
@@ -739,12 +818,337 @@ int main(int argc, char** argv) {
       relay = std::make_unique<hc::web::Relay>(std::move(relay_options));
       server_options.app_endpoints = relay->Endpoints();
     }
+    // Statements a node holds for another node's client (pass-through scans, Chargewire
+    // §6.2): registered over the cluster port, read over this one.
+    auto aliases = chargewire::MakeAliasRegistry();
+    server_options.aliases = aliases;
     server_options.browser_sign_in = MakeBrowserSignIn(config, provider, authenticator);
     server_options.max_browser_sign_ins = static_cast<std::size_t>(config.oauth_max_flows);
-    chargewire::Server server(std::move(server_options), backend, authenticator, tokens);
+    // The client port takes no token minted for the cluster's own work (PortTokens).
+    chargewire::Server server(std::move(server_options), backend, authenticator, client_tokens);
     // For the SQL functions that see and cancel sessions; nothing calls them before Start(),
     // and every engine thread has stopped before `server` goes.
     runtime.server = &server;
+    // The cluster port (cluster.hpp): a second Chargewire server on which only the cluster's
+    // nodes connect, with node certificates chained to the cluster CA (or, for development,
+    // in plaintext on the shared secret key), and the membership that runs over it.
+    std::unique_ptr<chargewire::Server> cluster_server;
+    // A start that fails further down (a port taken, a membership store that refuses) unwinds
+    // through here with the cluster port already answering the other nodes. It stops first, and
+    // its sessions with it: they use the membership and the exchange, which go after both servers.
+    struct ClusterPortStop {
+      std::unique_ptr<chargewire::Server>& port;
+      ~ClusterPortStop() {
+        try {
+          if (port) port->Stop();
+        } catch (...) {  // NOLINT(bugprone-empty-catch): the node is stopping on another error
+        }
+      }
+    } cluster_port_stop{cluster_server};
+    // Set once `server` and `cluster_server` are gone (this is declared after both). A session
+    // end that access control asks for after that reaches neither: the ender below is
+    // cleared before they go, and the clearing waits for a call under way.
+    auto servers_gone = std::make_shared<std::atomic<bool>>(false);
+    struct MarkServersGone {
+      std::shared_ptr<std::atomic<bool>> gone;
+      ~MarkServersGone() { *gone = true; }
+    } mark_servers_gone{servers_gone};
+    if (store_access) {
+      // A session access control ends (the user's password changed, the user was dropped or
+      // disabled, a scoped token revoked) ends in the server too: it leaves the listings now.
+      // No cancel first: the session's guard already stopped what it ran, and the statement
+      // still running may be the session's own change of its password, whose answer must reach
+      // its client before the session goes (once_answered). The store's poller asks this
+      // until access control stops, which on a start that fails is after these servers go.
+      store_access->SetSessionEnder(
+          [&runtime, servers_gone](const std::string& id, const chargewire::Error& why) {
+            hc::test_hooks::BeforeSessionEnder();
+            if (*servers_gone) {
+              hc::Log(hc::LogLevel::kError, "access control ended a session after the servers stopped",
+                      {{"session_id", id}});
+              return;
+            }
+            runtime.sessions.Kill(id);
+            for (chargewire::Server* server : {runtime.server, runtime.cluster_server}) {
+              if (server != nullptr && server->EndSession(id, why, /*once_answered=*/true)) break;
+            }
+          });
+    }
+    // Cleared before the servers go, on every way out of this block (declared after them).
+    struct ClearSessionEnder {
+      std::shared_ptr<hc::authz::AccessControl> access;
+      ~ClearSessionEnder() {
+        if (access) access->SetSessionEnder(nullptr);
+      }
+    } clear_session_ender{store_access};
+    if (config.cluster_enabled && config.cluster_port != 0) {
+      const bool node_certificates = !config.cluster_insecure_peers;
+      chargewire::ServerOptions cluster_options = ServerOptionsFrom(config);
+      cluster_options.port = static_cast<uint16_t>(config.cluster_port);
+      // A local cluster's nodes talk over loopback, whatever `host` opens to clients.
+      if (config.local_cluster_plan) cluster_options.host = "127.0.0.1";
+      cluster_options.health_port = 0;
+      cluster_options.browser_sign_in = nullptr;
+      cluster_options.plain_handler = nullptr;
+      cluster_options.cors_allowed_origins.clear();
+      cluster_options.trusted_proxies.clear();
+      cluster_options.tls.reset();
+      cluster_options.aliases = aliases;
+      cluster_options.serve_as_aliases = true;  // only the nodes submit here
+      cluster_options.write_timeout = std::chrono::seconds(config.cluster_stream_idle_seconds);
+      // The cluster port's statements are mostly stage parts that wait on other nodes' rows: a
+      // thread each, holding no CPU while it waits. Chargewire's default (two per core) let one
+      // TPC-DS statement's parts take every thread of a 4-CPU node, and the parts they waited for
+      // queued behind them until the statement timed out (q58, q88). The planner keeps a
+      // statement's parts on a node below this (kMaxStagePartsPerNode).
+      cluster_options.engine_threads = hc::ClusterPortEngineThreads();
+      if (node_certificates) {
+        chargewire::TlsOptions tls;
+        tls.certificate_chain_file = config.cluster_cert;
+        tls.private_key_file = config.cluster_key;
+        tls.client_ca_file = config.cluster_ca_cert;
+        tls.require_client_certificate = true;
+        tls.client_crl_file = config.cluster_crl_file;
+        tls.client_identity_source = config.cluster_identity_source == "subject_cn"
+                                         ? chargewire::ClientIdentitySource::kSubjectCn
+                                         : chargewire::ClientIdentitySource::kSanUri;
+        tls.on_crl_reload = [](bool ok, const std::string& message) {
+          hc::Log(ok ? hc::LogLevel::kInfo : hc::LogLevel::kError, message, {{"component", "cluster-tls"}});
+        };
+        cluster_options.tls = std::move(tls);
+        // A peer's poll of this node (hc::kMemberPath): its row, answered on an I/O thread, never
+        // queued behind the statements on the engine threads. Only for a node of this cluster: a
+        // token the nodes mint for each other (ClusterOptions::mint_token, checked on the I/O
+        // thread against this cluster's secret key) that names a node, sent over the port's
+        // mutual TLS, bound to the certificate the connection shows. A certificate the CA signed
+        // for anyone else, or another cluster's node, is refused: 401 without a valid token of
+        // this cluster's, 403 with one that is not a node's certificate-bound poll token.
+        chargewire::AppEndpoint member;
+        member.prefix = hc::kMemberPath;
+        member.requires_token = true;
+        member.handler = [&runtime](chargewire::AppRequest& request) -> boost::asio::awaitable<chargewire::AppResponse> {
+          chargewire::AppResponse response;
+          response.content_type = "application/json";
+          if (request.path != hc::kMemberPath || (request.method != "GET" && request.method != "HEAD") ||
+              runtime.cluster == nullptr) {
+            response.status = 404;
+            response.body = R"({"error":"not_found"})";
+            co_return response;
+          }
+          // Bound to a certificate (Chargewire checked the connection showed it): only a node's poll token.
+          if (!IsBoundClusterNode(request)) {
+            response.status = 403;
+            response.body = R"({"error":"forbidden","detail":"only a node of this cluster may read its member row"})";
+            co_return response;
+          }
+          response.headers.emplace_back("Cache-Control", "no-store");
+          response.body = runtime.cluster->SelfMemberJson();
+          co_return response;
+        };
+        cluster_options.app_endpoints.push_back(std::move(member));
+      }
+      chargewire::AppEndpoint admission;
+      admission.prefix = std::string(hc::kAdmissionPath) + "/";
+      admission.requires_token = true;
+      admission.handler = [&runtime, node_certificates](chargewire::AppRequest& request) -> boost::asio::awaitable<chargewire::AppResponse> {
+        chargewire::AppResponse response;
+        response.content_type = "application/json";
+        response.headers.emplace_back("Cache-Control", "no-store");
+        const auto* node = request.principal ? request.principal->claims.if_contains("cluster_node") : nullptr;
+        if (!request.principal || request.principal->role != "admin" || !node || !node->is_string() || node->as_string().empty() ||
+            (node_certificates && !IsBoundClusterNode(request))) {
+          response.status = 403;
+        } else if (request.method != "POST" || !runtime.cluster) {
+          response.status = 404;
+        } else if (!node_certificates && request.path == hc::kDevelopmentMemberPath) {
+          response.body = runtime.cluster->SelfMemberJson();
+        } else if (request.path == hc::kExchangeAddressPath && runtime.exchange) {
+          const std::string address = runtime.config.cluster_exchange_mode == "object_store" ? "" : runtime.exchange->network().endpoint();
+          response.body = boost::json::serialize(boost::json::object{{"endpoint", address}});
+        } else if (request.path.starts_with(hc::kStageSpecPath)) {
+          response.status = 404;
+          const auto hash = request.path.substr(std::string_view(hc::kStageSpecPath).size());
+          if (runtime.exchange && hash.size() == 64) {
+            try {
+              response.body = runtime.exchange->PostedSpec(hash, true);
+              response.status = 200;
+            } catch (const chargewire::Error&) {
+              // The coordinator already retired the attempt.
+            }
+          }
+        } else {
+          response.status = runtime.cluster->AdmissionRequest(std::string(node->as_string()), request.path);
+          response.body = R"({"admission":1})";
+        }
+        co_return response;
+      };
+      cluster_options.app_endpoints.push_back(std::move(admission));
+      if (config.cluster_identity_source == "subject_cn" && !config.cluster_insecure_peers) {
+        hc::Log(hc::LogLevel::kInfo,
+                "cluster_identity_source is subject_cn: every certificate the cluster CA signed is a node of "
+                "this cluster, so the CA must be this cluster's alone",
+                {{"cluster_ca_cert", config.cluster_ca_cert}});
+      }
+      auto cluster_authenticator = std::make_shared<hc::ClusterAuthenticator>(
+          config.cluster_id, config.admin_username, authenticator, node_certificates,
+          config.cluster_identity_source == "subject_cn");
+      auto cluster_tokens = std::make_shared<hc::PortTokens>(tokens, hc::PortTokens::Listener::kCluster);
+      cluster_server = std::make_unique<chargewire::Server>(std::move(cluster_options), backend, cluster_authenticator, cluster_tokens);
+      runtime.cluster_server = cluster_server.get();
+
+      hc::ClusterOptions membership;
+      membership.cluster_id = config.cluster_id;
+      membership.node_name = config.cluster_node_name.empty() ? hc::HostName() : config.cluster_node_name;
+      membership.advertise_url = config.cluster_advertise_url.empty()
+                                     ? std::string(node_certificates ? "https://" : "http://") + hc::HostName() + ":" +
+                                           std::to_string(config.cluster_port)
+                                     : config.cluster_advertise_url;
+      membership.client_url = config.cluster_client_url;
+      membership.role = config.cluster_role;
+      membership.heartbeat = std::chrono::seconds(config.cluster_heartbeat_seconds);
+      membership.node_timeout = std::chrono::seconds(config.cluster_node_timeout_seconds);
+      // Membership lives in the access-control store when that is PostgreSQL (a DuckDB file
+      // or memory store serves one server, and can't hold a cluster).
+      const std::string& store_uri = config.rbac_store_uri;
+      if (!store_uri.empty() && store_uri != "memory" && !store_uri.starts_with("duckdb:") &&
+          hc::authz::RbacStore::DuckDBFile(store_uri).empty()) {
+        membership.store_uri = store_uri;
+      }
+      membership.store_timeout = std::chrono::seconds(config.rbac_store_timeout_seconds);
+      membership.peers = config.cluster_peers;
+      membership.tls = node_certificates;
+      membership.ca_cert = config.cluster_ca_cert;
+      membership.cert = config.cluster_cert;
+      membership.key = config.cluster_key;
+      membership.crl_file = config.cluster_crl_file;
+      membership.identity_is_cn = config.cluster_identity_source == "subject_cn";
+      membership.mint_token = [tokens, admin = config.admin_username, node = membership.node_name] {
+        chargewire::Principal principal;
+        principal.name = admin;
+        principal.role = "admin";
+        principal.auth_method = "cluster";
+        principal.claims["cluster_node"] = node;
+        return tokens->Issue(principal).token;
+      };
+      if (node_certificates) {
+        membership.mint_member_token = [tokens, admin = config.admin_username, node = membership.node_name](const std::string& thumbprint) {
+          chargewire::Principal principal;
+          principal.name = admin;
+          principal.role = "admin";
+          principal.auth_method = "cluster";
+          principal.claims["cluster_node"] = node;
+          principal.certificate_thumbprint = thumbprint;
+          return tokens->Issue(principal).token;
+        };
+      }
+      membership.secret_key = secret_key;
+      membership.hardcharger_version = hc::kVersion;
+      membership.duckdb_version = backend->duckdb_version();
+      membership.hostname = hc::HostName();
+      membership.threads = runtime.instance_info.cpu_count;
+      // What the engine has on this node: the memory limit less the streams' part of it
+      // (cluster_memory.hpp), which is what plans are costed against.
+      membership.memory_limit_bytes = hc::MemoryLimitBytes(config.memory_limit.empty() ? "80%" : config.memory_limit,
+                                                           runtime.instance_info.memory_total_bytes);
+      if (runtime.node_memory.engine > 0) membership.memory_limit_bytes = runtime.node_memory.engine;
+      // A node's share, not the machine's: the threads and memory limit its engine runs with,
+      // as its init SQL or a later SET GLOBAL left them (a local cluster's nodes, a node given
+      // threads or memory_limit below the machine's).
+      membership.resources = [&runtime]() -> std::optional<std::pair<int32_t, int64_t>> {
+        const auto instance = runtime.engine_instance;
+        if (instance == nullptr) return std::nullopt;
+        return std::pair{hc::EngineThreads(instance), hc::EngineMemoryLimitBytes(instance)};
+      };
+      // The exchange's node-to-node connections (exchange_net.hpp): their own port, the same node certificates.
+      {
+        hc::exchange::NetworkOptions net;
+        net.cluster_id = config.cluster_id;
+        net.node_name = membership.node_name;
+        net.instance_id = runtime.instance_id;
+        net.tls = node_certificates;
+        net.ca_cert = config.cluster_ca_cert;
+        net.cert = config.cluster_cert;
+        net.key = config.cluster_key;
+        net.names_only = config.cluster_identity_source == "subject_cn";
+        net.crl_file = config.cluster_crl_file;  // as on the cluster port, reloaded when it changes
+        net.secret_key = secret_key;
+        net.bind_host = config.local_cluster_plan ? "127.0.0.1" : config.host;
+        net.port = static_cast<uint16_t>(config.cluster_exchange_port);
+        // What peers dial: the host of the node's cluster URL.
+        std::string host = membership.advertise_url;
+        if (const auto scheme = host.find("://"); scheme != std::string::npos) host = host.substr(scheme + 3);
+        if (const auto slash = host.find('/'); slash != std::string::npos) host = host.substr(0, slash);
+        if (const auto at = host.rfind('@'); at != std::string::npos) host = host.substr(at + 1);
+        if (!host.empty() && host.front() == '[') host = host.substr(0, host.find(']') + 1);
+        else if (const auto colon = host.rfind(':'); colon != std::string::npos) host = host.substr(0, colon);
+        net.advertise_host = host;
+        net.peer_timeout = std::chrono::seconds(config.cluster_node_timeout_seconds);
+        net.log = [](bool warning, const std::string& message, const std::vector<std::pair<std::string, std::string>>& fields) {
+          hc::LogFields out{{"component", "exchange"}};
+          for (const auto& f : fields) out.push_back(f);
+          hc::Log(warning ? hc::LogLevel::kWarning : hc::LogLevel::kInfo, message, out);
+        };
+        exchange_service = std::make_unique<hc::ExchangeService>(runtime, std::move(net));
+        runtime.exchange = exchange_service.get();
+      }
+      cluster = std::make_unique<hc::ClusterRegistry>(runtime, std::move(membership));
+      runtime.cluster = cluster.get();
+      runtime.distribution = config.cluster_distribution == "off" ? 0 : config.cluster_distribution == "force" ? 2 : 1;
+      // The stages a node holds live in the engine's buffer pool, under its memory limit
+      // (cluster_memory.hpp); with a cap of their own (cluster_stage_memory_bytes), what is
+      // past it spills to a directory of the node's own.
+      {
+        const hc::NodeMemory& memory = runtime.node_memory;
+        if (memory.limit <= 0) runtime.stages.SetMemoryLimit(config.cluster_stage_memory_bytes);  // an engine without a limit
+        const std::string stages_dir = runtime.stages.directory();
+        hc::Log(hc::LogLevel::kInfo, "cluster stages",
+                {{"memory_bytes", std::to_string(runtime.stages.memory_bytes())}, {"spill_dir", stages_dir},
+                 {"node_memory_limit_bytes", std::to_string(memory.limit)},
+                 {"engine_memory_limit_bytes", std::to_string(memory.engine)},
+                 {"stream_memory_bytes", std::to_string(memory.streams)}});
+      }
+      // A fragment runs on another node as the user who asked: a token of theirs that every
+      // node accepts, unbound from this connection's certificate, never a node's.
+      // It names this node (and this process of it) as the one whose work the session does: a node that
+      // sees this one gone ends the sessions this one opened there (hc::kCoordinatorClaim).
+      runtime.mint_token = [tokens, node = cluster->options().node_name, instance = runtime.instance_id](const chargewire::Principal& who) {
+        chargewire::Principal principal = who;
+        principal.certificate_thumbprint.clear();
+        principal.claims.erase("token_id");
+        principal.claims.erase("cluster_node");
+        if (principal.claims.contains(hc::kOriginSessionClaim) && !principal.claims.contains(hc::kAdmissionClaim)) {
+          principal.claims[hc::kAdmissionClaim] = "forwarded";
+        }
+        principal.claims[hc::kCoordinatorClaim] = boost::json::object{{"node", node}, {"instance", instance}};
+        return tokens->Issue(principal).token;
+      };
+      if (!node_certificates) {
+        hc::Log(hc::LogLevel::kWarning,
+                "cluster_insecure_peers: the cluster port is plaintext and any holder of secret_key is a node. "
+                "For development only; give the nodes certificates (cluster_ca_cert, cluster_cert, cluster_key)");
+      }
+    }
+    // A node joins the cluster before it takes a client: its cluster port first (the
+    // registry replays the cluster's objects through it), then membership, then clients.
+    if (cluster_server) {
+      // A node that exchanges only through object storage opens no exchange port at all: it needs no inbound
+      // connection from the other nodes (it says no exchange endpoint, so direct exchanges can't pick it).
+      if (config.cluster_exchange_mode != "object_store") {
+        exchange_service->Start();  // throws when its port can't be had: the node doesn't start
+      } else {
+        exchange_service->StartReaper();  // the leases of what other nodes opened here
+      }
+      cluster_server->Start();
+      cluster->Start();  // throws when the membership store refuses: the node doesn't start
+    }
+    // The files of distributed writes that never committed (write_orphans.hpp), swept by the
+    // first live node.
+    std::unique_ptr<hc::WriteOrphanSweeper> write_sweeper;
+    if (cluster) {
+      write_sweeper = std::make_unique<hc::WriteOrphanSweeper>(
+          runtime, backend->instance(), std::chrono::seconds(config.cluster_write_orphan_lease_seconds));
+      write_sweeper->Start();
+    }
     server.Start();
     // Addresses a person can open: on a wildcard bind (0.0.0.0, ::), localhost and this
     // machine's name (with TLS, the certificate's name), never the bind address itself.
@@ -782,6 +1186,14 @@ int main(int argc, char** argv) {
                                        : config.enable_metrics ? "none" : "off");
     ready.emplace_back("browser_sign_in", config.oauth_client_id.empty() ? "off" : "on");
     ready.emplace_back("database", config.database);
+    if (cluster) {
+      ready.emplace_back("cluster_port", std::to_string(cluster_server->port()));
+      ready.emplace_back("detected_cpus", std::to_string(std::thread::hardware_concurrency()));
+      ready.emplace_back("cluster_port_engine_threads", std::to_string(hc::ClusterPortEngineThreads()));
+      ready.emplace_back("cluster_node", cluster->options().node_name);
+      ready.emplace_back("cluster_membership", cluster->mode());
+      ready.emplace_back("exchange_endpoint", exchange_service->network().endpoint());
+    }
     hc::LogSuccess("Hardcharger is ready", ready);
     if (config.web_ui) {
       hc::LogFields ui = url_fields("/ui/");
@@ -790,24 +1202,31 @@ int main(int argc, char** argv) {
       hc::Log(hc::LogLevel::kInfo, "the web UI is on", ui);
     }
     hc::embedding::Ready(server.port());
+    hc::test_hooks::AfterReady();
 
     // First signal: with graceful_shutdown, drain (finish running work, refuse new work)
     // for up to shutdown_grace_period_seconds, both live-adjustable with SET GLOBAL;
     // otherwise stop at once. A second signal always stops at once.
     std::atomic<bool> exiting = false;
     std::thread watcher;
+    // Both listeners stop together (the cluster port's sessions are the other nodes').
+    auto stop_servers = [&server, cluster = cluster_server.get()] {
+      if (cluster != nullptr) cluster->Stop();
+      server.Stop();
+    };
     std::thread signals([&] {
       stop_signals.Wait();
       if (exiting) return;
       if (!runtime.graceful_shutdown) {
         hc::Log(hc::LogLevel::kInfo, "stopping (graceful_shutdown is off)");
-        server.Stop();
+        stop_servers();
         return;
       }
       runtime.draining = true;
       hc::Log(hc::LogLevel::kInfo, "draining; signal again to stop now",
               {{"shutdown_grace_period_seconds", std::to_string(runtime.shutdown_grace_period_seconds.load())}});
       server.Drain(std::chrono::hours(24 * 365));
+      if (cluster_server) cluster_server->Drain(std::chrono::hours(24 * 365));
       const auto started = std::chrono::steady_clock::now();
       // The watcher outlives this thread (a second signal stops the server here and this
       // thread returns, while the watcher runs until main() sets `exiting`), so it takes
@@ -815,12 +1234,12 @@ int main(int argc, char** argv) {
       // main()'s, which joins both threads before they go. Reading `started` by reference
       // after this thread had gone aborted the server under AddressSanitizer
       // (stack-use-after-return) now and then on a forced stop.
-      watcher = std::thread([&exiting, &runtime, &server, started] {
+      watcher = std::thread([&exiting, &runtime, &stop_servers, started] {
         while (!exiting) {
           const int64_t grace = runtime.shutdown_grace_period_seconds.load();
           if (grace > 0 && std::chrono::steady_clock::now() - started >= std::chrono::seconds(grace)) {
             hc::Log(hc::LogLevel::kInfo, "grace period over; stopping");
-            server.Stop();
+            stop_servers();
             return;
           }
           std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -829,10 +1248,18 @@ int main(int argc, char** argv) {
       stop_signals.Wait();
       if (exiting) return;
       hc::Log(hc::LogLevel::kInfo, "stopping now");
-      server.Stop();
+      stop_servers();
     });
 
     server.Wait();
+    if (cluster_server) {
+      cluster_server->Stop();
+      cluster_server->Wait();
+    }
+    if (write_sweeper) write_sweeper->Stop();
+    if (cluster) cluster->Stop();  // records this node as gone while the store is still reachable
+    if (local_cluster) local_cluster->StopAll();
+    if (exchange_service) exchange_service->Stop();
     // Wake the signal thread (it may still wait for a signal) so nothing outlives the server.
     exiting = true;
     stop_signals.Wake();

@@ -559,6 +559,10 @@ void SensitivePaths::AddSecretDirectory(const std::string& path) {
   if (!path.empty()) Add(path, kDuckDBSecrets);
 }
 
+void SensitivePaths::AddPrivateDirectory(const std::string& path, const std::string& category) {
+  if (!path.empty()) Add(path, category);
+}
+
 namespace {
 
 // The path DuckDB's local file system opens for `path`, '/'-separated on Windows; empty

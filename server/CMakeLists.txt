@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(hardcharger VERSION 2.14.1 LANGUAGES C CXX)
+project(hardcharger VERSION 2.15.0 LANGUAGES C CXX)
 # The pre-release part of the version, after PROJECT_VERSION (which takes numbers only): ""
 # for a release (tag vX.Y.Z), "-rc.N" for a release candidate (tag vX.Y.Z-rc.N). Every
 # reported version is HARDCHARGER_VERSION, the two together. .github/scripts/release.sh
@@ -18,6 +18,28 @@ set(HARDCHARGER_VERSION "${PROJECT_VERSION}${HARDCHARGER_VERSION_SUFFIX}")
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# std::stop_token (C++20; the cluster's cancellation): libc++ before LLVM 20 (Xcode 16's, the
+# Android NDK r28's) still files it under its experimental features, so it is declared only with
+# _LIBCPP_ENABLE_EXPERIMENTAL. It is header-only (no libc++experimental to link), so the macro
+# alone is enough; it is set only where the header needs it.
+include(CheckCXXSourceCompiles)
+# Compile only (no link): the probe asks what the headers declare, and links fail for other
+# reasons in cross builds (iOS, Android).
+set(_hc_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(_hc_stop_token_probe "#include <stop_token>\nint main() { std::stop_source s; std::stop_token t = s.get_token(); return t.stop_requested() ? 1 : 0; }")
+check_cxx_source_compiles("${_hc_stop_token_probe}" HARDCHARGER_HAS_STOP_TOKEN)
+if(NOT HARDCHARGER_HAS_STOP_TOKEN)
+  set(CMAKE_REQUIRED_DEFINITIONS -D_LIBCPP_ENABLE_EXPERIMENTAL)
+  check_cxx_source_compiles("${_hc_stop_token_probe}" HARDCHARGER_HAS_STOP_TOKEN_EXPERIMENTAL)
+  unset(CMAKE_REQUIRED_DEFINITIONS)
+  if(NOT HARDCHARGER_HAS_STOP_TOKEN_EXPERIMENTAL)
+    message(FATAL_ERROR "this C++ standard library has no std::stop_token (C++20), even with _LIBCPP_ENABLE_EXPERIMENTAL")
+  endif()
+  add_compile_definitions($<$<COMPILE_LANGUAGE:CXX>:_LIBCPP_ENABLE_EXPERIMENTAL>)
+endif()
+set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_hc_try_compile_type}")
 
 include(FetchContent)
 # Every archive is downloaded through hardcharger_fetchcontent_declare: retries with
@@ -353,6 +375,21 @@ target_include_directories(hardcharger_sql_lex SYSTEM PRIVATE
 target_link_libraries(hardcharger_sql_lex PUBLIC chargewire_duckdb)
 target_compile_options(hardcharger_sql_lex PRIVATE ${HARDCHARGER_AUTHZ_WARNINGS})
 
+# The plan-based distributed planner (src/plan/): it reads DuckDB's optimized logical plan and
+# writes stage SQL with DuckDB's plan exporter, so like the access control it uses DuckDB's
+# internal C++ headers and is compiled the same way.
+add_library(hardcharger_plan OBJECT
+  src/plan/export.cc
+  src/plan/extract.cc
+  src/plan/estimates.cc
+  src/plan/placement.cc
+  src/plan/shares.cc)
+target_include_directories(hardcharger_plan PRIVATE src)
+target_include_directories(hardcharger_plan SYSTEM PRIVATE
+                           "${CHARGEWIRE_DUCKDB_PREFIX}/include/duckdb_third_party")
+target_link_libraries(hardcharger_plan PUBLIC chargewire_duckdb)
+target_compile_options(hardcharger_plan PRIVATE ${HARDCHARGER_AUTHZ_WARNINGS})
+
 # The web UI and its relay, engine-free: the server and the `hardcharger ui` command both
 # link it (platform.cc is the operating-system helpers both need).
 add_library(hardcharger_web STATIC
@@ -368,8 +405,21 @@ if(IOS)
   target_compile_definitions(hardcharger_web PRIVATE HARDCHARGER_IOS)
 endif()
 if(WIN32)
-  target_link_libraries(hardcharger_web PUBLIC crypt32 iphlpapi)  # certificate store and local interface addresses
+  target_link_libraries(hardcharger_web PUBLIC crypt32 iphlpapi advapi32 shell32)  # certificate store, local interface addresses, private-directory ACLs, the wide command line
 endif()
+
+# Fault hooks for tests that need a node to misbehave (tests marked test_hooks). Never in a
+# release build: the shipped binary is built without it, and the hooks' names are not in it.
+option(HARDCHARGER_TEST_HOOKS "Compile test-only fault hooks into the server (never for release)" OFF)
+if(HARDCHARGER_TEST_HOOKS)
+  set_source_files_properties(src/engine.cc src/cluster_placement.cc PROPERTIES COMPILE_DEFINITIONS HARDCHARGER_TEST_HOOKS=1)
+endif()
+
+# The cluster CA and node certificates (hardcharger cluster-cert, cluster init, and the
+# server's --local-cluster), shared by the client and the server.
+add_library(hardcharger_cluster_pki STATIC client/cluster_cert.cc)
+target_link_libraries(hardcharger_cluster_pki PUBLIC OpenSSL::Crypto)
+target_compile_options(hardcharger_cluster_pki PRIVATE ${HARDCHARGER_WARNINGS})
 
 # Everything but main(), shared by the server and the unit tests.
 add_library(hardcharger_core STATIC
@@ -377,6 +427,20 @@ add_library(hardcharger_core STATIC
   src/audit.cc
   src/auth.cc
   src/catalog_log.cc
+  src/cluster.cc
+  src/cluster_objects.cc
+  src/cluster_transaction.cc
+  src/cluster_runtime_filter.cc
+  src/cluster_ndv.cc
+  src/cluster_placement.cc
+  src/write_orphans.cc
+  src/cluster_memory.cc
+  src/exchange.cc
+  src/exchange_operators.cc
+  src/exchange_net.cc
+  src/exchange_stage.cc
+  src/exchange_object.cc
+  src/cluster_planner.cc
   src/config.cc
   src/engine.cc
   src/guards.cc
@@ -384,8 +448,10 @@ add_library(hardcharger_core STATIC
   src/http_client.cc
   src/identity_provider.cc
   src/instance_info.cc
+  src/internal_sql.cc
   src/instrumentation.cc
   src/jwks.cc
+  src/local_cluster.cc
   src/logging.cc
   src/login_guard.cc
   src/metrics.cc
@@ -400,10 +466,13 @@ add_library(hardcharger_core STATIC
   src/tokens.cc
   src/verify_credentials.cc)
 target_include_directories(hardcharger_core PUBLIC src "${CMAKE_CURRENT_BINARY_DIR}/generated")
+target_include_directories(hardcharger_core SYSTEM PRIVATE
+                           "${CHARGEWIRE_DUCKDB_PREFIX}/include/duckdb_third_party")
 target_sources(hardcharger_core PRIVATE $<TARGET_OBJECTS:hardcharger_authz>)
 target_sources(hardcharger_core PRIVATE $<TARGET_OBJECTS:hardcharger_sql_lex>)
-target_link_libraries(hardcharger_core PUBLIC hardcharger_web chargewire_duckdb OpenSSL::Crypto jwt-cpp::jwt-cpp
-                      yaml-cpp::yaml-cpp)
+target_sources(hardcharger_core PRIVATE $<TARGET_OBJECTS:hardcharger_plan>)
+target_link_libraries(hardcharger_core PUBLIC hardcharger_web chargewire_duckdb chargewire_client OpenSSL::Crypto jwt-cpp::jwt-cpp
+                      yaml-cpp::yaml-cpp hardcharger_cluster_pki)
 target_compile_options(hardcharger_core PRIVATE ${HARDCHARGER_WARNINGS})
 if(IOS)
   target_compile_definitions(hardcharger_core PRIVATE HARDCHARGER_IOS)
@@ -412,7 +481,7 @@ if(HARDCHARGER_ANDROID_PLAY)
   target_compile_definitions(hardcharger_core PRIVATE HARDCHARGER_ANDROID_PLAY)
 endif()
 if(WIN32)
-  target_link_libraries(hardcharger_core PUBLIC crypt32 iphlpapi)  # certificate store and local interface addresses
+  target_link_libraries(hardcharger_core PUBLIC crypt32 iphlpapi advapi32)  # certificate store, local interface addresses and private-directory ACLs
 endif()
 
 function(hardcharger_rpath target)
@@ -434,6 +503,7 @@ find_package(Threads REQUIRED)  # replxx's config names Threads::Threads
 find_package(replxx CONFIG REQUIRED PATHS "${HARDCHARGER_REPLXX_PREFIX}" NO_DEFAULT_PATH)
 add_library(hardcharger_client STATIC
   client/client_config.cc
+  client/cluster_local.cc
   client/command_processor.cc
   client/geometry.cc
   client/oauth_flow.cc
@@ -450,7 +520,7 @@ add_library(hardcharger_client STATIC
   client/ui_command.cc
   client/chargewire_connection.cc)
 target_include_directories(hardcharger_client PUBLIC client "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_link_libraries(hardcharger_client PUBLIC chargewire_client hardcharger_web replxx::replxx)
+target_link_libraries(hardcharger_client PUBLIC chargewire_client hardcharger_web replxx::replxx OpenSSL::Crypto hardcharger_cluster_pki)
 target_compile_options(hardcharger_client PRIVATE ${HARDCHARGER_WARNINGS})
 if(WIN32)
   # windows.h without GDI: its ERROR macro would replace CommandResult::ERROR.
@@ -501,6 +571,24 @@ target_compile_options(hardcharger-server PRIVATE ${HARDCHARGER_WARNINGS})
 hardcharger_rpath(hardcharger-server)
 hardcharger_cpu_check(hardcharger-server ${HARDCHARGER_CPU_SERVER_LEVEL})
 
+# The same server with the tests' hooks, for the tests marked test_hooks on a build that ships
+# without them: the two sources that have hooks are compiled once more with them, and every
+# other object is the server's own. Built on request only (EXCLUDE_FROM_ALL), never installed
+# or packaged. Compiled in the executable itself, the two are linked before hardcharger_core's
+# archive, whose copies of them are then not taken (were they, the link fails on the duplicate
+# symbols). Not as a separate OBJECT library: linked to hardcharger_core, that library would
+# also compile the static DuckDB loader sources hardcharger_duckdb gives every target that
+# links it, and the executable's own copies of them would then be duplicates (HARDCHARGER_STATIC).
+# Only engine.cc and cluster_placement.cc read HARDCHARGER_TEST_HOOKS; main.cc ignores it.
+if(NOT HARDCHARGER_TEST_HOOKS)
+  add_executable(hardcharger-server-test-hooks EXCLUDE_FROM_ALL src/main.cc src/engine.cc src/cluster_placement.cc)
+  target_compile_definitions(hardcharger-server-test-hooks PRIVATE HARDCHARGER_TEST_HOOKS=1)
+  target_link_libraries(hardcharger-server-test-hooks PRIVATE hardcharger_core hardcharger_notices)
+  target_compile_options(hardcharger-server-test-hooks PRIVATE ${HARDCHARGER_WARNINGS})
+  hardcharger_rpath(hardcharger-server-test-hooks)
+  hardcharger_cpu_check(hardcharger-server-test-hooks ${HARDCHARGER_CPU_SERVER_LEVEL})
+endif()
+
 # Unit tests of components that have no SQL surface of their own (googletest, at Chargewire's
 # pin: declared above, before Chargewire). server/tests runs them through the per-file wrappers.
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
@@ -511,7 +599,15 @@ add_executable(hardcharger-unit-tests
   unit/admission_test.cc
   unit/authority_key_test.cc
   unit/authz_gate_test.cc
+  unit/snapshot_notification_test.cc
   unit/catalog_log_test.cc
+  unit/cluster_test.cc
+  unit/cluster_runtime_filter_test.cc
+  unit/cluster_ndv_test.cc
+  unit/exchange_test.cc
+  unit/exchange_bench_test.cc
+  unit/exchange_net_test.cc
+  unit/exchange_object_test.cc
   unit/ducklake_calls_test.cc
   unit/prepared_rebind_test.cc
   unit/ducklake_plan_check_test.cc
@@ -525,7 +621,12 @@ add_executable(hardcharger-unit-tests
   unit/metrics_test.cc
   unit/parse_guard_test.cc
   unit/patterns_test.cc
+  unit/plan_export_test.cc
+  unit/plan_placement_test.cc
+  unit/plan_shares_test.cc
+  unit/iceberg_snapshot_test.cc
   unit/platform_test.cc
+  unit/utf8_paths_test.cc
   unit/policy_exemption_test.cc
   unit/redaction_test.cc
   unit/store_test.cc
@@ -543,6 +644,12 @@ if(MSVC)
   # link option only, so no object file (or compiler cache entry) changes.
   target_link_options(hardcharger-unit-tests PRIVATE /DEBUG /OPT:REF /OPT:ICF)
 endif()
+
+# A developer tool for the plan-based planner (tools/plan_harness.cc); not part of `all`.
+add_executable(hardcharger-plan-harness EXCLUDE_FROM_ALL tools/plan_harness.cc)
+target_include_directories(hardcharger-plan-harness PRIVATE unit)
+target_link_libraries(hardcharger-plan-harness PRIVATE hardcharger_core)
+hardcharger_rpath(hardcharger-plan-harness)
 
 # The command-line client, `hardcharger`, from hardcharger_client (defined above).
 add_executable(hardcharger-client client/main.cc)

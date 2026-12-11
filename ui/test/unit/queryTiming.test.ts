@@ -20,6 +20,7 @@ const completed: MonitoredQuery = {
   fetch_start_time: at + 60,
   fetch_end_time: at + 400,
   cursor_close_time: at + 410,
+  distribution: null,
 };
 
 describe("query step timings", () => {

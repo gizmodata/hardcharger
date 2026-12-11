@@ -35,10 +35,11 @@ def b64url_uint(value: int, length: int | None = None) -> str:
 class MockIdP:
     """Serves on 127.0.0.1 (a free port). `audience`, `client_id` and `client_secret` are
     what the server under test must be configured with; `code` and `email` decide what
-    the next token request gets."""
+    the next token request gets. With `tls_dir`, it serves HTTPS with a certificate a
+    private CA issued for 127.0.0.1; that CA's certificate is then `ca_file` (in `tls_dir`)."""
 
     def __init__(self, audience: str = "hardcharger-oauth-test", client_id: str = "test-client-id",
-                 client_secret: str = "test-client-secret", algorithm: str = "RS256"):
+                 client_secret: str = "test-client-secret", algorithm: str = "RS256", tls_dir=None):
         self.audience = audience
         self.client_id = client_id
         self.client_secret = client_secret
@@ -58,6 +59,10 @@ class MockIdP:
         self.token_requests: list[dict] = []
         self.codes: dict[str, dict] = {}
         self.jwks_requests = 0
+        # The Host header of every request, and whether discovery builds its endpoint URLs
+        # from it (as providers behind a reverse proxy do) instead of from the issuer.
+        self.hosts: list[tuple[str, str]] = []
+        self.urls_from_host = False
         idp = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -74,10 +79,13 @@ class MockIdP:
 
             def do_GET(self):
                 path = urllib.parse.urlparse(self.path).path
+                idp.hosts.append((path, self.headers.get("Host", "")))
                 if path == "/.well-known/openid-configuration":
-                    self.reply(status=200, body={"issuer": idp.issuer, "jwks_uri": f"{idp.issuer}/jwks",
-                                                 "authorization_endpoint": f"{idp.issuer}/authorize",
-                                                 "token_endpoint": f"{idp.issuer}/token"})
+                    scheme = "https" if tls_dir is not None else "http"
+                    base = f"{scheme}://{self.headers.get('Host', '')}" if idp.urls_from_host else idp.issuer
+                    self.reply(status=200, body={"issuer": idp.issuer, "jwks_uri": f"{base}/jwks",
+                                                 "authorization_endpoint": f"{base}/authorize",
+                                                 "token_endpoint": f"{base}/token"})
                 elif path == "/jwks":
                     idp.jwks_requests += 1
                     self.reply(status=200, body={"keys": [idp.jwk()]})
@@ -109,6 +117,7 @@ class MockIdP:
                 self.redirect(location=redirect_uri + "?" + urllib.parse.urlencode({"code": code, "state": state}))
 
             def do_POST(self):
+                idp.hosts.append((urllib.parse.urlparse(self.path).path, self.headers.get("Host", "")))
                 length = int(self.headers.get("Content-Length", "0"))
                 form = dict(urllib.parse.parse_qsl(self.rfile.read(length).decode()))
                 idp.token_requests.append(form)
@@ -132,7 +141,14 @@ class MockIdP:
                                              "id_token": idp.id_token(email=grant["email"], nonce=nonce)})
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.issuer = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.ca_file = None
+        if tls_dir is not None:
+            self.ca_file, cert_file, key_file = private_ca_certificate(directory=tls_dir)
+            context = ssl.SSLContext(protocol=ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+            self.server.socket = context.wrap_socket(sock=self.server.socket, server_side=True)
+        scheme = "https" if tls_dir is not None else "http"
+        self.issuer = f"{scheme}://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
@@ -155,6 +171,43 @@ class MockIdP:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+def private_ca_certificate(directory):
+    """A private CA and a server certificate it issued for 127.0.0.1, written to `directory`:
+    returns (ca_file, cert_file, key_file)."""
+    now = datetime.datetime.now(tz=datetime.UTC)
+    ca_key = ec.generate_private_key(curve=ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(oid=NameOID.COMMON_NAME, value="Mock IdP test CA")])
+    ca = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+          .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(minutes=1))
+          .not_valid_after(now + datetime.timedelta(days=1))
+          .add_extension(extval=x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(extval=x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+          .add_extension(extval=x509.KeyUsage(digital_signature=False, content_commitment=False,
+                                              key_encipherment=False, data_encipherment=False, key_agreement=False,
+                                              key_cert_sign=True, crl_sign=True, encipher_only=False,
+                                              decipher_only=False), critical=True)
+          .sign(private_key=ca_key, algorithm=hashes.SHA256()))
+    key = ec.generate_private_key(curve=ec.SECP256R1())
+    cert = (x509.CertificateBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(oid=NameOID.COMMON_NAME, value="127.0.0.1")]))
+            .issuer_name(ca_name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(minutes=1)).not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(extval=x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                           critical=False)
+            .add_extension(extval=x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(extval=x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+            .add_extension(extval=x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+                           critical=False)
+            .sign(private_key=ca_key, algorithm=hashes.SHA256()))
+    ca_file, cert_file, key_file = directory / "idp-ca.pem", directory / "idp-cert.pem", directory / "idp-key.pem"
+    ca_file.write_bytes(ca.public_bytes(encoding=serialization.Encoding.PEM))
+    cert_file.write_bytes(cert.public_bytes(encoding=serialization.Encoding.PEM))
+    key_file.write_bytes(key.private_bytes(encoding=serialization.Encoding.PEM,
+                                           format=serialization.PrivateFormat.PKCS8,
+                                           encryption_algorithm=serialization.NoEncryption()))
+    return ca_file, cert_file, key_file
 
 
 def self_signed_https(tmp_path, body: bytes = b"{}", dns_name: str | None = None):

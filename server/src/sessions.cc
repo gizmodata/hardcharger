@@ -2,10 +2,25 @@
 
 #include <algorithm>
 
+#include "auth.hpp"
 #include "engine.hpp"
 #include "runtime.hpp"
 
 namespace hardcharger {
+
+std::string StageOwnerOf(const chargewire::Principal& principal) {
+  std::string owner = principal.name;
+  for (const char* claim : {kActiveRoleClaim, "scope_id"}) {
+    owner += '\n';
+    if (const auto* value = principal.claims.if_contains(claim); value != nullptr && value->is_string()) owner += value->as_string();
+  }
+  // The store's standing (user id, tenant) follows the name; the claims are what differ
+  // between two tokens of one user.
+  owner += '\n';
+  owner += AuthorityKey(principal, authz::AccessControl::TokenStanding{});
+  return owner;
+}
+
 
 using chargewire::Error;
 using chargewire::ErrorCode;
@@ -27,8 +42,12 @@ bool SeesSession(const Session& viewer, const Session& target) {
 
 std::optional<std::size_t> CancelSessionWork(Runtime& runtime, const std::string& id,
                                              chargewire::SessionCancelReason reason) {
-  if (runtime.server == nullptr) return std::nullopt;
-  return runtime.server->CancelSession(id, reason);
+  // Whichever listener the session came in on (a client's, or a cluster node's).
+  for (chargewire::Server* server : {runtime.server, runtime.cluster_server}) {
+    if (server == nullptr) continue;
+    if (auto stopped = server->CancelSession(id, reason)) return stopped;
+  }
+  return std::nullopt;
 }
 
 SessionRegistry::Lookup SessionRegistry::Find(const std::string& id, const Session& viewer) const {
@@ -77,13 +96,35 @@ SessionRegistry::KillResult SessionRegistry::Kill(const std::string& id, const S
   auto it = sessions_.find(wanted);
   if (it == sessions_.end() || it->second.session->killed()) return KillResult::kNotFound;
   if (it->second.session == &by) return KillResult::kOwnSession;
-  // The session stays listed until the SDK lets it go, but its place is free at once.
-  if (it->second.capped) {
-    capped_in_use_ = std::max<int64_t>(0, capped_in_use_ - 1);
-    it->second.capped = false;
-  }
-  it->second.session->Kill();
+  KillLocked(it->second);
   return KillResult::kKilled;
+}
+
+bool SessionRegistry::Kill(const std::string& id) {
+  const std::string wanted = Lowered(id);
+  MutexLock lock(mutex_);
+  auto it = sessions_.find(wanted);
+  if (it == sessions_.end() || it->second.session->killed()) return false;
+  KillLocked(it->second);
+  return true;
+}
+
+void SessionRegistry::KillLocked(Entry& entry) {
+  // The session stays listed until the SDK lets it go, but its place is free at once.
+  if (entry.capped) {
+    capped_in_use_ = std::max<int64_t>(0, capped_in_use_ - 1);
+    entry.capped = false;
+  }
+  entry.session->Kill();
+}
+
+bool EndSessionForServer(Runtime& runtime, const std::string& id, const Error& why) {
+  CancelSessionWork(runtime, id, chargewire::SessionCancelReason::kKilled);
+  if (!runtime.sessions.Kill(id)) return false;
+  for (chargewire::Server* server : {runtime.server, runtime.cluster_server}) {
+    if (server != nullptr && server->EndSession(id, why)) break;
+  }
+  return true;
 }
 
 std::vector<SessionSummary> SessionRegistry::List(const Session& viewer) const {

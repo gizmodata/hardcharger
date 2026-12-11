@@ -452,9 +452,12 @@ def test_a_revoke_on_another_replica_counts_at_once(launcher, pg_store):
         expect_allowed(client=local_admin, sql=sql)
     for sql in SETUP:
         expect_allowed(client=admin, sql=sql)
-    wait_for(condition=lambda: "rep" in {r["name"] for r in rows(client=local_admin,
-                                                                   sql="SELECT name FROM hardcharger_users()")},
-             timeout=15, what="the users to reach the second replica")
+    # The user's CREATE precedes its memberships, SELECT and the policies. Start
+    # the revoke check only once the second replica has the complete fixture.
+    version_sql = "SELECT rbac_loaded_data_version AS version FROM hardcharger_server_info()"
+    ready_version = rows(client=admin, sql=version_sql)[0]["version"]
+    wait_for(condition=lambda: rows(client=local_admin, sql=version_sql)[0]["version"] >= ready_version,
+             timeout=15, what="all setup grants and policies to reach the second replica")
     rep = second.user(name="rep")
     read = rep.prepare(sql="SELECT id, ssn FROM emp ORDER BY id")
     assert column(client=rep, sql="SELECT ssn FROM emp") == REAL_SSN
@@ -518,15 +521,18 @@ def test_a_trigger_owners_exemption_is_asked_of_the_store_like_a_sessions(launch
     try:
         through = urllib.parse.urlunsplit(parts._replace(
             netloc=parts.netloc.replace(f":{parts.port}", f":{forwarder.port}")))
-        first = start_rbac_server(launcher=launcher, store_uri=uri)
+        # mia makes her objects while the second replica runs alone (with another server on the
+        # store, objects in a server's own catalog are the administrator's to make).
         second = start_rbac_server(launcher=launcher, store_uri=through,
                                    env={"HARDCHARGER_RBAC_STORE_TIMEOUT_SECONDS": "2"})
-        admin, local_admin = first.admin(), second.admin()
+        local_admin = second.admin()
         for sql in SETUP + TRIGGER_OWNER_SETUP:
             expect_allowed(client=local_admin, sql=sql)
         mia = second.user(name="mia")
         for sql in TRIGGER_OWNER_OBJECTS:
             expect_allowed(client=mia, sql=sql)
+        first = start_rbac_server(launcher=launcher, store_uri=uri)
+        admin = first.admin()
         wait_for(condition=lambda: "mia_loader" in {r["name"] for r in rows(client=admin,
                                                                               sql="SELECT name FROM hardcharger_roles()")},
                  timeout=15, what="the roles to reach the first replica")

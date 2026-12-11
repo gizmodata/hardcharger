@@ -1,0 +1,157 @@
+// Capacity owned by one cluster port. All operations are short and never wait for a
+// permit: the coordinator polls on its own thread, outside the serving node's engine pool.
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <deque>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "plan/cost.hpp"
+
+namespace hardcharger {
+
+inline constexpr const char* kAdmissionPath = "/hardcharger/cluster/v1/admission";
+inline constexpr const char* kDevelopmentMemberPath = "/hardcharger/cluster/v1/admission/member";
+inline constexpr const char* kExchangeAddressPath = "/hardcharger/cluster/v1/admission/exchange-address";
+inline constexpr const char* kStageSpecPath = "/hardcharger/cluster/v1/admission/spec/";
+inline constexpr const char* kDirectClusterSession = "hardcharger_direct_cluster_session";
+inline constexpr const char* kAdmissionClaim = "hardcharger_admission";
+
+class ClusterPartBudget {
+ public:
+  using Clock = std::chrono::steady_clock;
+  using Key = std::pair<std::string, std::string>;  // authenticated node, unique plan attempt
+  static constexpr auto lease = std::chrono::seconds(60);
+
+  explicit ClusterPartBudget(int capacity) : capacity_(capacity) {}
+
+  // DuckDB's TemporaryMemoryManager targets 512 default blocks (128 MiB) per thread
+  // for an operator state, capped at 1/16 of the engine limit. Keep at least the
+  // measured spill floor per execution. Charge at most half the live engine pool
+  // in these units: a worker can build a join and group its rows at the same time,
+  // and scans, final reducers and independent local statements also pin blocks.
+  static int64_t MemoryCapacity(int64_t engine_bytes, int32_t threads) {
+    if (engine_bytes <= 0) return std::numeric_limits<int64_t>::max();
+    const auto per_state = std::min(engine_bytes / 16, plan::kSpillFloorBytes * std::max(threads, 1));
+    return engine_bytes / 2 / std::max(plan::kSpillFloorBytes, per_state);
+  }
+
+  // 200 granted, 202 queued, 409 expired or inconsistent, 422 could never fit.
+  int Update(const Key& key, std::string_view action, int slots, Clock::time_point now = Clock::now(),
+             int64_t memory_capacity = std::numeric_limits<int64_t>::max(), bool coordinator = false) {
+    std::lock_guard lock(mutex_);
+    Sweep(now);
+    auto it = entries_.find(key);
+    if (action == "release") {
+      if (it != entries_.end()) Retire(it);
+      return 200;
+    }
+    if (action == "renew") {
+      if (it == entries_.end() || !it->second.granted || it->second.closed) return 409;
+      it->second.until = now + lease;
+      return 200;
+    }
+    if (action != "acquire" || slots < 1 || slots > capacity_) return 422;
+    if (it == entries_.end()) {
+      it = entries_.emplace(key, Entry{slots, int64_t{slots} + coordinator, now + lease}).first;
+      try { queue_.push_back(key); }
+      catch (...) { entries_.erase(it); throw; }
+    }
+    auto& entry = it->second;
+    if (entry.closed || slots != entry.slots) return 409;
+    entry.until = now + lease;
+    // A wide plan that physically fits can use the engine on its own. Changing
+    // memory_limit/threads affects new grants only, including one waiting at the head.
+    const bool memory_fits = used_memory_ == 0 || entry.memory <= memory_capacity - used_memory_;
+    if (!entry.granted && queue_.front() == key && capacity_ - used_ >= slots && memory_fits) {
+      used_ += slots;
+      used_memory_ += entry.memory;
+      queue_.pop_front();
+      entry.granted = true;
+    }
+    return entry.granted ? 200 : 202;
+  }
+
+  // A worker session pins one slot until its connection and result are finished. A
+  // release/expired lease fences future opens, but a disconnected sender cannot free
+  // the capacity of a worker that is still executing.
+  std::shared_ptr<void> Pin(const Key& key, Clock::time_point now = Clock::now(), bool coordinator = false) {
+    auto unpin = [this, key, coordinator](void*) {
+      std::lock_guard lock(mutex_);
+      auto it = entries_.find(key);
+      if (coordinator) it->second.coordinator_active = false;
+      else {
+        --it->second.active;
+        if (it->second.closed) --used_;
+      }
+      EraseIfIdle(it);
+    };
+    std::unique_lock lock(mutex_);
+    Sweep(now);
+    auto it = entries_.find(key);
+    if (it == entries_.end() || !it->second.granted || it->second.closed) return {};
+    auto& entry = it->second;
+    if (coordinator) {
+      if (entry.memory == entry.slots || entry.coordinator_active) return {};
+      entry.coordinator_active = true;
+    } else {
+      if (entry.active == entry.slots) return {};
+      ++entry.active;
+    }
+    lock.unlock();
+    return std::shared_ptr<void>(this, std::move(unpin));
+  }
+
+ private:
+  struct Entry {
+    int slots;
+    int64_t memory;
+    Clock::time_point until;
+    int active = 0;
+    bool granted = false;
+    bool closed = false;
+    bool coordinator_active = false;
+  };
+  using Entries = std::map<Key, Entry>;
+
+  // A result that outlives a release or a failed renewal can still pin working
+  // data. Keep its whole memory charge until the last real local execution finishes.
+  void EraseIfIdle(Entries::iterator it) {
+    const auto& entry = it->second;
+    if (entry.closed && entry.active == 0 && !entry.coordinator_active) {
+      if (entry.granted) used_memory_ -= entry.memory;
+      entries_.erase(it);
+    }
+  }
+
+  void Retire(Entries::iterator it) {
+    auto& entry = it->second;
+    if (entry.closed) return;
+    if (entry.granted) used_ -= entry.slots - entry.active;
+    else std::erase(queue_, it->first);
+    entry.closed = true;
+    EraseIfIdle(it);
+  }
+  void Sweep(Clock::time_point now) {
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      auto entry = it++;
+      if (!entry->second.closed && entry->second.until <= now) Retire(entry);
+    }
+  }
+
+  const int capacity_;
+  std::mutex mutex_;
+  int used_ = 0;
+  int64_t used_memory_ = 0;
+  Entries entries_;
+  std::deque<Key> queue_;
+};
+
+}  // namespace hardcharger

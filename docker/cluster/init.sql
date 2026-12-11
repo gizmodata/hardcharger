@@ -1,0 +1,4 @@
+-- Every node runs this at startup. Attach the storage the nodes share here, for example:
+--   ATTACH 'ducklake:postgres:host=db dbname=lake' AS lake (DATA_PATH 's3://bucket/lake/');
+--   USE lake;
+-- /lake is a volume every node of this Compose file mounts.

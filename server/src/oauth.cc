@@ -32,7 +32,8 @@ std::string OAuthBrowserSignIn::ExchangeCode(const Callback& callback) const {
                                 {"redirect_uri", options_.redirect_uri},
                                 {"client_id", options_.client_id},
                                 {"client_secret", options_.client_secret},
-                                {"code_verifier", callback.code_verifier}});
+                                {"code_verifier", callback.code_verifier}},
+      {.ca_file = options_.ca_file});
   boost::system::error_code ec;
   json::value body = json::parse(response.body, ec);
   const json::object* object = !ec && body.is_object() ? &body.as_object() : nullptr;

@@ -18,6 +18,7 @@ the token's email.
 """
 
 import base64
+import ssl
 import urllib.parse
 
 import httpx
@@ -25,7 +26,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from conftest import free_port
+from conftest import TIMEOUT_SCALE, free_port
 from mock_idp import MockIdP
 from chargewire_client import Client
 
@@ -120,6 +121,69 @@ def test_successful_oauth_flow(server, idp):
     # Handed out once.
     again = poll(server=server, flow=flow)
     assert again.status_code == 404 and again.json()["code"] == "flow_not_found"
+
+
+def test_a_provider_on_another_port_is_asked_with_that_port_in_host(launcher):
+    # A provider that builds its endpoint URLs from the request's Host header (as one behind
+    # a reverse proxy does) must be told the port it was reached on, or it advertises its
+    # endpoints on port 80 and the browser is sent there.
+    provider = MockIdP(audience=AUDIENCE, client_id=CLIENT_ID, client_secret=CLIENT_SECRET)
+    provider.urls_from_host = True
+    try:
+        netloc = urllib.parse.urlsplit(provider.issuer).netloc
+        assert netloc.startswith("127.0.0.1:") and not netloc.endswith((":80", ":443"))
+        server = launcher.start(args=oauth_args(provider, "--oauth-client-secret", CLIENT_SECRET))
+        http = httpx.Client(base_url=server.base_url, follow_redirects=False, timeout=30)
+        flow = http.post(url=FLOWS, json={}).json()
+        assert flow["authorize_url"].startswith(f"{provider.issuer}/authorize?"), flow
+        callback = urllib.parse.urlsplit(callback_url(flow=flow))
+        page = http.get(url=f"{callback.path}?{callback.query}")
+        assert page.status_code == 200 and "Signed in" in page.text, page.text
+        done = http.post(url=f"{FLOWS}/{flow['flow_id']}", json={"poll_secret": flow["poll_secret"]})
+        assert done.status_code == 200 and done.json()["state"] == "complete", done.text
+        asked = {path for path, _ in provider.hosts}
+        assert {"/.well-known/openid-configuration", "/token"} <= asked, provider.hosts
+        assert {host for _, host in provider.hosts} == {netloc}, provider.hosts
+    finally:
+        provider.stop()
+
+
+def test_a_provider_under_a_private_ca_is_trusted_through_token_issuer_ca_file(launcher, tmp_path):
+    # An identity provider whose certificate a private CA issued (issue #109): discovery, the
+    # JWKS and the token endpoint all verify against token_issuer_ca_file, with verification on.
+    provider = MockIdP(audience=AUDIENCE, client_id=CLIENT_ID, client_secret=CLIENT_SECRET, tls_dir=tmp_path)
+    try:
+        assert provider.issuer.startswith("https://127.0.0.1:")
+        # Without it the provider's certificate doesn't verify, and OAuth can't start.
+        refused = launcher.start(args=oauth_args(provider, "--oauth-client-secret", CLIENT_SECRET), expect_up=False)
+        assert refused.process.wait(timeout=60 * TIMEOUT_SCALE) != 0
+        assert "certificate verify failed" in refused.log(), refused.log()
+        assert provider.hosts == []  # no request got past the handshake
+
+        server = launcher.start(args=oauth_args(provider, "--oauth-client-secret", CLIENT_SECRET,
+                                                "--token-issuer-ca-file", str(provider.ca_file)))
+        http = httpx.Client(base_url=server.base_url, follow_redirects=False, timeout=30)
+        flow = http.post(url=FLOWS, json={}).json()
+        at_idp = httpx.get(url=flow["authorize_url"], follow_redirects=False,
+                           verify=ssl.create_default_context(cafile=str(provider.ca_file)))
+        assert at_idp.status_code == 302, at_idp.text
+        callback = urllib.parse.urlsplit(at_idp.headers["location"])
+        page = http.get(url=f"{callback.path}?{callback.query}")
+        assert page.status_code == 200 and "Signed in" in page.text, page.text
+        done = http.post(url=f"{FLOWS}/{flow['flow_id']}", json={"poll_secret": flow["poll_secret"]})
+        assert done.status_code == 200 and done.json()["state"] == "complete", done.text
+        # A token from the provider, verified with its JWKS (read over HTTPS too).
+        assert exchange(server=server, token=provider.id_token(email="a@gizmodata.com")).status_code == 200
+        asked = {path for path, _ in provider.hosts}
+        assert {"/.well-known/openid-configuration", "/jwks", "/token"} <= asked, provider.hosts
+    finally:
+        provider.stop()
+
+
+def test_token_issuer_ca_file_must_name_a_file(launcher, tmp_path):
+    running = launcher.start(args=["--token-issuer-ca-file", str(tmp_path / "missing.pem")], expect_up=False)
+    assert running.process.wait(timeout=60 * TIMEOUT_SCALE) != 0
+    assert "token_issuer_ca_file: no such file" in running.log(), running.log()
 
 
 def test_flow_document(server):
