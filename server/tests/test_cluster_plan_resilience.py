@@ -300,14 +300,31 @@ def test_a_gather_losing_a_worker_uses_only_the_recovery_it_reserved(launcher, t
         log = nodes[0].running.log_records()[offset:]
         reduced = any(r.get("message") == "admitted without local replacement slots" for r in log)
         assert reduced == bool(retries)
-        if retries:
-            assert lost_logs(node=nodes[0])
-            assert last_run_nodes(doc=doc) == ["node-a", "node-b"]
-        else:
-            assert not lost_logs(node=nodes[0])
-            assert any(r.get("message") == "fragment retried on another node" and r.get("lost") == "node-c" for r in log)
+        assert bool(lost_logs(node=nodes[0])) == bool(retries)
+        assert_gather_recovered(coordinator=nodes[0], doc=doc, stage=stage, since=offset)
     finally:
         close_all(sessions=[client])
+
+
+def assert_gather_recovered(coordinator, doc, stage, since=0):
+    """Check the actual recovery of node-c's held share, however far the reader had got."""
+    replans = lost_logs(node=coordinator)
+    if replans:
+        record = replans[-1]
+        assert record["lost"] == "node-c" and record["attempt"] == "1", record
+        assert last_run_nodes(doc=doc) == ["node-a", "node-b"], doc["distribution"]
+        return
+
+    # The worker pauses before its third read. Its first batches can still be
+    # buffered when it dies, so the coordinator may lose the stream while
+    # opening it or while reading rows. Both routes log the same replacement.
+    retried = [f for f in doc["distribution"]["fragments"] if f["node"] == "node-c"
+               and f["stage"].rsplit(sep="-", maxsplit=1)[-1] == stage]
+    assert len(retried) == 1 and retried[0]["state"] == "succeeded", retried
+    replacement = retried[0].get("retried_on")
+    assert replacement in ("node-a", "node-b"), "node-c's held share was never retried"
+    assert any(r.get("message") == "fragment retried on another node" and r.get("lost") == "node-c"
+               and r.get("on") == replacement for r in coordinator.running.log_records()[since:]), retried
 
 
 @pytest.mark.test_hooks
@@ -321,19 +338,11 @@ def test_a_worker_killed_mid_statement_is_replaced_and_the_answer_is_right(three
     client.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1")
     rows, doc = run_query(session=client, sql=sql)
     assert fragment_nodes(doc) == ["node-a", "node-b", "node-c"], doc["distribution"]
-    rows, doc = run_killing_held(client=client, node=nodes[2], sql=sql, stage=stage_on_worker(document=doc, kind="gather"),
+    stage = stage_on_worker(document=doc, kind="gather")
+    rows, doc = run_killing_held(client=client, node=nodes[2], sql=sql, stage=stage,
                                  mode="stream", hold_file=tmp_path / "hold-stage")
     assert_same_result(expected=expected, actual=rows)
-    # Run again without node-c: the retry's plan has its shares on the two others.
-    # node-c's share was run elsewhere: by the statement's retry (planned again without it) or, when it died
-    # before its second batch, by the stream's own.
-    stream_retries = [r for r in nodes[0].running.log_records()
-                      if r.get("message") == "fragment stream lost in the middle, its share read again" and r.get("lost") == "node-c"]
-    assert lost_logs(nodes[0]) or stream_retries, "node-c died after its share was read: the kill came too late"
-    if lost_logs(nodes[0]):
-        assert last_run_nodes(doc) == ["node-a", "node-b"], doc["distribution"]
-        record = lost_logs(nodes[0])[-1]
-        assert record["lost"] == "node-c" and record["attempt"] == "1", record
+    assert_gather_recovered(coordinator=nodes[0], doc=doc, stage=stage)
 
 
 @pytest.mark.test_hooks
@@ -360,14 +369,11 @@ def test_a_retried_statement_builds_its_runtime_filters_again(three_gathering, t
     rows, doc = run_query(session=client, sql=sql)
     assert_same_result(expected=expected, actual=rows)
     assert fragment_nodes(doc) == ["node-a", "node-b", "node-c"], doc["distribution"]
-    rows, doc = run_killing_held(client=client, node=nodes[2], sql=sql, stage=stage_on_worker(document=doc, kind="gather"),
+    stage = stage_on_worker(document=doc, kind="gather")
+    rows, doc = run_killing_held(client=client, node=nodes[2], sql=sql, stage=stage,
                                  mode="stream", hold_file=tmp_path / "hold-stage")
     assert_same_result(expected=expected, actual=rows)
-    stream_retries = [r for r in nodes[0].running.log_records()
-                      if r.get("message") == "fragment stream lost in the middle, its share read again" and r.get("lost") == "node-c"]
-    assert lost_logs(nodes[0]) or stream_retries, "node-c died after its share was read: the kill came too late"
-    if lost_logs(nodes[0]):
-        assert last_run_nodes(doc) == ["node-a", "node-b"], doc["distribution"]
+    assert_gather_recovered(coordinator=nodes[0], doc=doc, stage=stage)
 
 
 @pytest.mark.test_hooks

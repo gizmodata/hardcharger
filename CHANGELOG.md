@@ -151,6 +151,8 @@ own changelog in `python/CHANGELOG.md`.
   distributed writes. Mid-query access revocation still interrupts work.
 - The browser test records distributed worker counts while it takes a
   screenshot, so a quick second stage no longer goes unobserved.
+- Gather recovery tests verify the replacement worker and the completed
+  fragment even when a connection fails before its first batch arrives.
 - Failed iOS simulator tests retain device diagnostics and report simulator
   service crashes separately from XCTest failures. The original test failure
   still blocks release. [#128](https://github.com/gizmodata/hardcharger/issues/128)
