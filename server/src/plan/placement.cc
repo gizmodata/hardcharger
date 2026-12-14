@@ -2180,6 +2180,7 @@ void Placer::WriteTasks(const PendingPtr& pending, Stage& stage) {
         auto& aggregate = root.Cast<dd::LogicalAggregate>();
         pending->split = SplitAggregate(context_, aggregate, Export(context_, aggregate, replacements));
         sql = pending->split.partial_sql;
+        stage.partial_aggregate = true;
         if (task == 0) stage.what = "partial " + stage.what;
         if (task == 0 && options_.combine_states && pending->output == Output::kGather) {
           // The states' bound types, from the partial half as the tasks will bind it.

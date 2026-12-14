@@ -273,7 +273,8 @@ bool BoundedSelect(duckdb_v2_connection_handle connection, std::string_view sql,
   }
 }
 
-std::map<std::string, int> StagePartsPerNode(const DistributedPlan& plan, const std::string& asking_node) {
+std::map<std::string, int> StagePartsPerNode(const DistributedPlan& plan, const std::string& asking_node,
+                                             bool include_replacements) {
   std::map<std::string, int> parts;
   bool asks = false;
   for (const DistributedStage& stage : plan.stages) {
@@ -295,7 +296,7 @@ std::map<std::string, int> StagePartsPerNode(const DistributedPlan& plan, const 
   // A write can add a gathered stage after placement. Cover that execution
   // shape as well as the original graph's filters, input multiplicity and retries.
   std::map<std::string, int> slots = plan.part_slots;
-  if (plan.local_replacements) {
+  if (include_replacements && plan.local_replacements) {
     for (const auto& [node, extra] : plan.replacement_slots) slots[node] += extra;
   }
   for (const auto& [node, count] : slots) parts[node] = std::max(parts[node], count);

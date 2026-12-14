@@ -134,6 +134,7 @@ struct DistributedPlan {
   // false: a lost node then costs the statement its retry instead of the plan its distribution.
   std::map<std::string, int> replacement_slots;
   bool local_replacements = true;
+  bool merges_partial_aggregate = false;  // the coordinator consumes all shares before returning rows
   bool replaceable_gathers_only = false;  // missing nodes' shares can run in the coordinator's reserved slots
 };
 
@@ -208,7 +209,8 @@ bool BoundedSelect(duckdb_v2_connection_handle connection, std::string_view sql,
 constexpr int kMaxStagePartsPerNode = 64;
 // The parts `plan` holds at once on its busiest node (`node`, when given, names it): every feeding
 // stage's part there, the result's gathered parts, and one for the stage the asking node runs.
-std::map<std::string, int> StagePartsPerNode(const DistributedPlan& plan, const std::string& asking_node);
+std::map<std::string, int> StagePartsPerNode(const DistributedPlan& plan, const std::string& asking_node,
+                                             bool include_replacements = true);
 int StagePartsOnBusiestNode(const DistributedPlan& plan, const std::string& asking_node, std::string* node = nullptr);
 
 }  // namespace hardcharger

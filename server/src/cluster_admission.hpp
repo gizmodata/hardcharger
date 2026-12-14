@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "plan/cost.hpp"
 
@@ -23,6 +24,14 @@ inline constexpr const char* kExchangeAddressPath = "/hardcharger/cluster/v1/adm
 inline constexpr const char* kStageSpecPath = "/hardcharger/cluster/v1/admission/spec/";
 inline constexpr const char* kDirectClusterSession = "hardcharger_direct_cluster_session";
 inline constexpr const char* kAdmissionClaim = "hardcharger_admission";
+
+// Only the coordinator may trade its local recovery slots for a whole-statement
+// retry. Once a peer has failed to answer, those slots are already needed.
+struct GatherRecovery {
+  int required_slots = 0;  // zero keeps the full reservation
+  bool reserved = true;
+  std::vector<std::string> unavailable;
+};
 
 class ClusterPartBudget {
  public:
@@ -45,7 +54,8 @@ class ClusterPartBudget {
 
   // 200 granted, 202 queued, 409 expired or inconsistent, 422 could never fit.
   int Update(const Key& key, std::string_view action, int slots, Clock::time_point now = Clock::now(),
-             int64_t memory_capacity = std::numeric_limits<int64_t>::max(), bool coordinator = false) {
+             int64_t memory_capacity = std::numeric_limits<int64_t>::max(), bool coordinator = false,
+             GatherRecovery* recovery = nullptr) {
     std::lock_guard lock(mutex_);
     Sweep(now);
     auto it = entries_.find(key);
@@ -60,22 +70,35 @@ class ClusterPartBudget {
     }
     if (action != "acquire" || slots < 1 || slots > capacity_) return 422;
     if (it == entries_.end()) {
-      it = entries_.emplace(key, Entry{slots, int64_t{slots} + coordinator, now + lease}).first;
+      it = entries_.emplace(key, Entry{slots, slots, int64_t{slots} + coordinator, now + lease}).first;
       try { queue_.push_back(key); }
       catch (...) { entries_.erase(it); throw; }
     }
     auto& entry = it->second;
-    if (entry.closed || slots != entry.slots) return 409;
+    if (entry.closed || slots != entry.requested) return 409;
     entry.until = now + lease;
     // A wide plan that physically fits can use the engine on its own. Changing
     // memory_limit/threads affects new grants only, including one waiting at the head.
-    const bool memory_fits = used_memory_ == 0 || entry.memory <= memory_capacity - used_memory_;
-    if (!entry.granted && queue_.front() == key && capacity_ - used_ >= slots && memory_fits) {
-      used_ += slots;
+    if (!entry.granted && queue_.front() == key) {
+      const auto fits = [&](int count, int64_t memory) {
+        return count <= capacity_ - used_ && memory <= memory_capacity - used_memory_;
+      };
+      // Test both sizes under the same lock, at the same FIFO position. Never
+      // count a missing peer as optional or lend a caller an uncharged pin.
+      if (!fits(slots, entry.memory) && coordinator && recovery && recovery->unavailable.empty() &&
+          recovery->required_slots > 0 && recovery->required_slots < slots &&
+          fits(recovery->required_slots, int64_t{recovery->required_slots} + 1)) {
+        entry.slots = recovery->required_slots;
+        entry.memory = int64_t{entry.slots} + 1;
+      }
+      if (capacity_ - used_ < entry.slots || (used_memory_ && entry.memory > memory_capacity - used_memory_))
+        return 202;
+      used_ += entry.slots;
       used_memory_ += entry.memory;
       queue_.pop_front();
       entry.granted = true;
     }
+    if (entry.granted && recovery) recovery->reserved = entry.slots == entry.requested;
     return entry.granted ? 200 : 202;
   }
 
@@ -111,6 +134,7 @@ class ClusterPartBudget {
 
  private:
   struct Entry {
+    int requested;
     int slots;
     int64_t memory;
     Clock::time_point until;

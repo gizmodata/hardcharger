@@ -113,6 +113,7 @@ struct Stage {
   // filter of its rows' join keys (column f, PlacementOptions::RuntimeFilters::build_sql). It is
   // read only by the probes of later stages (`filters`), never as rows by `inputs`.
   bool filter = false;
+  bool partial_aggregate = false;  // sends states to a final aggregation
   // A hash exchange's stage whose sink also builds a runtime filter of the keys it sends (its key
   // columns, hashed as they are partitioned), of this many bytes (0: none): the probes of later
   // stages that list it in `filters` read that filter, merged over its tasks once they have all

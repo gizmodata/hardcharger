@@ -196,6 +196,82 @@ def memory(watcher):
 
 
 @pytest.mark.test_hooks
+def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path):
+    """Seven memory units fit the first gather (four) and the second (two
+    live, two optional) only if the second can give up its recovery slots."""
+    assert_test_hooks()
+    hold = tmp_path / "hold-stage"
+    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(hold), "HARDCHARGER_MEMORY_LIMIT": "2GiB"})
+    slow, fast = [nodes[0].running.admin() for _ in range(2)]
+    try:
+        files = files_of(tmp_path=tmp_path, rows=250_000)
+        scan = gathered(files=files)
+        small = f"SELECT sum(i) AS total FROM read_parquet('{files}')"
+        expected_scan = one_node(client=slow, sql=scan)
+        expected_small = one_node(client=fast, sql=small)
+        for client in (slow, fast):
+            client.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1; "
+                               "SET hardcharger.bypass_queue=false")
+        _, plan = run_query(session=slow, sql=scan)
+        stage = stage_on_worker(document=plan, kind="gather")
+        # The first gather streams many batches. The second sends one per
+        # node, so it never reaches the hook on the third read.
+        hold.write_text(data=f"node-c:{stage}:stream")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(run_query, session=slow, sql=scan)
+            try:
+                assert eventually(check=lambda: worker_reached(node=nodes[2], stage=stage), timeout=60)
+                second = pool.submit(run_query, session=fast, sql=small)
+                answer, doc = second.result(timeout=30 * TIMEOUT_SCALE)
+                assert not first.done()
+                assert fragment_nodes(doc=doc) == ["node-a", "node-b", "node-c"]
+                assert_same_result(expected=expected_small, actual=answer)
+                grants = [r for r in nodes[0].running.log_records()
+                          if r.get("message") == "admitted without local replacement slots"]
+                assert [(r["requested"], r["granted"]) for r in grants] == [("3", "1")], grants
+            finally:
+                hold.unlink(missing_ok=True)
+            answer, doc = first.result(timeout=60 * TIMEOUT_SCALE)
+            assert fragment_nodes(doc=doc) == ["node-a", "node-b", "node-c"]
+            assert_same_result(expected=expected_scan, actual=answer)
+    finally:
+        close_all(sessions=[slow, fast])
+
+
+@pytest.mark.test_hooks
+@pytest.mark.parametrize(argnames="retries", argvalues=[0, 1])
+def test_a_gather_losing_a_worker_uses_only_the_recovery_it_reserved(launcher, tmp_path, retries):
+    """Three memory units suffice for a live gather, four include replacements.
+    With no retries left the gather must keep the full grant and run alone."""
+    assert_test_hooks()
+    hold = tmp_path / "hold-stage"
+    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(hold)})
+    client = nodes[0].running.admin()
+    try:
+        files = files_of(tmp_path=tmp_path, rows=50_000)
+        sql = f"SELECT sum(i) AS total FROM read_parquet('{files}')"
+        expected = one_node(client=client, sql=sql)
+        client.execute(sql="SET memory_limit='768MiB'; SET hardcharger.distribution='force'; "
+                           f"SET hardcharger.race_delay_ms=-1; SET hardcharger.stage_retries={retries}")
+        _, plan = run_query(session=client, sql=sql)
+        stage = stage_on_worker(document=plan, kind="gather")
+        offset = len(nodes[0].running.log_records())
+        answer, doc = run_killing_held(client=client, node=nodes[2], sql=sql, stage=stage, mode="hold", hold_file=hold)
+        assert_same_result(expected=expected, actual=answer)
+        log = nodes[0].running.log_records()[offset:]
+        reduced = any(r.get("message") == "admitted without local replacement slots" for r in log)
+        assert reduced == bool(retries)
+        if retries:
+            assert lost_logs(node=nodes[0])
+            assert last_run_nodes(doc=doc) == ["node-a", "node-b"]
+        else:
+            assert not lost_logs(node=nodes[0])
+            assert any(r.get("message") == "fragment retried on another node" and r.get("lost") == "node-c" for r in log)
+    finally:
+        close_all(sessions=[client])
+
+
+@pytest.mark.test_hooks
 def test_a_worker_killed_mid_statement_is_replaced_and_the_answer_is_right(three, tmp_path):
     """A worker dies while it is streaming its share of a gather stage."""
     assert_test_hooks()

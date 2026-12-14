@@ -831,6 +831,57 @@ TEST(ClusterPartBudget, MemoryAdmissionQueuesWithSpareThreadsAndPreservesRunning
 
 // ---- Stage parts a plan holds at once on a node (the planner's cap, kMaxStagePartsPerNode) ----
 
+TEST(ClusterPartBudget, OnlyTheHeadMayGiveUpOptionalRecoverySlots) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(64);
+  const Budget::Key first{"a", "one"}, next{"a", "two"}, follower{"b", "three"};
+  const auto now = Budget::Clock::now();
+  hardcharger::GatherRecovery recovery;
+  recovery.required_slots = 1;
+  ASSERT_EQ(budget.Update(first, "acquire", 3, now, 7, true, &recovery), 200);
+  ASSERT_TRUE(recovery.reserved);
+  // Four units remain in use. A full request needs four, a reduced one two.
+  EXPECT_EQ(budget.Update(next, "acquire", 3, now, 5, true, &recovery), 202);
+  EXPECT_EQ(budget.Update(follower, "acquire", 1, now, 7), 202);
+  EXPECT_FALSE(budget.Pin(next, now));
+  ASSERT_EQ(budget.Update(next, "acquire", 3, now, 7, true, &recovery), 200);
+  EXPECT_FALSE(recovery.reserved);
+  EXPECT_EQ(budget.Update(next, "acquire", 3, now, 7, true, &recovery), 200);
+  EXPECT_FALSE(recovery.reserved);
+  auto worker = budget.Pin(next, now);
+  auto reducer = budget.Pin(next, now, true);
+  ASSERT_TRUE(worker && reducer);
+  EXPECT_FALSE(budget.Pin(next, now));
+  EXPECT_EQ(budget.Update(follower, "acquire", 1, now, 7), 200);
+  EXPECT_EQ(budget.Update(next, "release", 0, now), 200);
+  const Budget::Key last{"b", "last"};
+  EXPECT_EQ(budget.Update(last, "acquire", 2, now, 7), 202);
+  worker.reset();
+  EXPECT_EQ(budget.Update(last, "acquire", 2, now, 7), 202);
+  reducer.reset();
+  EXPECT_EQ(budget.Update(last, "acquire", 2, now, 7), 200);
+}
+
+TEST(ClusterPartBudget, KeepsRequiredRecoveryAndBoundsOversizedRequests) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(64);
+  const Budget::Key first{"a", "one"}, next{"a", "two"};
+  const auto now = Budget::Clock::now();
+  hardcharger::GatherRecovery recovery;
+  recovery.required_slots = 1;
+  ASSERT_EQ(budget.Update(first, "acquire", 32, now, 8, true, &recovery), 200);
+  EXPECT_FALSE(recovery.reserved);
+  hardcharger::GatherRecovery required;
+  EXPECT_EQ(budget.Update(next, "acquire", 32, now, 8, true, &required), 202);
+  required.required_slots = 1;
+  required.unavailable.push_back("c");
+  EXPECT_EQ(budget.Update(next, "acquire", 32, now, 8, true, &required), 202);
+  EXPECT_TRUE(required.reserved);
+  EXPECT_EQ(budget.Update(first, "release", 0, now), 200);
+  EXPECT_EQ(budget.Update(next, "acquire", 32, now, 8, true, &required), 200);
+  EXPECT_TRUE(required.reserved);
+}
+
 TEST(StageParts, CountsFeedsGathersAndTheAskingNodesStagePerNode) {
   hardcharger::DistributedPlan plan;
   plan.nodes = {"a", "b", "c"};

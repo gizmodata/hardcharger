@@ -2038,6 +2038,9 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
     }
   }
   out.replaceable_gathers_only = true;
+  out.merges_partial_aggregate = stages.stages.size() == 2 && stages.stages.front().partial_aggregate &&
+                                 stages.stages.front().output == plan::Output::kGather &&
+                                 !stages.stages.back().on_workers;
   for (const auto& stage : stages.stages) {
     int sessions = 0;
     if (moves(stage) || (stage.on_workers && stage.filter)) sessions = 1;

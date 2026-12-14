@@ -273,7 +273,7 @@ class ClusterRegistry {
   int AdmissionRequest(const std::string& owner, std::string_view path);
   // A fresh attempt's grants, released when the last owner goes away.
   std::shared_ptr<void> Admit(const std::string& attempt, const std::map<std::string, int>& parts, std::stop_token stop,
-                              std::vector<std::string>* replace = nullptr);
+                              GatherRecovery* recovery = nullptr);
   std::optional<std::string> ExchangeAddress(const std::string& node, const std::string& url);
   std::string StageSpec(const std::string& coordinator, const std::string& hash, uint64_t max_bytes);
   std::shared_ptr<void> PinAuxiliarySlot();
@@ -449,7 +449,8 @@ class ClusterRegistry {
   // Legacy/unplanned forwarded sessions (including a race's local coordinator). Keep
   // their threads disjoint from the placed budget and leave control/cleanup headroom.
   std::atomic<int> forwarded_{0};
-  int UpdatePartBudget(const ClusterPartBudget::Key& key, std::string_view action, int slots);
+  int UpdatePartBudget(const ClusterPartBudget::Key& key, std::string_view action, int slots,
+                       GatherRecovery* recovery = nullptr);
   HttpResponse PeerControl(const std::string& node, const std::string& url, const std::string& path,
                            uint64_t max_response_bytes = 0);
   Runtime& runtime_;

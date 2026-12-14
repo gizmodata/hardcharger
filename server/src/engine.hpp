@@ -385,8 +385,8 @@ class Session : public chargewire_duckdb::DuckDBSession {
   chargewire::StatementOutcome ExplainDistributed(const std::string& sql);
   // Runs the plan's stages here, in order, keeping each one's rows under its id
   // (runtime.stages) for the merge and the fragments after it.
-  void AdmitPlaced(const DistributedPlan& plan, bool replace_missing = false);
-  void RunStages(const DistributedPlan& plan, bool replace_missing = false);
+  void AdmitPlaced(const DistributedPlan& plan, bool replace_missing = false, bool can_retry = false);
+  void RunStages(const DistributedPlan& plan, bool replace_missing = false, bool can_retry = false);
   std::pair<std::string, std::string> RunFeedingStage(const DistributedStage& stage, const InternalStatement& query,
                                                       const std::string& token, Execution& execution);
   // A feed stage's end, as the stages that wait for it see it.

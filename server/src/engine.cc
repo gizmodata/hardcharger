@@ -3143,7 +3143,7 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
       // The plan's own stages first (its runtime filters): a node lost under one of them
       // costs a retry like any other, and a plan made again has stages of its own, under
       // ids of its own, that nothing has run yet.
-      RunStages(plan, plan.replaceable_gathers_only && plan.local_replacements);
+      RunStages(plan, plan.replaceable_gathers_only && plan.local_replacements, attempt < retries);
       const auto bound = BindInternal(plan.merge_sql);
       NoteInternalSql("merge", bound);
       auto outcome = DuckDBSession::Execute(bound.sql, bound.parameters);
@@ -3403,7 +3403,7 @@ std::optional<chargewire::StatementOutcome> Session::RunPassThrough(const Distri
   return outcome;
 }
 
-void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing) {
+void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, bool can_retry) {
   if (!runtime_.cluster) throw Error(ErrorCode::kInternalError, "placed statement requires a cluster");
   if (const auto* grant = principal_.claims.if_contains(kAdmissionClaim); grant && grant->is_object()) {
     throw Error(ErrorCode::kExecutionError, "a reserved worker session cannot coordinate a nested plan");
@@ -3418,23 +3418,36 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing) {
     if (count > kMaxStagePartsPerNode) throw Error(ErrorCode::kExecutionError, "placed statement exceeds the part limit on node " + node);
   }
   auto id = RandomUuid();
-  std::vector<std::string> unavailable;
+  GatherRecovery recovery;
+  // A final aggregate consumes the gather before returning any rows. A streaming
+  // result may already have reached the client when a peer fails, so keep its slots.
+  if (replace_missing && can_retry && plan.merges_partial_aggregate && !plan.replacement_slots.empty()) {
+    const auto& self = runtime_.cluster->options().node_name;
+    recovery.required_slots = std::max(1, StagePartsPerNode(plan, self, false)[self]);
+  }
   std::shared_ptr<void> grants;
   try {
-    grants = runtime_.cluster->Admit(id, parts, owner->fragment_cancellation.get_token(), replace_missing ? &unavailable : nullptr);
+    grants = runtime_.cluster->Admit(id, parts, owner->fragment_cancellation.get_token(),
+                                     replace_missing ? &recovery : nullptr);
   } catch (const AdmissionUnsupported& e) {
     if (DistributionMode() != 1) throw Error(ErrorCode::kExecutionError, e.what());
     throw;
   }
   json::object claim{{"node", runtime_.cluster->options().node_name}, {"id", std::move(id)}};
-  if (!unavailable.empty()) claim["unavailable"] = json::value_from(unavailable);
+  if (!recovery.unavailable.empty()) claim["unavailable"] = json::value_from(recovery.unavailable);
+  if (!recovery.reserved) {
+    Log(LogLevel::kInfo, "admitted without local replacement slots",
+        {{"session_id", id_},
+         {"requested", std::to_string(local)},
+         {"granted", std::to_string(recovery.required_slots)}});
+  }
   // No slots were held here for lost shares: a gather must not run them on this node.
-  if (!plan.local_replacements) claim["replacements"] = false;
+  if (!plan.local_replacements || !recovery.reserved) claim["replacements"] = false;
   owner->Reserve(std::move(claim), std::move(grants));
 }
 
-void Session::RunStages(const DistributedPlan& plan, bool replace_missing) {
-  AdmitPlaced(plan, replace_missing);  // includes plans with only a gathered result and no feeding stage
+void Session::RunStages(const DistributedPlan& plan, bool replace_missing, bool can_retry) {
+  AdmitPlaced(plan, replace_missing, can_retry);  // includes plans with only a gathered result and no feeding stage
   if (plan.stages.empty()) return;
   // The planner emits dependencies before consumers. Start each exchange at its place
   // in that order; materialized stages after it can then consume its streaming shares.
