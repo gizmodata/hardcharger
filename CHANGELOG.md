@@ -38,6 +38,9 @@ own changelog in `python/CHANGELOG.md`.
 - The interactive client and SQL Monitor identify which side won an automatic
   race. A worker wait on the cluster side leaves the statement running while
   the local query makes progress.
+- A [fragment progress benchmark](server/tests/bench_fragment_progress.py)
+  measures coordinator CPU while workers report unchanged progress and
+  verifies the next worker completion and cancellation. [#134](https://github.com/gizmodata/hardcharger/issues/134)
 
 - **Apache Ranger can decide data access (opt-in).** With `rbac_ranger_url` and
   `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies
