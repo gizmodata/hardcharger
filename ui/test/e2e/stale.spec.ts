@@ -48,12 +48,9 @@ test("a lazily loaded page that is gone: reloads with backoff, then a 'new versi
   // module that failed to load as failed for its URL, as it would in Safari). Reload brings
   // the page back.
   await page.unroute(missing);
-  await page.route(`${harness.url}/ui/`, async (route) => {
-    const response = await route.fetch();
-    const body = (await response.text()).replace(/(\/ui\/assets\/index-[\w-]+\.js)/, "$1?build=2");
-    await route.fulfill({ response, body });
-  });
-  await page.route(/\/ui\/assets\/index-[\w-]+\.js\?build=2$/, async (route) => {
+  // Keep a single URL for the entry module. Lazy chunks import it too, and loading
+  // the entry twice would create a second React instance in the same document.
+  await page.route(/\/ui\/assets\/index-[\w-]+\.js$/, async (route) => {
     const response = await route.fetch();
     const body = (await response.text()).replaceAll(/(QueryPage-[\w-]+\.js)/g, "$1?build=2");
     await route.fulfill({ response, body });

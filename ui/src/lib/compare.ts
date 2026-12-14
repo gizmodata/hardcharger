@@ -1,7 +1,7 @@
 // Sorting the results grid: a comparator per Arrow type, on the values Vector.get returns (see
 // format.ts). The grid puts NULLs last in both directions itself; these never see one.
 
-import { type DataType, type Dictionary, Type } from "apache-arrow";
+import { DataType, Type } from "apache-arrow";
 
 export type Compare = (a: unknown, b: unknown) => number;
 
@@ -46,6 +46,7 @@ function interval(a: unknown, b: unknown): number {
  * natural order here (lists, structs, maps): those sort by what the grid shows.
  */
 export function comparatorFor(type: DataType, text: (v: unknown) => string | null): Compare {
+  if (DataType.isDictionary(type)) return comparatorFor(type.dictionary as DataType, text);
   switch (type.typeId) {
     case Type.Int:
     case Type.Float:
@@ -67,8 +68,6 @@ export function comparatorFor(type: DataType, text: (v: unknown) => string | nul
       return bytes;
     case Type.Interval:
       return interval;
-    case Type.Dictionary:
-      return comparatorFor((type as Dictionary).dictionary as DataType, text);
     default:
       return (a, b) => ordered(text(a) ?? "", text(b) ?? "");
   }
