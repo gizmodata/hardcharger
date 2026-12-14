@@ -326,3 +326,29 @@ def test_a_wide_side_is_bounded_by_the_columns_it_reads(module_launcher):
         assert h.check_query(session, QUERIES["selective_dimension"])["status"] == "pass"
     finally:
         cluster.stop()
+
+
+def test_parquet_columns_share_metadata_but_keep_their_own_estimates(tpch, tmp_path):
+    _, session = tpch
+    sql = f"""SELECT region, status, count(*) FROM read_parquet('{tmp_path}/*.parquet')
+              GROUP BY region, status ORDER BY region, status"""
+    session.execute(sql="SET hardcharger.ndv_estimates = true")
+    session.execute(sql="SET hardcharger.ndv_background = false")
+    try:
+        for distinct, rows in ((7, 1000), (11, 2000)):
+            # Same paths, different sizes. A new statement must recheck the files.
+            session.execute(sql="SET hardcharger.distribution = 'off'")
+            for part in range(4):
+                session.execute(sql=f"""COPY (SELECT i % {distinct} AS region, i % 3 AS status
+                                         FROM range({rows}) t(i)) TO '{tmp_path / f'{part}.parquet'}'""")
+            session.execute(sql="SET hardcharger.distribution = 'force'")
+            plan = h.explain(session=session, sql=sql)
+            placement = plan["placement"]
+            assert f"region ({distinct}, exact)" in placement, placement
+            assert "status (3, exact)" in placement, placement
+            case = h.check_query(session=session, sql=sql)
+            assert case["status"] == "pass" and case["rows"] == 3 * distinct, case
+    finally:
+        session.execute(sql="SET hardcharger.ndv_estimates = false")
+        session.execute(sql="RESET hardcharger.ndv_background")
+        session.execute(sql="SET hardcharger.distribution = 'auto'")

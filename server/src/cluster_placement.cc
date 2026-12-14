@@ -505,14 +505,23 @@ struct Identity {
 // A Parquet source's files as the caller sees them (read_blob and parquet_file_metadata, under
 // the caller's own file access: READ FILESYSTEM or their file grants): each file's identity is
 // its path, size and modification time, so a rewritten file is a new one.
-std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerContext& context, const NdvRequest& request, double* total_rows,
-                                                              std::string* why) {
+using FileListings = std::map<std::string, std::string>;
+
+std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerContext& context, const NdvRequest& request,
+                                                              FileListings& listings, double* total_rows, std::string* why) {
   std::string paths;
   for (const auto& file : request.files) paths += (paths.empty() ? "" : ", ") + Literal(file.path);
-  const std::string listing = chargewire_duckdb::QueryText(
-      context.connection,
-      "SELECT coalesce(string_agg(concat_ws(chr(1), b.filename, b.size::VARCHAR, epoch_us(b.last_modified)::VARCHAR, m.num_rows::VARCHAR), chr(2)), '') "
-      "|| chr(3) || count(*) FROM read_blob([" + paths + "]) b JOIN parquet_file_metadata([" + paths + "]) m ON m.file_name = b.filename");
+  // All columns of the same file list need the same metadata. Keep the column
+  // and hashing mode in each sketch's own identity below.
+  auto found = listings.find(paths);
+  if (found == listings.end()) {
+    auto result = chargewire_duckdb::QueryText(
+        context.connection,
+        "SELECT coalesce(string_agg(concat_ws(chr(1), b.filename, b.size::VARCHAR, epoch_us(b.last_modified)::VARCHAR, m.num_rows::VARCHAR), chr(2)), '') "
+        "|| chr(3) || count(*) FROM read_blob([" + paths + "]) b JOIN parquet_file_metadata([" + paths + "]) m ON m.file_name = b.filename");
+    found = listings.emplace(std::move(paths), std::move(result)).first;
+  }
+  const auto& listing = found->second;
   const auto end = listing.rfind('\3');
   if (end == std::string::npos || listing.substr(end + 1) != std::to_string(request.files.size())) {
     *why = "its files could not be listed with their sizes and times";
@@ -557,11 +566,11 @@ std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerConte
 }
 
 std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientContext& client, const NdvRequest& request,
-                                  const std::string& snapshot, const std::string& tag_suffix, std::string* why) {
+                                  const std::string& snapshot, const std::string& tag_suffix, FileListings& listings, std::string* why) {
   std::map<std::string, Identity> identity;
   double total_rows = 0;
   if (request.lake.empty()) {
-    auto listed = FileIdentities(context, request, &total_rows, why);
+    auto listed = FileIdentities(context, request, listings, &total_rows, why);
     if (!listed) return std::nullopt;
     identity = std::move(*listed);
   } else {
@@ -1243,6 +1252,9 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
   };
   // Distinct-count sketches asked for between passes, like the bounds: answers by request id.
   std::map<std::string, std::optional<NdvAnswer>> ndv_answers;
+  // One plan and caller only. Check file access, sizes and timestamps afresh
+  // for every subsequent plan, including in the same session.
+  FileListings file_listings;
   std::vector<NdvRequest> ndv_wanted;
   // What the sketches say, worked out once for the statement: every pass (and each way a CTE is
   // planned) asks the same of them, and each answer unions a table's files' sketches. By the
@@ -1741,7 +1753,8 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
       if ((!request.lake.empty() && snapshot == snapshots.end()) || ndv_answers.count(request.id)) continue;
       std::string why;
       try {
-        ndv_answers[request.id] = FetchNdv(context, client, request, request.lake.empty() ? "" : snapshot->second, tag_suffix, &why);
+        ndv_answers[request.id] =
+            FetchNdv(context, client, request, request.lake.empty() ? "" : snapshot->second, tag_suffix, file_listings, &why);
       } catch (const std::exception& e) {
         // A sketch that cannot be had leaves DuckDB's estimate in place; the statement goes on.
         ndv_answers[request.id] = std::nullopt;
