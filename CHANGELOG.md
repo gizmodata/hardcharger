@@ -19,7 +19,8 @@ own changelog in `python/CHANGELOG.md`.
   built-in DuckDB settings such as `threads` at startup. It also accepts
   `HARDCHARGER_DUCKDB_<SETTING>` and repeated `--duckdb setting=value` flags.
   Desktop and Helm expose the same settings. A local cluster divides the thread
-  and memory budgets among its nodes.
+  and memory budgets among its nodes. Startup settings exclude HTTP proxy URLs
+  and credentials to keep them out of public configuration and logs.
   [#113](https://github.com/gizmodata/hardcharger/issues/113)
 - The [Kubernetes quickstart](docs/kubernetes-in-five-minutes.md) installs
   PostgreSQL and MinIO with the Helm chart and opens a shared DuckLake on

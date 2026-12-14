@@ -94,6 +94,9 @@ std::string DuckSettingName(std::string name) {
       "autoinstall_known_extensions", "autoload_known_extensions", "extension_directory", "extension_directories",
       "extension_repository_directory", "allow_persistent_secrets",
       "secret_directory", "default_secret_storage", "username", "password", "redact_http_logs",
+      // Proxy URLs can include userinfo. Neither the URL nor its separate
+      // credentials belong in Desktop's public list or the startup log.
+      "http_proxy", "http_proxy_username", "http_proxy_password",
       "log_query_path", "logging_sink", "logging_storage", "enable_logging", "enable_progress_bar", "enable_progress_bar_print",
       "enable_legacy_parser", "custom_profiling_settings", "enable_http_logging", "http_logging_output"};
   if (reserved.contains(name) || name.starts_with("debug_")) {

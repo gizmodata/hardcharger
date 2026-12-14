@@ -940,6 +940,8 @@ An unknown setting, a value DuckDB rejects, or an attempt to override a server-m
 setting stops startup. Use `read_only`, `storage_version`, `max_sql_nesting` and
 `capture_query_profile` for the corresponding server controls. The `duckdb` section
 cannot change extension trust, access controls, credentials or parser protections.
+It rejects `http_proxy`, `http_proxy_username` and `http_proxy_password` because
+proxy URLs and credentials could appear in startup logs.
 For settings provided by an extension, load it and configure it in init SQL.
 
 The ready log records effective startup values. An unrestricted administrator can

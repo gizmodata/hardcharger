@@ -43,21 +43,36 @@ def test_desktop_list_and_init_sql(launcher, tmp_path):
     config.write_text(data=json.dumps(obj={"duckdb": ["threads=2", "preserve_insertion_order=false"]}), encoding="utf-8")
     server = launcher.start(args=["--config", str(config), "--init-sql-commands", "SET GLOBAL threads=3"])
     assert server.admin().scalar(sql="SELECT value FROM hardcharger_settings() WHERE name='hardcharger.duckdb.threads'") == "3"
-    schema = json.loads(s=subprocess.run(args=[str(BINARY), "--print-options-json"], check=True,
+    schema = json.loads(s=subprocess.run(args=[str(object=BINARY), "--print-options-json"], check=True,
                                          capture_output=True, text=True, timeout=30).stdout)
     option = next(o for o in schema["options"] if o["name"] == "duckdb")
     assert option["repeatable"] and option["type"] == "list" and option["yaml_mapping"]
     assert option["env_prefix"] == "HARDCHARGER_DUCKDB_"
     assert {"threads", "worker_threads", "memory_limit"} <= set(option["setting_names"])
     assert not {"user", "password", "profile_output", "allow_unsigned_extensions"}.intersection(option["setting_names"])
+    assert not {"http_proxy", "http_proxy_username", "http_proxy_password"}.intersection(option["setting_names"])
 
 
 def refused(*, args, message, env=None):
-    result = subprocess.run(args=[str(BINARY), *args], capture_output=True, text=True, timeout=15,
+    result = subprocess.run(args=[str(object=BINARY), *args], capture_output=True, text=True, timeout=15,
                             env={**clean_environment(), **(env or {})})
+    if "private-canary" in result.stderr + result.stdout:
+        pytest.fail(reason="Startup diagnostic exposed a rejected setting value", pytrace=False)
     assert result.returncode == 2
     assert result.stderr.splitlines()[0] == "hardcharger-server: " + message
-    assert "private-canary" not in result.stderr + result.stdout
+
+
+@pytest.mark.parametrize(argnames="setting", argvalues=["http_proxy", "http_proxy_username", "http_proxy_password"])
+def test_proxy_settings_never_reach_public_startup_values(setting, tmp_path):
+    message = f"duckdb.{setting} is managed by Hardcharger and cannot be configured here"
+    value = "http://test:private-canary@localhost" if setting == "http_proxy" else "private-canary"
+    refused(args=["--duckdb", f"{setting}={value}"], message=message)
+    refused(args=[], env={"HARDCHARGER_DUCKDB_" + setting.upper(): value}, message=message)
+    config = tmp_path / "server.yaml"
+    # The YAML mapping and Desktop's list both pass through the same policy.
+    for settings in ({setting.upper(): value}, [f"{setting}={value}"]):
+        config.write_text(data=json.dumps(obj={"duckdb": settings}), encoding="utf-8")
+        refused(args=["--config", str(object=config)], message=message)
 
 
 @pytest.mark.parametrize(argnames="setting", argvalues="""
