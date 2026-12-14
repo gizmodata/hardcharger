@@ -138,6 +138,8 @@ own changelog in `python/CHANGELOG.md`.
 - Cluster tests reserve the port used to re-enable a saved configuration
   and wait for every replica to load the setup policies before testing
   distributed writes. Mid-query access revocation still interrupts work.
+- The browser test records distributed worker counts while it takes a
+  screenshot, so a quick second stage no longer goes unobserved.
 - Failed iOS simulator tests retain device diagnostics and report simulator
   service crashes separately from XCTest failures. The original test failure
   still blocks release. [#128](https://github.com/gizmodata/hardcharger/issues/128)

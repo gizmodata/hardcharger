@@ -87,26 +87,28 @@ test("a plan-based distributed query shows its progress and every stage and node
     await runSql(page, `${heavy(1)} UNION ALL ${heavy(2)} -- plan_progress_probe`);
     const progress = activeTab(page).getByTestId("query-progress");
     await expect(progress).toBeVisible();
-    // Progress moves: record what the panel says until the result arrives.
-    const said: string[] = [];
-    let captured = false;
-    await expect
-      .poll(
-        async () => {
-          if (!(await progress.isVisible())) return "done";
-          const text = (await progress.textContent({ timeout: 1000 }).catch(() => "")) ?? "";
-          const counted = /(\d+) of (\d+) worker tasks complete/.exec(text);
-          if (counted && !said.includes(counted[0])) said.push(counted[0]);
-          if (!captured && counted && Number(counted[1]) < Number(counted[2])) {
-            captured = true;
-            await progress.getByText("Worker progress", { exact: true }).click({ timeout: 1000 });
-            await page.screenshot({ path: shot("progress-3-node.png", testInfo.outputPath("progress-3-node.png")) });
-          }
-          return "running";
-        },
-        { timeout: 120_000, intervals: [100] },
-      )
-      .toBe("done");
+    // The screenshot can outlast the second stage. Keep recording the displayed counts
+    // in the browser while Playwright opens the panel and captures the first progress.
+    const recording = await progress.evaluateHandle((panel) => {
+      const counts = new Set<string>();
+      const record = () => {
+        const count = panel.textContent?.match(/\d+ of \d+ worker tasks complete/);
+        if (count) counts.add(count[0]);
+      };
+      const observer = new MutationObserver(record);
+      observer.observe(panel, { childList: true, characterData: true, subtree: true });
+      record();
+      return () => {
+        observer.disconnect();
+        return [...counts];
+      };
+    });
+    await expect(progress).toContainText(/\d+ of \d+ worker tasks complete/);
+    await progress.getByText("Worker progress", { exact: true }).click({ timeout: 1000 });
+    await page.screenshot({ path: shot("progress-3-node.png", testInfo.outputPath("progress-3-node.png")) });
+    await expect(progress).toBeHidden({ timeout: 120_000 });
+    const said = await recording.evaluate((stop) => stop());
+    await recording.dispose();
     expect(said.length, said.join(" | ")).toBeGreaterThan(0);
     expect(
       said.some((s) => /^(\d+) of (\d+)/.exec(s)![1] !== /^(\d+) of (\d+)/.exec(s)![2]),
