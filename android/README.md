@@ -13,14 +13,14 @@ The Android version follows `server/CMakeLists.txt`.
 ## Build
 
 Prerequisites: Java 17, CMake 3.28+, Ninja, Node.js 24+, Android SDK, NDK
-28.2.13676358. Android 9 / API 28 is the minimum; target and compile SDK are 36.
+28.2.13676358. The minimum is Android 9 (API 28). Compile with SDK 37.1 and target API 36.
 The native build supports ARM64 (including Apple silicon emulators) and x86_64.
 CI builds both architectures and runs Play/local instrumentation on x86_64.
 
 Install the SDK packages with Android Studio's SDK Manager or `sdkmanager`:
 
 ```bash
-sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' \
+sdkmanager 'platform-tools' 'platforms;android-37.1' 'build-tools;36.0.0' \
   'ndk;28.2.13676358' 'emulator' 'system-images;android-36;google_apis;arm64-v8a'
 echo no | avdmanager create avd --name Hardcharger_Phone \
   --package 'system-images;android-36;google_apis;arm64-v8a' --device pixel_7

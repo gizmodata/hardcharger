@@ -17,7 +17,7 @@ val nativeAbis = listOf("arm64-v8a", "x86_64").filter { file("$nativeDirectory/$
 if (distribution == "play") layout.buildDirectory.set(rootProject.layout.projectDirectory.dir("build/app-play"))
 android {
     namespace = "com.gizmodata.hardcharger"
-    compileSdk = 36
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     ndkVersion = "28.2.13676358"
     defaultConfig {
         applicationId = "com.gizmodata.hardcharger"
