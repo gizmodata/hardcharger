@@ -2502,9 +2502,11 @@ std::vector<NodeStream> ClusterRegistry::AskAsStreams(const std::string& token, 
   }
   std::vector<std::thread> workers;
   workers.reserve(streams.size());
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
   for (NodeStream& stream : streams) {
-    stream.sql = LoggableSql(query.sql, kInternalSqlLimit);
-    stream.parameters = InternalParameters(query);
+    stream.sql = sql;
+    stream.parameters = parameters;
     if (!stream.error.empty()) continue;
     workers.emplace_back([this, &stream, &query, &token, partitions, progress, &stage] {
       try {
@@ -2570,10 +2572,12 @@ std::vector<HeldStatement> ClusterRegistry::HoldAs(const std::string& token, con
   }
   std::vector<std::thread> workers;
   workers.reserve(held.size());
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
   for (std::size_t i = 0; i < held.size(); ++i) {
     HeldStatement& one = held[i];
-    one.sql = LoggableSql(query.sql, kInternalSqlLimit);
-    one.parameters = InternalParameters(query);
+    one.sql = sql;
+    one.parameters = parameters;
     if (!one.error.empty()) continue;
     const int64_t partition = first_partition + static_cast<int64_t>(i);
     workers.emplace_back([this, &one, &query, &token, &serve_as_prefix, partition, progress] {
@@ -2763,9 +2767,13 @@ std::vector<NodeAnswer> ClusterRegistry::AskAs(const std::string& token, const I
       answers.push_back(std::move(answer));
     }
   }
+  // Every node receives the same statement. Redact it once even when the
+  // worker SQL includes the complete snapshot's list of file names.
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
   for (auto& answer : answers) {
-    answer.sql = LoggableSql(query.sql, kInternalSqlLimit);
-    answer.parameters = InternalParameters(query);
+    answer.sql = sql;
+    answer.parameters = parameters;
   }
   if (started) started(answers);
   std::stop_source siblings(std::nostopstate);

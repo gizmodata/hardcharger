@@ -598,11 +598,21 @@ class Execution {
   void SetDistribution(std::string json) {
     std::lock_guard lock(distribution_mutex_);
     if (!json.empty() && !internal_sql_.empty()) {
-      auto document = boost::json::parse(json).as_object();
-      if (!internal_sql_.empty()) document["internal_sql"] = internal_sql_;
-      if (internal_sql_omitted_) document["internal_sql_omitted"] = internal_sql_omitted_;
-      json = boost::json::serialize(document);
+      auto document = boost::json::parse(json);
+      PublishDistribution(document.as_object());
+    } else {
+      StoreDistribution(std::move(json));
     }
+  }
+  // Under distribution_mutex_. A worker update already has the document in
+  // memory. Attach the coordinator SQL before serializing it, not by parsing
+  // and serializing the entire set of fragments a second time.
+  void PublishDistribution(boost::json::object& document) {
+    if (!internal_sql_.empty()) document["internal_sql"] = internal_sql_;
+    if (internal_sql_omitted_) document["internal_sql_omitted"] = internal_sql_omitted_;
+    StoreDistribution(boost::json::serialize(document));
+  }
+  void StoreDistribution(std::string json) {
     session_.RememberDistribution(record_.statement_id, record_.execution_id, json);
     record_.distribution = std::move(json);
     if (!closed_) if (auto* instrumentation = Instr()) instrumentation->ExecutionProgress(record_);
@@ -617,7 +627,7 @@ class Execution {
     document["admission"] = std::move(detail);
     document["state"] = "queued";
     record_.status = "queued";
-    SetDistribution(json::serialize(document));
+    PublishDistribution(document);
   }
   void EndAdmissionWait() {
     std::lock_guard lock(distribution_mutex_);
@@ -643,6 +653,9 @@ class Execution {
   void SetDistributionPart(const std::string& stage, boost::json::object part) {
     std::lock_guard lock(distribution_mutex_);  // the exchanges' keeps write from their own threads
     parts_[stage] = std::move(part);
+    PublishParts();
+  }
+  void PublishParts() {
     boost::json::array fragments, stages;
     std::set<std::string> nodes;
     bool running = false;
@@ -694,22 +707,33 @@ class Execution {
         if (parts_.at("").contains(key)) document[key] = parts_.at("").at(key);
       }
     }
-    SetDistribution(boost::json::serialize(document));
+    PublishDistribution(document);
   }
   // Progress changes only status fields, retaining captured SQL and partition metadata.
   void FragmentProgress(const std::string& stage, const std::string& node, const boost::json::object& doc) {
     std::lock_guard lock(distribution_mutex_);
     auto found = parts_.find(stage);
     if (found == parts_.end()) return;
-    auto part = found->second;
+    auto& part = found->second;
+    const auto* state = doc.if_contains("state");
+    const auto* progress = doc.if_contains("progress");
+    const auto* fraction = progress && progress->is_object() ? progress->as_object().if_contains("fraction") : nullptr;
+    bool changed = false;
     bool running = false;
     for (auto& value : part.at("fragments").as_array()) {
       auto& fragment = value.as_object();
       if (fragment.at("node").as_string() == node) {
-        if (auto status = doc.if_contains("state")) fragment["state"] = *status;
-        fragment.erase("progress");
-        if (auto progress = doc.if_contains("progress"); progress && progress->is_object()) {
-          if (auto fraction = progress->as_object().if_contains("fraction")) fragment["progress"] = *fraction;
+        if (state && fragment.at("state") != *state) {
+          fragment["state"] = *state;
+          changed = true;
+        }
+        const auto* previous = fragment.if_contains("progress");
+        if (fraction && (!previous || *previous != *fraction)) {
+          fragment["progress"] = *fraction;
+          changed = true;
+        } else if (!fraction && previous) {
+          fragment.erase("progress");
+          changed = true;
         }
       }
       const auto status = fragment.at("state").as_string();
@@ -718,9 +742,17 @@ class Execution {
     // Worker execution may finish while its Arrow batches are still in flight.
     // The stream reader publishes the normal stage's merging state at EOF. A
     // pass-through stage has no coordinator reader for the remote partitions.
-    if (running) part["state"] = "running";
-    else if (part.if_contains("plan") && part.at("plan") == "pass_through") part["state"] = "merging";
-    SetDistributionPart(stage, std::move(part));
+    if (running && part.at("state") != "running") {
+      part["state"] = "running";
+      changed = true;
+    } else if (!running && part.if_contains("plan") && part.at("plan") == "pass_through" && part.at("state") != "merging") {
+      part["state"] = "merging";
+      changed = true;
+    }
+    // Polling and the result stream can report the same transition. A
+    // duplicate must not rebuild every node's SQL and parameters on the
+    // critical path of the next batch.
+    if (changed) PublishParts();
   }
 
   // What each stage is (in the planner's words, and for the plan-based planner its kind,
@@ -5519,9 +5551,10 @@ namespace {
 NodeProgress TrackFragmentProgress(std::weak_ptr<Execution> execution, std::string stage,
                                    const std::vector<std::string>& nodes, const InternalStatement& query) {
   boost::json::array fragments;
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
   for (const auto& node : nodes) fragments.push_back(boost::json::object{
-      {"node", node}, {"state", "queued"}, {"sql", LoggableSql(query.sql, kInternalSqlLimit)},
-      {"parameters", InternalParameters(query)}});
+      {"node", node}, {"state", "queued"}, {"sql", sql}, {"parameters", parameters}});
   if (auto current = execution.lock()) current->SetDistributionPart(stage,
       {{"plan", "fragments"}, {"nodes", static_cast<int64_t>(nodes.size())},
        {"state", "running"}, {"fragments", std::move(fragments)}});

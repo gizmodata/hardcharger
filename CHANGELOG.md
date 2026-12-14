@@ -109,6 +109,9 @@ own changelog in `python/CHANGELOG.md`.
 - The coordinator no longer replays every previously completed stream when
   another worker finishes. It reports each completion once and publishes
   the final rows and timings together when the last stream ends.
+- Repeated worker status reports leave the progress document untouched
+  when neither state nor progress changed. The coordinator redacts each
+  shared statement once before recording the per-node SQL and parameters.
 - Failed iOS simulator tests retain device diagnostics and report simulator
   service crashes separately from XCTest failures. The original test failure
   still blocks release. [#128](https://github.com/gizmodata/hardcharger/issues/128)
