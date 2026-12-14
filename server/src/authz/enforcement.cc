@@ -1,18 +1,10 @@
 #include "authz/enforcement.hpp"
 
-#include <algorithm>
-#include <sstream>
 #include <openssl/evp.h>
+#include <algorithm>
 #include <chrono>
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/index_catalog_entry.hpp>
-#include <duckdb/parser/statement/create_statement.hpp>
-#include <duckdb/parser/parsed_data/create_table_info.hpp>
-#include <duckdb/parser/constraints/check_constraint.hpp>
-#include <duckdb/catalog/catalog_entry_retriever.hpp>
-#include <duckdb/catalog/dependency_manager.hpp>
-#include <duckdb/catalog/catalog_search_path.hpp>
-#include <duckdb/main/client_data.hpp>
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/sequence_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
@@ -25,6 +17,7 @@
 #include <duckdb/function/scalar/sequence_utils.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/main/client_data.hpp>
 #include <duckdb/main/config.hpp>
 #include <duckdb/main/database_manager.hpp>
 #include <duckdb/main/prepared_statement_data.hpp>
@@ -44,6 +37,7 @@
 #include <duckdb/parser/parsed_data/extra_drop_info.hpp>
 #include <duckdb/parser/parsed_expression_iterator.hpp>
 #include <duckdb/parser/qualified_name.hpp>
+#include <duckdb/parser/statement/create_statement.hpp>
 #include <duckdb/parser/statement/select_statement.hpp>
 #include <duckdb/parser/tableref/basetableref.hpp>
 #include <duckdb/planner/binder.hpp>
@@ -57,8 +51,8 @@
 #include <duckdb/planner/operator/logical_create_table.hpp>
 #include <duckdb/planner/operator/logical_delete.hpp>
 #include <duckdb/planner/operator/logical_drop.hpp>
-#include <duckdb/planner/operator/logical_export.hpp>
 #include <duckdb/planner/operator/logical_explain.hpp>
+#include <duckdb/planner/operator/logical_export.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/operator/logical_insert.hpp>
 #include <duckdb/planner/operator/logical_materialized_cte.hpp>
@@ -73,6 +67,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <sstream>
 #include <unordered_set>
 
 #include "authz/duckdb_internal.hpp"

@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -113,13 +114,28 @@ TEST(RangerSnapshot, NativeRolesCountAsRangerRolesWhenAsked) {
 }
 
 TEST(RangerSnapshot, OwnerMacroUsesTheStoresOwner) {
-  const auto snapshot = Store().Make()->WithRanger(Mode(Policies(R"({"id": 3, "policyType": 0,
+  const auto policies = Policies(R"({"id": 3, "policyType": 0,
     "resources": {"catalog": {"values": ["lake"]}, "schema": {"values": ["*"]}, "table": {"values": ["*"]},
                   "column": {"values": ["*"]}},
-    "policyItems": [{"accesses": [{"type": "all"}], "users": ["{OWNER}"]}]})")));
+    "policyItems": [{"accesses": [{"type": "all"}], "users": ["{OWNER}"]}]})");
+  const auto snapshot = Store().Make()->WithRanger(Mode(policies));
   const Principal alice = Principal::User("u-alice", "alice");
   EXPECT_TRUE(snapshot->Check(alice, Select("mine", {"id"})).allowed);
   EXPECT_FALSE(snapshot->Check(alice, Select("orders", {"id"})).allowed);
+
+  auto state = std::make_shared<ServerState>();
+  state->shared_store = true;
+  state->cluster_mode = true;
+  const auto request = Select("mine", {"id"});
+  auto conflicts = std::make_shared<std::set<std::string>>();
+  conflicts->insert(OwnerKey(request.type, request.object));
+  const auto shared = snapshot->WithServerState(state)->WithConflicts(conflicts);
+  EXPECT_FALSE(shared->Check(alice, request).allowed);
+  // A policy refresh must retain the cluster's record of the conflict.
+  const auto refreshed = shared->WithRanger(Mode(policies, false, 2));
+  EXPECT_TRUE(refreshed->ConflictHere(request.type, request.object));
+  EXPECT_FALSE(refreshed->Check(alice, request).allowed);
+  EXPECT_TRUE(refreshed->WithConflicts(nullptr)->Check(alice, request).allowed);
 }
 
 TEST(RangerSnapshot, TheLimitsEveryoneIsHeldToStillComeFirst) {

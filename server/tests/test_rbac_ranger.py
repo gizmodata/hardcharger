@@ -542,6 +542,30 @@ def test_no_policies_and_no_answer_refuse_store_users(launcher, store):
         admin_fake.stop()
 
 
+def test_ranger_files_are_private_to_the_server(launcher, store, tmp_path, ranger, solr):
+    cache, spool = tmp_path / "cache", tmp_path / "spool"
+    cache.mkdir()
+    spool.mkdir()
+    paths = [tmp_path / name for name in ("client.key", "client.pem", "audit.key", "audit.pem")]
+    for path in [*paths, cache / "private", spool / "private"]:
+        path.write_text(data="test fixture", encoding="utf-8")
+    env = ranger_env(admin=ranger, HARDCHARGER_RBAC_RANGER_CACHE_DIR=str(cache),
+                     HARDCHARGER_RBAC_RANGER_CLIENT_KEY=str(paths[0]),
+                     HARDCHARGER_RBAC_RANGER_CLIENT_CERT=str(paths[1]),
+                     HARDCHARGER_RBAC_RANGER_AUDIT_URL=solr.url,
+                     HARDCHARGER_RBAC_RANGER_AUDIT_CLIENT_KEY=str(paths[2]),
+                     HARDCHARGER_RBAC_RANGER_AUDIT_CLIENT_CERT=str(paths[3]),
+                     HARDCHARGER_RBAC_RANGER_AUDIT_SPOOL_DIR=str(spool))
+    admin = start_rbac_server(launcher=launcher, store_uri=store.new_database(), env=env).running.admin()
+    for path, category in [
+        *((p, "Hardcharger server credentials") for p in paths),
+        (cache / "private", "the Ranger policy cache"),
+        (spool / "private", "the Ranger audit spool"),
+    ]:
+        problem = admin.error(sql=f"SELECT content FROM read_text('{path.as_posix()}')")
+        assert problem["code"] == "permission_denied" and category in problem["detail"], problem
+
+
 def test_a_restart_while_ranger_admin_is_down_uses_the_cache(launcher, store, tmp_path):
     admin_fake = FakeRangerAdmin()
     try:

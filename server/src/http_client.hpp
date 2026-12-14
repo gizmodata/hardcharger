@@ -24,7 +24,7 @@ struct HttpResponse {
   int status = 0;
   std::string body;
   std::string location;  // a redirect's Location
-  std::string etag{};      // the response's ETag, when it sent one (for If-None-Match)
+  std::string etag{};    // the response's ETag, when it sent one (for If-None-Match)
 };
 
 // How an HTTPS server is trusted, and how this server proves who it is to it.

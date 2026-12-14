@@ -799,6 +799,8 @@ std::string RangerOwnerOf(const Snapshot& snap, const ObjectPath& object, const 
   if (!table) path.object_name.clear();
   const OwnerRecord* owner = snap.FindOwner(path);
   if (owner == nullptr || owner->owner_kind != OwnerKind::kUser) return "";
+  // A shared store can record the owner of another server's object of the same name.
+  if (snap.ConflictHere(owner->type, owner->object)) return "";
   const UserRecord* user = snap.FindUserById(owner->owner_id);
   return user ? user->name : "";
 }
