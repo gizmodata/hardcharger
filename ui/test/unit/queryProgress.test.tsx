@@ -7,6 +7,20 @@ afterEach(cleanup);
 const doc = (fields: Partial<StatementDocument>) =>
   ({ statement_id: "q1", state: "running", result: null, ...fields }) as StatementDocument;
 
+it("reports the admission wait instead of zero worker tasks", () => {
+  const distribution = {
+    plan: "staged",
+    nodes: 2,
+    state: "queued",
+    fragments: [],
+    admission: { node: "worker-b", resource: "fifo", ahead: 1, slots: 2 },
+  };
+  render(<QueryProgress rows={0} document={doc({ distribution })} />);
+  expect(screen.getByText("Waiting for capacity on worker-b · 1 statement ahead")).toBeTruthy();
+  expect(screen.getByRole("progressbar").hasAttribute("value")).toBe(false);
+  expect(screen.queryByText(/0 of 0/)).toBeNull();
+});
+
 it("shows unknown progress without inventing a percentage", () => {
   render(<QueryProgress rows={0} document={doc({})} />);
   expect(screen.getByRole("progressbar").hasAttribute("value")).toBe(false);

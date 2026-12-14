@@ -126,6 +126,73 @@ def test_two_coordinators_wait_for_the_same_nodes_capacity(launcher, pki, tmp_pa
             client.client.close()
 
 
+def test_distributed_wait_reports_capacity_fifo_and_timeout(launcher, pki, tmp_path):
+    import json
+    import httpx
+    from test_cluster import member_token
+
+    files = make_data(tmp_path=tmp_path)
+    sql = f"SELECT g, sum(i) AS total FROM read_parquet('{files}') GROUP BY g ORDER BY g"
+    cluster_id, a, b = two_nodes(
+        launcher=launcher, pki=pki,
+        args_a=["--enable-instrumentation", "--instrumentation-db-path", str(tmp_path / "monitor.duckdb")],
+        env={"HARDCHARGER_MEMORY_LIMIT": "2GiB", "HARDCHARGER_INIT_SQL_COMMANDS": "SET threads = 2"},
+    )
+    assert eventually(check=lambda: alive_names(node=a) == alive_names(node=b) == {"node-a", "node-b"})
+    monitor = a.running.admin()
+    first, second = a.running.admin(), a.running.admin()
+    for client in (first, second):
+        client.execute(sql="SET hardcharger.distribution = 'force'; SET hardcharger.race_delay_ms = -1")
+    first.execute(sql=f"SET hardcharger.distribution_admission_timeout = {int(3 * TIMEOUT_SCALE)}")
+    second.execute(sql="SET hardcharger.distribution_admission_timeout = 0")
+
+    def submit(client):
+        response = client.submit(sql=sql, headers={"Prefer": "respond-async"})
+        return response.json()["statement_id"]
+
+    def wait_for(client, statement, reason, ahead):
+        def queued():
+            doc = client.status(statement_id=statement)
+            distribution = doc.get("distribution") or {}
+            blocked = distribution.get("admission") or {}
+            return (distribution.get("state") == "queued" and blocked.get("resource") == reason
+                    and blocked.get("ahead") == ahead and blocked.get("node") == "node-b"
+                    and blocked.get("slots", 0) > 0)
+
+        assert eventually(check=queued), client.status(statement_id=statement)
+        rows = monitor.rows(sql=f"SELECT status, distribution FROM hardcharger_live_queries() "
+                                f"WHERE statement_id = '{statement}'")
+        assert rows and rows[0]["status"] == "queued", rows
+        assert json.loads(s=rows[0]["distribution"])["admission"]["resource"] == reason
+
+    path = f"{b.cluster_url}/hardcharger/cluster/v1/admission"
+    token = member_token(cluster_id=cluster_id, node_name="node-a", bound_to=a.identity)
+    attempt = str(uuid.uuid4())
+    with httpx.Client(verify=pki.context(identity=a.identity), headers={"Authorization": f"Bearer {token}"}) as http:
+        # Hold node-b's working memory while leaving its physical slots available.
+        assert http.post(url=f"{path}/acquire/{attempt}/7").status_code == 200
+        try:
+            first_id = submit(client=first)
+            wait_for(client=first, statement=first_id, reason="memory", ahead=0)
+            second_id = submit(client=second)
+            wait_for(client=second, statement=second_id, reason="fifo", ahead=1)
+            ended = first.wait_done(statement_id=first_id, timeout=10 * TIMEOUT_SCALE)
+            assert ended["error"]["code"] == "statement_timeout", ended
+            assert "node-b" in ended["error"]["detail"] and "memory" in ended["error"]["detail"], ended
+            assert monitor.scalar(sql=f"SELECT status FROM hardcharger_live_queries() "
+                                      f"WHERE statement_id = '{first_id}'") == "timeout"
+            wait_for(client=second, statement=second_id, reason="memory", ahead=0)
+            response = second.http.post(url=f"{second.url}/statements/{second_id}/cancel", headers=second.headers())
+            assert response.status_code == 202
+            assert second.wait_done(statement_id=second_id)["state"] == "cancelled"
+        finally:
+            assert http.post(url=f"{path}/release/{attempt}/0").status_code == 200
+    # The timed out and cancelled statements must both leave the queue.
+    first.execute(sql="RESET hardcharger.distribution_admission_timeout")
+    table, doc = run_query(session=first, sql=sql)
+    assert table.num_rows == 5 and "admission" not in doc["distribution"]
+
+
 def test_an_aggregate_runs_across_the_nodes_and_matches_one_node(launcher, pki, tmp_path):
     data = tmp_path / "data"
     data.mkdir()

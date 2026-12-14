@@ -269,7 +269,7 @@ int ClusterPortEngineThreads() {
   return std::max(128, 16 * static_cast<int>(std::thread::hardware_concurrency()));
 }
 
-int ClusterRegistry::AdmissionRequest(const std::string& owner, std::string_view path) {
+int ClusterRegistry::AdmissionRequest(const std::string& owner, std::string_view path, AdmissionBlock* blocked) {
   const std::string prefix = std::string(kAdmissionPath) + "/";
   if (!path.starts_with(prefix)) return 404;
   path.remove_prefix(prefix.size());
@@ -284,11 +284,11 @@ int ClusterRegistry::AdmissionRequest(const std::string& owner, std::string_view
   int slots = 0;
   const auto [end, error] = std::from_chars(path.data(), path.data() + path.size(), slots);
   if (error != std::errc{} || end != path.data() + path.size()) return 400;
-  return UpdatePartBudget({owner, id}, action, slots);
+  return UpdatePartBudget({owner, id}, action, slots, nullptr, blocked);
 }
 
 int ClusterRegistry::UpdatePartBudget(const ClusterPartBudget::Key& key, std::string_view action, int slots,
-                                      GatherRecovery* recovery) {
+                                      GatherRecovery* recovery, AdmissionBlock* blocked) {
   if (action != "acquire") return part_budget_.Update(key, action, slots);
   int64_t bytes = options_.memory_limit_bytes.value_or(0);
   int32_t threads = options_.threads;
@@ -297,7 +297,7 @@ int ClusterRegistry::UpdatePartBudget(const ClusterPartBudget::Key& key, std::st
   }
   return part_budget_.Update(key, action, slots, ClusterPartBudget::Clock::now(),
                              ClusterPartBudget::MemoryCapacity(bytes, threads), key.first == options_.node_name,
-                             recovery);
+                             recovery, blocked);
 }
 
 namespace {
@@ -307,7 +307,7 @@ namespace {
 // own workers if the coordinator dies or can no longer reach it.
 class PartReservations {
  public:
-  using Request = std::function<int(const std::string&, std::string_view, int, GatherRecovery*)>;
+  using Request = std::function<int(const std::string&, std::string_view, int, GatherRecovery*, AdmissionBlock*)>;
   explicit PartReservations(Request request) : request_(std::move(request)) {}
   // Unlike the worker sessions' pins this one uses memory only. The local
   // DuckDB reducer and streaming result live in the coordinator's own session.
@@ -321,23 +321,41 @@ class PartReservations {
     if (renewer_.joinable()) renewer_.join();
     for (const auto& node : contacted_) {
       try {
-        request_(node, "release", 0, nullptr);
+        request_(node, "release", 0, nullptr, nullptr);
       } catch (const std::exception&) {
         // This node's monotonic lease reclaims its idle slots.
       }
     }
   }
 
-  void Acquire(const std::map<std::string, int>& parts, std::stop_token stop, GatherRecovery* recovery) {
+  void Acquire(const std::map<std::string, int>& parts, std::stop_token stop, GatherRecovery* recovery,
+               AdmissionWait& wait) {
     // map order is the same on every coordinator. No work starts while holding
     // only a prefix, so a waiter can never need a node earlier than one it holds.
     for (const auto& [node, slots] : parts) {
       if (!slots) continue;
       contacted_.push_back(node);
-      bool waiting = false;
-      for (;;) {
+      std::optional<AdmissionBlock> previous;
+      auto last = AdmissionWait::Clock::now();
+      auto check_wait = [&] {
         if (stop.stop_requested()) throw Error(ErrorCode::kStatementCancelled, "distributed admission cancelled", "57014");
-        const int status = request_(node, "acquire", slots, recovery);
+        if (!previous) return;
+        const auto now = AdmissionWait::Clock::now();
+        wait.elapsed += now - last;
+        last = now;
+        if (wait.limit.count() && wait.elapsed >= wait.limit) {
+          const std::string ahead = previous->ahead > 0 ? ", " + std::to_string(previous->ahead) + " ahead" : "";
+          throw Error(ErrorCode::kStatementTimeout,
+                      "distributed admission timed out waiting on " + node + " (" + previous->resource + ahead +
+                          ", requested " + std::to_string(slots) + " slots, hardcharger.distribution_admission_timeout=" +
+                          std::to_string(wait.limit.count()) + "s)", "57014");
+        }
+      };
+      for (;;) {
+        check_wait();
+        AdmissionBlock blocked;
+        const int status = request_(node, "acquire", slots, recovery, &blocked);
+        check_wait();
         if (status == -1) {
           // No stage has opened on this node. If acquire reached it but its
           // reply was lost, the lease already bounds the idle reservation.
@@ -358,10 +376,12 @@ class PartReservations {
         if (status != 202) {
           throw Error(ErrorCode::kExecutionError, "node " + node + " refused distributed admission (HTTP " + std::to_string(status) + ")");
         }
-        if (!waiting) {
-          waiting = true;
+        if (!previous) {
+          last = AdmissionWait::Clock::now();
           Log(LogLevel::kInfo, "distributed statement waiting for worker capacity", {{"node", node}, {"slots", std::to_string(slots)}});
         }
+        if (previous != blocked && wait.report) wait.report(node, slots, blocked);
+        previous = std::move(blocked);
         std::unique_lock lock(mutex_);
         changed_.wait_for(lock, stop, std::chrono::milliseconds(50), [this] { return failed_; });
         if (failed_) throw Error(ErrorCode::kExecutionError, "a distributed admission lease expired while waiting");
@@ -380,7 +400,7 @@ class PartReservations {
       bool lost = false;
       for (const auto& node : nodes) {
         try {
-          if (request_(node, "renew", 0, nullptr) != 200) lost = true;
+          if (request_(node, "renew", 0, nullptr, nullptr) != 200) lost = true;
         } catch (const std::exception&) {
           lost = true;
         }
@@ -457,14 +477,14 @@ std::string ClusterRegistry::StageSpec(const std::string& coordinator, const std
 }
 
 std::shared_ptr<void> ClusterRegistry::Admit(const std::string& attempt, const std::map<std::string, int>& parts,
-                                             std::stop_token stop, GatherRecovery* recovery) {
+                                             std::stop_token stop, GatherRecovery* recovery, AdmissionWait* wait) {
   std::map<std::string, std::string> urls;
   for (const auto& member : Members()) {
     if (parts.contains(member.node_name) && Alive(member)) urls[member.node_name] = member.url;
   }
   auto request = [this, attempt, urls = std::move(urls)](const std::string& node, std::string_view action, int slots,
-                                                         GatherRecovery* recovery_state) {
-    if (node == options_.node_name) return UpdatePartBudget({node, attempt}, action, slots, recovery_state);
+                                                         GatherRecovery* recovery_state, AdmissionBlock* blocked) {
+    if (node == options_.node_name) return UpdatePartBudget({node, attempt}, action, slots, recovery_state, blocked);
     auto target = urls.find(node);
     if (target == urls.end()) return -1;
     // A running worker's wait probe already established that this node has
@@ -475,10 +495,22 @@ std::shared_ptr<void> ClusterRegistry::Admit(const std::string& attempt, const s
                                    "/" + attempt + "/" + std::to_string(slots));
     // An older listener's fallback response cannot authorize opening sessions.
     if ((reply.status == 200 || reply.status == 202) && reply.body != R"({"admission":1})") return 409;
+    if (blocked && reply.status == 202) {
+      const std::string_view snapshot = reply.admission_wait;
+      const auto split = snapshot.find(':');
+      const auto resource = snapshot.substr(0, split);
+      if (split != std::string_view::npos && (resource == "fifo" || resource == "memory" || resource == "slots")) {
+        int64_t ahead = 0;
+        const auto end = snapshot.data() + snapshot.size();
+        const auto [ptr, ec] = std::from_chars(snapshot.data() + split + 1, end, ahead);
+        if (ec == std::errc{} && ptr == end && ahead >= 0) *blocked = {std::string(resource), ahead};
+      }
+    }
     return reply.status;
   };
   auto grants = std::make_shared<PartReservations>(std::move(request));
-  grants->Acquire(parts, stop, recovery);
+  AdmissionWait defaults;
+  grants->Acquire(parts, stop, recovery, wait ? *wait : defaults);
   grants->coordinator_pin = part_budget_.Pin({options_.node_name, attempt}, ClusterPartBudget::Clock::now(), true);
   if (!grants->coordinator_pin) throw Error(ErrorCode::kExecutionError, "the local distributed memory reservation expired before dispatch");
   return grants;

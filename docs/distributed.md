@@ -383,6 +383,33 @@ Iceberg table runs on the coordinating node).
 
 ## Monitoring
 
+### Waiting for workers
+
+When a statement has a local execution slot but needs capacity elsewhere,
+SQL Monitor shows it as queued. The web UI and interactive client identify
+the node it is waiting on. The statement document keeps its normal
+Chargewire lifecycle state and sets `distribution.state` to `queued`.
+Inspect `distribution.admission` for the node, requested slots and resource.
+The resource is `slots` for worker capacity, `memory` for the working memory
+budget or `fifo` when an earlier request has priority. The `ahead` count
+includes waiting requests on that node and excludes running statements.
+If a worker supplies no details, the resource is `capacity` and the count
+is absent. The live wait disappears when admission finishes.
+
+```sql
+SET hardcharger.distribution_admission_timeout = 60;
+```
+
+This session setting limits time spent waiting in worker queues to 60 seconds
+per statement in this example. The budget is shared across nodes and retries.
+The default is 300 seconds and zero allows an unlimited wait. The local
+`hardcharger.max_queue_wait` limit is separate. An earlier statement deadline
+or client cancellation can end either wait. A distributed timeout identifies
+the blocking node and releases partial reservations. Use `RESET
+hardcharger.distribution_admission_timeout` to restore the default.
+
+### Execution progress
+
 - **Live progress:** the web UI's query progress counts the worker tasks of every stage of a
   distributed statement, and says which side won a race.
 - **SQL Monitor** shows each distributed statement's stages and fragments by node, live and
@@ -470,6 +497,7 @@ variables. They take effect at startup.
 | --- | --- | --- | --- |
 | `hardcharger.distribution` | `cluster_distribution` | session or global | `auto`, `off` or `force`. |
 | `hardcharger.race_delay_ms` | `1000` | session | When the cluster joins a race (`0`: at once, `-1`: no race). |
+| `hardcharger.distribution_admission_timeout` | `300` | session | Seconds to [wait for workers](#waiting-for-workers) across a statement's attempts. Zero allows an unlimited wait. |
 | `hardcharger.race_min_rows` | `1000000` | session | Fewer rows than this: one node, no race. |
 | `hardcharger.race_max_rows` | `2000000000` | session | More rows than this: across the nodes, no race (`0`: no bound). |
 | `hardcharger.stage_retries` | `2` | session | How often a `SELECT` that lost a node runs again without it (0 to 10). |

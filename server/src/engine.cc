@@ -533,6 +533,9 @@ class Execution {
   }
 
   std::stop_source fragment_cancellation;
+  // Charged only after a worker answers 202. Replanning or retrying a stage
+  // on this execution must not restart the statement's wait budget.
+  AdmissionWait::Clock::duration admission_elapsed{};
 
   // The engine has the outcome (rows to read, or the update done).
   void Produced() {
@@ -594,7 +597,7 @@ class Execution {
   // A distributed statement's fragments by node, as they stand (hardcharger_cluster_fragments).
   void SetDistribution(std::string json) {
     std::lock_guard lock(distribution_mutex_);
-    if (!internal_sql_.empty()) {
+    if (!json.empty() && !internal_sql_.empty()) {
       auto document = boost::json::parse(json).as_object();
       if (!internal_sql_.empty()) document["internal_sql"] = internal_sql_;
       if (internal_sql_omitted_) document["internal_sql_omitted"] = internal_sql_omitted_;
@@ -603,6 +606,26 @@ class Execution {
     session_.RememberDistribution(record_.statement_id, record_.execution_id, json);
     record_.distribution = std::move(json);
     if (!closed_) if (auto* instrumentation = Instr()) instrumentation->ExecutionProgress(record_);
+  }
+  void AdmissionProgress(const std::string& node, int slots, const AdmissionBlock& blocked) {
+    std::lock_guard lock(distribution_mutex_);
+    if (!before_wait_) before_wait_.emplace(record_.status, record_.distribution);
+    auto document = before_wait_->second.empty() ? json::object{} : json::parse(before_wait_->second).as_object();
+    if (!document.contains("fragments")) document["fragments"] = json::array{};
+    json::object detail{{"node", node}, {"slots", slots}, {"resource", blocked.resource}};
+    if (blocked.ahead >= 0) detail["ahead"] = blocked.ahead;
+    document["admission"] = std::move(detail);
+    document["state"] = "queued";
+    record_.status = "queued";
+    SetDistribution(json::serialize(document));
+  }
+  void EndAdmissionWait() {
+    std::lock_guard lock(distribution_mutex_);
+    if (!before_wait_) return;
+    auto previous = std::move(*before_wait_);
+    before_wait_.reset();
+    record_.status = std::move(previous.first);
+    SetDistribution(std::move(previous.second));
   }
   // Coordinator statements captured at execution, not speculative planner output.
   void NoteInternalSql(const std::string& node, const std::string& kind, const InternalStatement& query, const std::string& stage) {
@@ -799,6 +822,7 @@ class Execution {
   bool ended_ = false;
   bool closed_ = false;
   std::recursive_mutex distribution_mutex_;
+  std::optional<std::pair<std::string, std::string>> before_wait_;
   boost::json::array internal_sql_;
   int64_t internal_sql_omitted_ = 0;
   std::map<std::string, boost::json::object> parts_;  // the distribution document by stage
@@ -2490,7 +2514,8 @@ chargewire::StatementOutcome Session::Track(StatementKind kind, const TrackedTex
   } catch (const Error& error) {
     const std::string_view error_class = ClassifyStatementError(error.what());
     const std::string logged_error = text.Error(error.what());
-    execution->End(error.code() == ErrorCode::kStatementCancelled ? "cancelled" : "error", error_class, logged_error);
+    execution->End(error.code() == ErrorCode::kStatementCancelled ? "cancelled" :
+                   error.code() == ErrorCode::kStatementTimeout ? "timeout" : "error", error_class, logged_error);
     LogFailed(id_fields, logged, logged_error);
     if (killed_) throw KilledError();
     if (read_only_function_refused_.exchange(false)) {
@@ -3426,13 +3451,36 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
     recovery.required_slots = std::max(1, StagePartsPerNode(plan, self, false)[self]);
   }
   std::shared_ptr<void> grants;
+  AdmissionWait wait;
+  wait.limit = std::chrono::seconds(settings().distribution_admission_timeout.value_or(300));
+  wait.elapsed = owner->admission_elapsed;
+  wait.report = [&](const std::string& node, int slots, const AdmissionBlock& blocked) {
+    {
+      MutexLock lock(activity_mutex_);
+      if (!activity_.queued_since_us) activity_.queued_since_us = NowMicros();
+    }
+    owner->AdmissionProgress(node, slots, blocked);
+  };
+  auto finish_wait = [&] {
+    owner->admission_elapsed = wait.elapsed;
+    {
+      MutexLock lock(activity_mutex_);
+      activity_.queued_since_us = 0;
+    }
+    owner->EndAdmissionWait();
+  };
   try {
     grants = runtime_.cluster->Admit(id, parts, owner->fragment_cancellation.get_token(),
-                                     replace_missing ? &recovery : nullptr);
+                                     replace_missing ? &recovery : nullptr, &wait);
   } catch (const AdmissionUnsupported& e) {
+    finish_wait();
     if (DistributionMode() != 1) throw Error(ErrorCode::kExecutionError, e.what());
     throw;
+  } catch (...) {
+    finish_wait();
+    throw;
   }
+  finish_wait();
   json::object claim{{"node", runtime_.cluster->options().node_name}, {"id", std::move(id)}};
   if (!recovery.unavailable.empty()) claim["unavailable"] = json::value_from(recovery.unavailable);
   if (!recovery.reserved) {

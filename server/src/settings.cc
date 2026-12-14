@@ -265,6 +265,23 @@ std::vector<Setting> Build() {
                  r.exchange_bloom_max_bytes = value;
                }});
   s.push_back(
+      {.name = "distribution_admission_timeout",
+       .scope = SettingScope::kSession,
+       .input_type = "INTEGER",
+       .default_value = "300",
+       .description = "Seconds a statement can wait for distributed capacity across all nodes and attempts (0: unlimited).",
+       .get_session = [](const Session& x) -> O {
+         auto v = x.settings().distribution_admission_timeout;
+         return v ? O(std::to_string(*v)) : std::nullopt;
+       },
+       .set_session = [](Session& x, const O& v) {
+         std::optional<int64_t> seconds;
+         if (v) seconds = ParseSetInt(v, "distribution_admission_timeout");
+         if (seconds && *seconds > 2147483647)
+           throw Error(ErrorCode::kSqlError, "distribution_admission_timeout exceeds 2147483647 seconds", "22023");
+         x.UpdateSettings([&](Session::Settings& s) { s.distribution_admission_timeout = seconds; });
+       }});
+  s.push_back(
       {.name = "race_delay_ms",
        .scope = SettingScope::kSession,
        .input_type = "INTEGER",

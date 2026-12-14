@@ -311,6 +311,7 @@ class Session : public chargewire_duckdb::DuckDBSession {
   // Settings chosen with SET [SESSION] hardcharger.*; unset ones follow the server's.
   struct Settings {
     std::optional<int64_t> query_timeout;
+    std::optional<int64_t> distribution_admission_timeout;
     std::optional<int64_t> idle_in_transaction_session_timeout;  // seconds; 0 = never
     std::optional<LogLevel> query_log_level;
     std::optional<bool> bypass_queue;

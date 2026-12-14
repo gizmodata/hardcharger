@@ -25,6 +25,7 @@ struct HttpResponse {
   std::string body;
   std::string location;  // a redirect's Location
   std::string etag{};    // the response's ETag, when it sent one (for If-None-Match)
+  std::string admission_wait{};  // optional queue snapshot on cluster 202 responses
 };
 
 // How an HTTPS server is trusted, and how this server proves who it is to it.

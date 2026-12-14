@@ -41,6 +41,7 @@ export interface ClusterMember {
 
 /** What a statement did across the cluster: the `distribution` JSON the server records. */
 export interface Distribution {
+  admission?: { node: string; resource: string; slots: number; ahead?: number };
   /** "fragments" (a query), "staged" (a query whose parts ran first), "pass_through" (a scan whose
    * shares the client reads straight from the nodes) or "write". */
   plan: string;
@@ -162,6 +163,20 @@ export function parseDistribution(text: string | null | undefined): Distribution
     if (!value || typeof value !== "object") return undefined;
     const record = value as Record<string, unknown>;
     if (!Array.isArray(record["fragments"])) return undefined;
+    const wait = record["admission"] as Record<string, unknown> | null;
+    const admission =
+      record["state"] === "queued" &&
+      wait &&
+      typeof wait["node"] === "string" &&
+      typeof wait["slots"] === "number" &&
+      typeof wait["resource"] === "string"
+        ? {
+            node: wait["node"],
+            slots: wait["slots"],
+            resource: wait["resource"],
+            ...(typeof wait["ahead"] === "number" ? { ahead: wait["ahead"] } : {}),
+          }
+        : undefined;
     const fragments = (record["fragments"] as Record<string, unknown>[]).map((f): DistributionFragment => ({
       ...(f as Partial<DistributionFragment>),
       producer_statement_id: typeof f["producer_statement_id"] === "string" ? f["producer_statement_id"] : undefined,
@@ -213,6 +228,7 @@ export function parseDistribution(text: string | null | undefined): Distribution
         })
       : undefined;
     return {
+      ...(admission ? { admission } : {}),
       ...(internal ? { internal_sql: internal } : {}),
       ...(typeof record["internal_sql_omitted"] === "number"
         ? { internal_sql_omitted: record["internal_sql_omitted"] }
@@ -275,6 +291,12 @@ export function stageDescription(distribution: Distribution, stage: string | und
 
 /** "2 nodes", or "2 nodes · 1 failed" while or after the fragments ran. */
 export function distributionSummary(distribution: Distribution): string {
+  if (distribution.admission) {
+    const { node, resource, ahead } = distribution.admission;
+    const reason = resource === "memory" ? "memory" : resource === "slots" ? "worker slots" : "capacity";
+    const position = ahead ? ` · ${ahead} statement${ahead === 1 ? "" : "s"} ahead` : "";
+    return `Waiting for ${reason} on ${node}${position}`;
+  }
   const failed = distribution.fragments.filter((f) => f.state === "failed").length;
   const running = distribution.fragments.filter((f) => f.state === "running").length;
   const nodes = `${distribution.nodes} node${distribution.nodes === 1 ? "" : "s"}`;

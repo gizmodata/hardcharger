@@ -1,5 +1,5 @@
 import { CircleHelp, Network, Server } from "lucide-react";
-import { parseDistribution } from "../lib/sqlMonitor";
+import { distributionSummary, parseDistribution } from "../lib/sqlMonitor";
 
 /**
  * Where an execution ran. A distributed one always says so; "Ran on this node" (or "unknown")
@@ -16,7 +16,9 @@ export function ExecutionIndicator({ distribution, cluster }: { distribution?: s
       data-testid="execution-indicator"
       title={
         parsed
-          ? "The server distributed this execution"
+          ? parsed.admission
+            ? distributionSummary(parsed)
+            : "The server distributed this execution"
           : local
             ? "The server ran this execution on this node"
             : "Execution metadata is unavailable from this server"

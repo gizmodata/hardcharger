@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -32,6 +33,21 @@ struct GatherRecovery {
   int required_slots = 0;  // zero keeps the full reservation
   bool reserved = true;
   std::vector<std::string> unavailable;
+};
+
+// A snapshot taken under the grant lock. An older peer can queue the request
+// without reporting either the limiting resource or the FIFO position.
+struct AdmissionBlock {
+  std::string resource = "capacity";
+  int64_t ahead = -1;
+  bool operator==(const AdmissionBlock&) const = default;
+};
+
+struct AdmissionWait {
+  using Clock = std::chrono::steady_clock;
+  std::chrono::seconds limit{300};
+  Clock::duration elapsed{};
+  std::function<void(const std::string&, int, const AdmissionBlock&)> report;
 };
 
 class ClusterPartBudget {
@@ -61,7 +77,7 @@ class ClusterPartBudget {
   // 200 granted, 202 queued, 409 expired or inconsistent, 422 could never fit.
   int Update(const Key& key, std::string_view action, int slots, Clock::time_point now = Clock::now(),
              int64_t memory_capacity = std::numeric_limits<int64_t>::max(), bool coordinator = false,
-             GatherRecovery* recovery = nullptr) {
+             GatherRecovery* recovery = nullptr, AdmissionBlock* blocked = nullptr) {
     std::lock_guard lock(mutex_);
     Sweep(now);
     auto it = entries_.find(key);
@@ -97,12 +113,17 @@ class ClusterPartBudget {
         entry.slots = recovery->required_slots;
         entry.memory = int64_t{entry.slots} + 1;
       }
-      if (capacity_ - used_ < entry.slots || (used_memory_ && entry.memory > memory_capacity - used_memory_))
+      if (capacity_ - used_ < entry.slots || (used_memory_ && entry.memory > memory_capacity - used_memory_)) {
+        if (blocked) *blocked = {capacity_ - used_ < entry.slots ? "slots" : "memory", 0};
         return 202;
+      }
       used_ += entry.slots;
       used_memory_ += entry.memory;
       queue_.pop_front();
       entry.granted = true;
+    }
+    if (!entry.granted && blocked) {
+      *blocked = {"fifo", std::find(queue_.begin(), queue_.end(), key) - queue_.begin()};
     }
     if (entry.granted && recovery) recovery->reserved = entry.slots == entry.requested;
     return entry.granted ? 200 : 202;

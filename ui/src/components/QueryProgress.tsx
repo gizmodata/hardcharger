@@ -1,6 +1,6 @@
 import type { StatementDocument } from "@gizmodata/chargewire";
 import { Network, Server } from "lucide-react";
-import { distributionProgress, distributionStages, parseDistribution } from "../lib/sqlMonitor";
+import { distributionProgress, distributionStages, distributionSummary, parseDistribution } from "../lib/sqlMonitor";
 import { DistributionDetails } from "./DistributionDetails";
 
 export function QueryProgress({
@@ -37,11 +37,13 @@ export function QueryProgress({
     : document?.state === "queued"
       ? "Queued…"
       : distribution
-        ? fragments.length && complete === fragments.length
-          ? staged && !fragments.some((f) => f.stage === "") && !merging
-            ? "Preparing the next stage…"
-            : "Merging / receiving results…"
-          : "Distributed query running…"
+        ? distribution.admission
+          ? distributionSummary(distribution)
+          : fragments.length && complete === fragments.length
+            ? staged && !fragments.some((f) => f.stage === "") && !merging
+              ? "Preparing the next stage…"
+              : "Merging / receiving results…"
+            : "Distributed query running…"
         : receiving || document?.state === "succeeded"
           ? "Receiving results…"
           : "Executing query…";
@@ -59,9 +61,15 @@ export function QueryProgress({
       <progress
         aria-label={distribution ? "Completed worker tasks" : "Estimated query progress"}
         max={distribution ? Math.max(1, fragments.length) : 1}
-        value={distribution && fragments.length ? (workDone ?? 0) * fragments.length : fraction}
+        value={
+          distribution?.admission
+            ? undefined
+            : distribution && fragments.length
+              ? (workDone ?? 0) * fragments.length
+              : fraction
+        }
       />
-      {distribution && (
+      {distribution && !distribution.admission && (
         <p>
           {complete} of {fragments.length} {staged ? "worker tasks" : "workers"} complete
           {staged ? " across the stages started so far" : ""}.
@@ -75,7 +83,7 @@ export function QueryProgress({
         </p>
       )}
       {rows > 0 && <p>{rows.toLocaleString()} rows received</p>}
-      {distribution && (
+      {distribution && !distribution.admission && (
         <details>
           <summary>Worker progress</summary>
           <DistributionDetails distribution={distribution} />

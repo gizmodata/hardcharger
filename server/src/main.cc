@@ -1048,7 +1048,11 @@ int main(int argc, char** argv) {
             }
           }
         } else {
-          response.status = runtime.cluster->AdmissionRequest(std::string(node->as_string()), request.path);
+          hc::AdmissionBlock blocked;
+          response.status = runtime.cluster->AdmissionRequest(std::string(node->as_string()), request.path, &blocked);
+          // Older coordinators match the v1 response body byte for byte.
+          if (response.status == 202)
+            response.headers.emplace_back("Hardcharger-Admission-Wait", blocked.resource + ":" + std::to_string(blocked.ahead));
           response.body = R"({"admission":1})";
         }
         co_return response;
