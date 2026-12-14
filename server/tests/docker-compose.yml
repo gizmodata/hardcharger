@@ -43,3 +43,58 @@ services:
       interval: 2s
       timeout: 5s
       retries: 30
+
+  # Apache Ranger Admin with its PostgreSQL and its Solr audit store, for
+  # test_rbac_ranger_admin.py: the server downloads policies from a real Ranger Admin and
+  # audits to a real Solr. Behind the "ranger" profile, so the command above leaves them
+  # out (about 1.5 GB of images, and Ranger Admin takes a minute or two to set up):
+  #
+  #   docker compose -f server/tests/docker-compose.yml --profile ranger up -d --wait
+  #
+  # The images are Apache Ranger's own, wired by name: the Admin image expects ranger-db
+  # and ranger-solr. Passwords are test-only; the Admin's is RANGER_DB_PASSWORD.
+  ranger-db:
+    image: apache/ranger-db:2.8.0
+    profiles: ["ranger"]
+    environment:
+      POSTGRES_PASSWORD: Rangertest1
+      RANGER_DB_USER: rangeradmin
+      RANGER_DB_PASSWORD: Rangertest1
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ranger"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  ranger-solr:
+    image: apache/ranger-solr:2.8.0
+    profiles: ["ranger"]
+    command: ["solr-precreate", "ranger_audits", "/opt/solr/server/solr/configsets/ranger_audits/"]
+    ports:
+      - "127.0.0.1:58983:8983"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8983/solr/ranger_audits/admin/ping"]
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  ranger-admin:
+    image: apache/ranger:2.8.0
+    profiles: ["ranger"]
+    environment:
+      POSTGRES_PASSWORD: Rangertest1
+      RANGER_DB_USER: rangeradmin
+      RANGER_DB_PASSWORD: Rangertest1
+    ports:
+      - "127.0.0.1:56080:6080"
+    depends_on:
+      ranger-db:
+        condition: service_healthy
+      ranger-solr:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -u admin:Rangertest1 http://localhost:6080/service/public/v2/api/servicedef/name/hive"]
+      interval: 5s
+      timeout: 5s
+      start_period: 300s
+      retries: 60
