@@ -1,7 +1,7 @@
 plugins { id("com.android.test") }
 android {
     namespace = "com.gizmodata.hardcharger.releasetests"
-    compileSdk = 36
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     defaultConfig {
         minSdk = 28
         targetSdk = 36
