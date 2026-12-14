@@ -6,6 +6,22 @@ import { InternalSqlDetails } from "../../src/components/InternalSqlDetails";
 import { parseDistribution } from "../../src/lib/sqlMonitor";
 
 afterEach(cleanup);
+it("replaces an admission wait with the outcome, without inventing worker counts", () => {
+  const wait = {
+    state: "queued",
+    admission: { resource: "memory", node: "worker-b", slots: 1, ahead: 0 },
+    fragments: [],
+  };
+  const view = render(<ExecutionIndicator distribution={JSON.stringify(wait)} cluster />);
+  const indicator = screen.getByTestId("execution-indicator");
+  expect(indicator.textContent).toBe("Waiting for memory on worker-b");
+  const race = { plan: "race", state: "succeeded", nodes: 1, fragments: [{ node: "a", state: "cancelled" }] };
+  view.rerender(<ExecutionIndicator distribution={JSON.stringify({ ...race, winner: "one node" })} cluster />);
+  expect(indicator.textContent).toBe("This node answered first");
+  expect(indicator.title).not.toMatch(/Waiting|distributed/);
+  view.rerender(<ExecutionIndicator distribution={JSON.stringify({ ...race, winner: "cluster" })} cluster />);
+  expect(indicator.textContent).toBe("Cluster answered first");
+});
 it("distinguishes distributed, local and missing execution metadata on a cluster member", () => {
   const view = render(<ExecutionIndicator cluster />);
   expect(screen.getByTestId("execution-indicator").textContent).toBe("Execution unknown");

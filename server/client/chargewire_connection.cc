@@ -49,7 +49,11 @@ class QueryProgress {
         const auto* state = f.as_object().if_contains("state");
         if (state && *state == "succeeded") ++done;
       }
-      if (const auto* wait = d.if_contains("admission"); wait && wait->is_object()) {
+      // A race lists only the cluster contender. Its cancellation means
+      // the local answer won, even though zero worker tasks succeeded.
+      if (const auto* winner = d.if_contains("winner"); winner && (*winner == "one node" || *winner == "cluster")) {
+        line << (*winner == "cluster" ? "Cluster" : "This node") << " answered first | receiving results";
+      } else if (const auto* wait = d.if_contains("admission"); wait && wait->is_object()) {
         const auto& detail = wait->as_object();
         const auto* resource = detail.if_contains("resource");
         line << "Waiting for " << (resource && *resource == "memory" ? "memory" :

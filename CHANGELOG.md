@@ -18,6 +18,9 @@ own changelog in `python/CHANGELOG.md`.
   `cluster_distribution_admission_timeout` at startup or change
   `hardcharger.distribution_admission_timeout` per session or globally.
   Zero removes that limit. [#135](https://github.com/gizmodata/hardcharger/issues/135)
+- The interactive client and SQL Monitor identify which side won an automatic
+  race. A worker wait on the cluster side leaves the statement running while
+  the local query makes progress.
 
 - **Apache Ranger can decide data access (opt-in).** With `rbac_ranger_url` and
   `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies

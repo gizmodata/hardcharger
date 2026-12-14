@@ -289,8 +289,10 @@ export function stageDescription(distribution: Distribution, stage: string | und
   return `${number}${info?.what ? `: ${info.what}` : ""}${notes.length ? ` (${notes.join(", ")})` : ""}`;
 }
 
-/** "2 nodes", or "2 nodes · 1 failed" while or after the fragments ran. */
+/** Show a race winner or a pending wait before reporting fragment counts. */
 export function distributionSummary(distribution: Distribution): string {
+  if (distribution.winner === "one node") return "This node answered first";
+  if (distribution.winner === "cluster") return "Cluster answered first";
   if (distribution.admission) {
     const { node, resource, ahead } = distribution.admission;
     const reason = resource === "memory" ? "memory" : resource === "slots" ? "worker slots" : "capacity";

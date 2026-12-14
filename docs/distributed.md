@@ -396,6 +396,14 @@ includes waiting requests on that node and excludes running statements.
 If a worker supplies no details, the resource is `capacity` and the count
 is absent. The live wait disappears when admission finishes.
 
+In `auto`, a query may [race one node against the cluster](#racing-one-node-against-the-cluster).
+While the local query runs, a worker wait on the cluster side belongs to
+that side's internal session. SQL Monitor shows the user's statement as
+executing and its progress document has no admission wait. The interactive
+client and SQL Monitor identify which side answered first. If `auto` sends
+the query directly across the cluster, the same wait appears on the user's
+statement.
+
 ```sql
 SET hardcharger.distribution_admission_timeout = 60;
 ```

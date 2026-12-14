@@ -27,31 +27,31 @@ export function QueryProgress({
       ? (distribution.stages ?? []).filter((s) => s.state === "merging" || s.state === "succeeded").length
       : 0;
   const workDone = distribution ? distributionProgress(distribution) : undefined;
+  // Race fragments describe the cluster contender only. A cancelled one
+  // can mean the local execution has already produced a successful answer.
+  const tasks = distribution && !distribution.admission && !distribution.winner;
   const estimate = document?.progress?.fraction;
   const fraction =
     !distribution && typeof estimate === "number" && Number.isFinite(estimate) && estimate >= 0 && estimate <= 1
       ? estimate
       : undefined;
-  const phase = cancelling
-    ? "Cancelling…"
-    : document?.state === "queued"
-      ? "Queued…"
-      : distribution
-        ? distribution.admission
-          ? distributionSummary(distribution)
-          : fragments.length && complete === fragments.length
-            ? staged && !fragments.some((f) => f.stage === "") && !merging
-              ? "Preparing the next stage…"
-              : "Merging / receiving results…"
-            : "Distributed query running…"
-        : receiving || document?.state === "succeeded"
-          ? "Receiving results…"
-          : "Executing query…";
+  function phase() {
+    if (cancelling) return "Cancelling…";
+    if (document?.state === "queued") return "Queued…";
+    if (!distribution) return receiving || document?.state === "succeeded" ? "Receiving results…" : "Executing query…";
+    if (distribution.winner) return "Receiving results…";
+    if (distribution.admission) return distributionSummary(distribution);
+    if (!fragments.length || complete !== fragments.length) return "Distributed query running…";
+    return staged && !fragments.some((f) => f.stage === "") && !merging
+      ? "Preparing the next stage…"
+      : "Merging / receiving results…";
+  }
+  const Icon = distribution && distribution.winner !== "one node" ? Network : Server;
   return (
     <div className="query-progress" data-testid="query-progress">
       <div className="query-progress-heading">
-        {distribution ? <Network size={18} aria-hidden="true" /> : <Server size={18} aria-hidden="true" />}
-        <strong>{phase}</strong>
+        <Icon size={18} aria-hidden="true" />
+        <strong>{phase()}</strong>
         {fraction !== undefined && (
           <span>
             {Math.floor(fraction * 100)}% <small>(estimated)</small>
@@ -59,17 +59,11 @@ export function QueryProgress({
         )}
       </div>
       <progress
-        aria-label={distribution ? "Completed worker tasks" : "Estimated query progress"}
-        max={distribution ? Math.max(1, fragments.length) : 1}
-        value={
-          distribution?.admission
-            ? undefined
-            : distribution && fragments.length
-              ? (workDone ?? 0) * fragments.length
-              : fraction
-        }
+        aria-label={tasks ? "Completed worker tasks" : "Estimated query progress"}
+        max={tasks ? Math.max(1, fragments.length) : 1}
+        value={tasks && fragments.length ? (workDone ?? 0) * fragments.length : fraction}
       />
-      {distribution && !distribution.admission && (
+      {tasks && (
         <p>
           {complete} of {fragments.length} {staged ? "worker tasks" : "workers"} complete
           {staged ? " across the stages started so far" : ""}.
@@ -83,7 +77,7 @@ export function QueryProgress({
         </p>
       )}
       {rows > 0 && <p>{rows.toLocaleString()} rows received</p>}
-      {distribution && !distribution.admission && (
+      {tasks && (
         <details>
           <summary>Worker progress</summary>
           <DistributionDetails distribution={distribution} />

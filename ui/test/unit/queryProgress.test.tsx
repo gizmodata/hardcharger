@@ -21,6 +21,23 @@ it("reports the admission wait instead of zero worker tasks", () => {
   expect(screen.queryByText(/0 of 0/)).toBeNull();
 });
 
+it.each(["one node", "cluster"])("reports the %s race winner while receiving rows", (winner) => {
+  const distribution = {
+    plan: "race",
+    nodes: 1,
+    state: "succeeded",
+    winner,
+    fragments: [{ node: "worker-a", state: winner === "cluster" ? "succeeded" : "cancelled" }],
+  };
+  render(<QueryProgress rows={1} receiving document={doc({ distribution })} />);
+  expect(screen.getByText("Receiving results…")).toBeTruthy();
+  expect(
+    screen.getByText(winner === "cluster" ? /the cluster answered first/ : /this node alone answered first/),
+  ).toBeTruthy();
+  expect(screen.getByRole("progressbar").hasAttribute("value")).toBe(false);
+  expect(screen.queryByText(/of 1 worker|Distributed query running|Waiting for/)).toBeNull();
+});
+
 it("shows unknown progress without inventing a percentage", () => {
   render(<QueryProgress rows={0} document={doc({})} />);
   expect(screen.getByRole("progressbar").hasAttribute("value")).toBe(false);
