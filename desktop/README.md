@@ -46,7 +46,9 @@ dependencies listed in `.github/workflows/desktop.yml`. Run
 bundler adds the GTK, WebKitGTK and AppIndicator dependencies automatically.
 Test each package under an ordinary account with no running server on port 31337 using
 `dbus-run-session -- xvfb-run -a bash scripts/smoke-linux.sh /absolute/path/to/executable`.
-The script uses Openbox without a tray and a temporary data directory.
+The script uses Openbox without a tray and a temporary data directory. It starts the
+bundled server, opens and closes the SQL workspace, checks zoom in both windows, then
+minimizes the dashboard, reopens the existing instance and verifies a clean shutdown.
 
 ## Behavior and boundaries
 

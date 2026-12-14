@@ -21,10 +21,45 @@ if [[ -z $window ]] || ! ready; then
     echo "Dashboard or server failed to start"
     exit 1
 fi
+wait_zoom() {
+    for _ in {1..20}; do
+        if grep -Fq "$1" "$work/data/view.json" 2>/dev/null; then return 0; fi
+        sleep 0.2
+    done
+    echo "Text size did not reach $1"
+    exit 1
+}
 xdotool windowactivate --sync "$window" key --clearmodifiers ctrl+equal
-for _ in {1..20}; do [[ -s $work/data/view.json ]] && break; sleep 0.2; done
-grep -q '1\.15' "$work/data/view.json"
+wait_zoom 1.15
 xdotool key --clearmodifiers ctrl+0
+wait_zoom 1.0
+# Open the server's web UI through the native app menu. Closing this window
+# requires WebKit to run the app's same-origin cleanup navigation.
+xdotool key --clearmodifiers ctrl+1
+for _ in {1..20}; do
+    # X11 title matching can drop the Unicode dash under the C locale.
+    workspace=$(xdotool search --onlyvisible --class 'hardcharger' 2>/dev/null | grep -vx "$window" | head -n 1 || true)
+    if [[ -n $workspace ]]; then break; fi
+    sleep 1
+done
+[[ -n $workspace ]] || { echo "SQL workspace did not open"; exit 1; }
+xdotool getwindowname "$workspace" | grep -q 'SQL Workspace'
+xdotool windowactivate --sync "$workspace"
+sleep 2
+xdotool key --clearmodifiers ctrl+minus
+wait_zoom 0.85
+xdotool key --clearmodifiers ctrl+0
+wait_zoom 1.0
+xdotool key --clearmodifiers alt+F4
+for _ in {1..15}; do
+    if ! xdotool getwindowname "$workspace" >/dev/null 2>&1; then break; fi
+    sleep 1
+done
+if xdotool getwindowname "$workspace" >/dev/null 2>&1; then
+    echo "SQL workspace did not close"
+    exit 1
+fi
+xdotool windowactivate --sync "$window"
 xdotool key --clearmodifiers alt+F4
 sleep 1
 ready
@@ -43,4 +78,4 @@ if kill -0 "$app" 2>/dev/null || ready; then
     exit 1
 fi
 wait "$app"
-echo "Desktop launch, zoom, minimize, restore and quit passed"
+echo "Desktop launch, zoom, SQL workspace, minimize, restore and quit passed"
