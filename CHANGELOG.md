@@ -66,6 +66,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- CI checks the Engine SDK checksum manifest against the digest pinned
+  alongside the engine source before installing a release archive.
+  [#130](https://github.com/gizmodata/hardcharger/issues/130)
 - Multi-node Helm installations route clients to pod 0 so sessions survive
   source IP changes behind a proxy. Reconnect after upgrading. The headless
   Service still includes all nodes. [#132](https://github.com/gizmodata/hardcharger/issues/132)

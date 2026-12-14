@@ -10,6 +10,19 @@ The tag's Linux arm64 server must also pass the performance budgets against earl
 releases and upstream DuckDB. The GitHub Release includes the checksummed performance baseline
 archive. See [the benchmark workloads and thresholds](benchmarks.md#comparing).
 
+### Engine SDK verification
+
+For an SDK update, review the release assets in `gizmodata/hardcharger-engine`.
+Update the tag, its resolved source commit and the SHA-256 of the release's
+`SHA256SUMS` file together in `server/scripts/duckdb-source.sh`. Check the
+manifest against the release asset digest. Keep that digest in source control
+so replacing the remote archive and its manifest together fails verification.
+On an SDK cache miss, `.github/actions/dep-cache` calls
+`server/scripts/install-engine-sdk.py`. It checks the tag, manifest,
+platform archive and embedded metadata before replacing the installation.
+The cache key includes the pins and installer. Run
+`server/tests/test_extension_build_cache.py` when changing this path.
+
 The ThreadSanitizer shards use the pinned `linux-arm64-tsan` engine release SDK with its optional
 extensions compiled with TSan and linked in. The dependency cache verifies the SDK provenance,
 TPC-DS instrumentation, OpenSSL linkage and allocator configuration. The server links the same

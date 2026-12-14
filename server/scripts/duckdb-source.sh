@@ -3,6 +3,8 @@ DUCKDB_REPOSITORY=https://github.com/gizmodata/hardcharger-engine.git
 DUCKDB_COMMIT=a64fe4d2df2516dc7c7b5a7925e22f359badc8a0
 DUCKDB_VERSION_NAME=v2.0.1
 HARDCHARGER_ENGINE_TAG=v2.0.4
+# Digest of the engine release's SHA256SUMS. Update with the tag and source commit.
+HARDCHARGER_ENGINE_MANIFEST_SHA256=9cac05e24adaba722ffbf9c7c82a00ffb7a1a8330bf7d9b6ee5a82ef13f37277
 
 prepare_duckdb_source() {
   if [ ! -e "$SRC/.git" ]; then

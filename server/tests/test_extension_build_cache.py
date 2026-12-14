@@ -91,7 +91,21 @@ def test_retired_patch_cleanup_preserves_upstream_patches_and_is_idempotent(tmp_
         assert not retired.exists() and not fetched.exists() and not stamp.exists()
 
 
-@pytest.mark.parametrize("mismatch", [None, "checksum", "commit", "platform"])
+def test_engine_sdk_manifest_must_match_the_independent_pin(tmp_path):
+    verify = runpy.run_path(path_name=str(SCRIPTS / "install-engine-sdk.py"))["verified_checksums"]
+    manifest = tmp_path / "SHA256SUMS"
+    expected = "a" * 64 + "  ./hardcharger-engine-sdk-test.tar.gz\n"
+    manifest.write_bytes(data=expected.encode())
+    pin = "HARDCHARGER_ENGINE_MANIFEST_SHA256=" + hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert verify(manifest=manifest, pin=pin) == expected
+    with pytest.raises(ValueError, match="pinned release manifest"):
+        verify(manifest=manifest, pin="")
+    manifest.write_bytes(data=("b" * 64 + expected[64:]).encode())
+    with pytest.raises(ValueError, match="pinned release manifest"):
+        verify(manifest=manifest, pin=pin)
+
+
+@pytest.mark.parametrize("mismatch", [None, "checksum", "commit", "platform", "archive"])
 def test_install_verified_engine_sdk_over_cached_install(tmp_path, mismatch):
     source = tmp_path / "sdk"
     include = source / "include"
@@ -114,7 +128,13 @@ def test_install_verified_engine_sdk_over_cached_install(tmp_path, mismatch):
 
     args = dict(archive=archive, checksums=f"{digest}  ./{archive.name}\n", commit=commit,
                 platform=platform, destination=destination, stage=tmp_path / "stage")
-    if mismatch:
+    if mismatch == "archive":
+        archive.write_bytes(data=archive.read_bytes() + b"changed")
+        with pytest.raises(ValueError, match="Checksum mismatch"):
+            install(**args)
+        assert not args["stage"].exists()
+        assert (destination / "old").read_text() == "cached install"
+    elif mismatch:
         key = "checksums" if mismatch == "checksum" else mismatch
         args[key] = "mismatch"
         with pytest.raises(ValueError):
