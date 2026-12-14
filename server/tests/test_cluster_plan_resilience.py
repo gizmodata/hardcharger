@@ -221,6 +221,16 @@ def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path
             first = pool.submit(run_query, session=slow, sql=scan)
             try:
                 assert eventually(check=lambda: worker_reached(node=nodes[2], stage=stage), timeout=60)
+                # The coordinator sees a remote worker's pinned session on a heartbeat.
+                # The reservation for possible local recovery is not a running fragment.
+                def held_on_worker():
+                    members = fast.rows(sql="SELECT fragment_slots, running_fragments FROM hardcharger_cluster_members() "
+                                            "WHERE node_name='node-c'")
+                    return len(members) == 1 and 0 < members[0]["running_fragments"] <= members[0]["fragment_slots"]
+
+                fast.execute(sql="SET hardcharger.distribution='off'")
+                assert eventually(check=held_on_worker)
+                fast.execute(sql="SET hardcharger.distribution='force'")
                 second = pool.submit(run_query, session=fast, sql=small)
                 answer, doc = second.result(timeout=30 * TIMEOUT_SCALE)
                 assert not first.done()

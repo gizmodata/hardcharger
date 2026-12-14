@@ -745,6 +745,26 @@ TEST(ClusterStages, SpillDirectorySwitchPreservesRowsAndCleansOnlyOwnedChildren)
   std::filesystem::remove_all(parent);
 }
 
+TEST(ClusterPartBudget, MembershipCountsWorkerPinsThroughReleaseAndExpiry) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(8);
+  const Budget::Key key{"a", "plan"};
+  const auto now = Budget::Clock::now();
+  EXPECT_EQ(budget.capacity(), 8);
+  ASSERT_EQ(budget.Update(key, "acquire", 4, now, 7, true), 200);
+  auto reducer = budget.Pin(key, now, true);
+  EXPECT_EQ(budget.active(), 0);
+  auto worker = budget.Pin(key, now);
+  auto result = budget.Pin(key, now);
+  ASSERT_EQ(budget.active(), 2);
+  worker.reset();
+  EXPECT_EQ(budget.active(), 1);
+  EXPECT_FALSE(budget.Pin(key, now + Budget::lease));
+  EXPECT_EQ(budget.active(), 1);
+  result.reset();
+  EXPECT_EQ(budget.active(), 0);
+}
+
 TEST(ClusterPartBudget, GrantsWholeRequestsInArrivalOrderAndPinsRetiringWorkers) {
   using Budget = hardcharger::ClusterPartBudget;
   Budget budget(4);

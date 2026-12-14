@@ -394,7 +394,11 @@ Iceberg table runs on the coordinating node).
   [SQL Monitor guide](sql-monitor.md#a-clusters-nodes-and-distributed-statements).
 - **The Cluster page** (`/ui/cluster`, and a header pill: "Cluster · N of M nodes") shows
   membership, node health, the threads and memory each node runs with, and active work
-  across the nodes.
+  across the nodes. The fragment count comes from `hardcharger_cluster_members()`.
+  `running_fragments` counts worker sessions holding a slot, including results
+  still being read. It excludes unused reservations and the coordinator's own
+  reducer. `fragment_slots` is the worker session capacity. Neither measures
+  CPU usage. Peer counts refresh on the next heartbeat.
 - **In SQL:** `hardcharger_cluster_members()`, `hardcharger_cluster_check()`,
   `hardcharger_cluster_sessions()`, `hardcharger_cluster_live_queries()` and
   `hardcharger_cluster_query('<sql>')` (one statement on every node, with each node's rows)

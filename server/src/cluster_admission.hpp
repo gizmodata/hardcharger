@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <limits>
@@ -40,6 +41,11 @@ class ClusterPartBudget {
   static constexpr auto lease = std::chrono::seconds(60);
 
   explicit ClusterPartBudget(int capacity) : capacity_(capacity) {}
+
+  // Membership is polled on an I/O thread. Count only actual worker pins,
+  // including results that still occupy a slot after the grant was retired.
+  int capacity() const { return capacity_; }
+  int active() const { return active_.load(std::memory_order_relaxed); }
 
   // DuckDB's TemporaryMemoryManager targets 512 default blocks (128 MiB) per thread
   // for an operator state, capped at 1/16 of the engine limit. Keep at least the
@@ -112,6 +118,7 @@ class ClusterPartBudget {
       if (coordinator) it->second.coordinator_active = false;
       else {
         --it->second.active;
+        active_.fetch_sub(1, std::memory_order_relaxed);
         if (it->second.closed) --used_;
       }
       EraseIfIdle(it);
@@ -127,6 +134,7 @@ class ClusterPartBudget {
     } else {
       if (entry.active == entry.slots) return {};
       ++entry.active;
+      active_.fetch_add(1, std::memory_order_relaxed);
     }
     lock.unlock();
     return std::shared_ptr<void>(this, std::move(unpin));
@@ -171,6 +179,7 @@ class ClusterPartBudget {
   }
 
   const int capacity_;
+  std::atomic<int> active_{0};
   std::mutex mutex_;
   int used_ = 0;
   int64_t used_memory_ = 0;

@@ -1004,8 +1004,8 @@ ClusterMember ClusterRegistry::Self() const {
       if (live->second > 0) self.memory_limit_bytes = live->second;
     }
   }
-  self.fragment_slots = 0;
-  self.running_fragments = 0;
+  self.fragment_slots = part_budget_.capacity();
+  self.running_fragments = part_budget_.active();
   return self;
 }
 
