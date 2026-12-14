@@ -66,6 +66,8 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- PostgreSQL 17 Alpine and 18 integration test containers use pinned
+  multi-architecture image digests. [#131](https://github.com/gizmodata/hardcharger/issues/131)
 - CI checks the Engine SDK checksum manifest against the digest pinned
   alongside the engine source before installing a release archive.
   [#130](https://github.com/gizmodata/hardcharger/issues/130)

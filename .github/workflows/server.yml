@@ -431,7 +431,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
         env:
           POSTGRES_USER: hardcharger
           POSTGRES_PASSWORD: hardcharger
@@ -668,7 +668,7 @@ jobs:
         run: |
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - name: Start PostgreSQL (macOS)
         if: runner.os == 'macOS'
@@ -1001,7 +1001,7 @@ jobs:
           tar -C server/build -xzf "$RUNNER_TEMP/test-hook-binaries.tar.gz"
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           docker compose -f server/tests/docker-compose.yml up -d --wait
           cc -O2 -Wall -Werror -shared -fPIC server/tests/four_cpus.c -ldl -o "$RUNNER_TEMP/four-cpus.so"
           cd server/tests
@@ -1351,7 +1351,7 @@ jobs:
         run: |
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Test services
@@ -1598,7 +1598,7 @@ jobs:
         run: |
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Test services
