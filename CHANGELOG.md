@@ -66,9 +66,6 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
-- A distributed GROUP BY can still aggregate on each worker when only some
-  grouping columns have statistics. A small known lower bound no longer
-  triggers a repartition of the input by itself.
 - Cancelling a distributed attempt also cancels the statements on its
   reserved worker sessions. Chargewire retries the interrupt if cancellation
   arrives before DuckDB starts executing. Worker capacity remains charged

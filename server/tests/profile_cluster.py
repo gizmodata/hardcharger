@@ -131,7 +131,7 @@ def summarize(path):
     return {"observed_finish_ms": finished, "admission_samples": waits}
 
 
-def run(*, launcher, directory, memory, source, interval, prime_one_key):
+def run(*, launcher, directory, memory, source, interval, sketches):
     import psutil
 
     data = h.tpch_data(scale=1, files=32)
@@ -152,15 +152,21 @@ def run(*, launcher, directory, memory, source, interval, prime_one_key):
             session.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1")
             sessions[label] = session
         cases = [("q1",), ("q9",), ("scan", "q1")]
-        if prime_one_key:
-            # Reproduce the moment when only one of the two GROUP BY columns
-            # has a sketch. Run the pair before any other distributed Q1.
+        if sketches != "background":
+            # Run the pair before any other distributed Q1. The wait control
+            # includes the second sketch's cost in the measured statement.
             q1 = sessions["q1"]
             q1.execute(sql="SET hardcharger.ndv_background=false")
-            plan = h.explain(session=q1, sql="SELECT l_returnflag, count(*) FROM lineitem GROUP BY 1")
+            prime = queries["q1"] if sketches == "both" else "SELECT l_returnflag, count(*) FROM lineitem GROUP BY 1"
+            started = time.monotonic()
+            plan = h.explain(session=q1, sql=prime)
+            print("Sketch preparation (ms)", round(number=(time.monotonic() - started) * 1000))
             if "l_returnflag (3, exact)" not in plan.get("placement", ""):
                 raise RuntimeError("could not prime the return flag sketch")
-            q1.execute(sql="RESET hardcharger.ndv_background")
+            if sketches == "both" and "l_linestatus (2, exact)" not in plan["placement"]:
+                raise RuntimeError("could not prime the line status sketch")
+            if sketches != "wait":
+                q1.execute(sql="RESET hardcharger.ndv_background")
             cases.reverse()
         for labels in cases:
             path = directory / ("-".join(labels) + ".jsonl")
@@ -170,6 +176,8 @@ def run(*, launcher, directory, memory, source, interval, prime_one_key):
             for label in labels:
                 assert_same_result(expected=expected[label], actual=results[label])
             print(f"{path.name} matched one node {summarize(path=path)}")
+            if sketches == "wait" and len(labels) == 2:
+                sessions["q1"].execute(sql="RESET hardcharger.ndv_background")
 
 
 def main():
@@ -178,19 +186,20 @@ def main():
     parser.add_argument("--memory", default="2GiB")
     parser.add_argument("--source", choices=["parquet", "lake"], default="parquet")
     parser.add_argument("--interval-ms", type=int, default=20)
-    parser.add_argument("--prime-one-key", action="store_true", help="start the pair with one Q1 key sketched")
+    parser.add_argument("--sketches", choices=["background", "one", "both", "wait"], default="background",
+                        help="initial Q1 sketch coverage or wait for the missing key during Q1")
     args = parser.parse_args()
     if args.interval_ms < 10:
         parser.error("sample interval must be at least 10 ms")
     args.out.mkdir(mode=0o700)
     metadata = {"memory": args.memory, "source": args.source, "interval_ms": args.interval_ms,
-                "prime_one_key": args.prime_one_key, "nodes": 3, "threads": 2, "sf": 1, "distribution": "force"}
+                "sketches": args.sketches, "nodes": 3, "threads": 2, "sf": 1, "distribution": "force"}
     (args.out / "run.json").write_text(data=json.dumps(obj=metadata) + "\n", encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
         launcher = Launcher(tmp_path=pathlib.Path(tmp))
         try:
             run(launcher=launcher, directory=args.out, memory=args.memory, source=args.source,
-                interval=args.interval_ms / 1000, prime_one_key=args.prime_one_key)
+                interval=args.interval_ms / 1000, sketches=args.sketches)
         finally:
             launcher.stop_all()
 

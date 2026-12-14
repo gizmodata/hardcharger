@@ -1261,9 +1261,9 @@ TEST_F(Placement, UncountedGroupsOfALargeInputAreAggregatedWhereTheRowsAre) {
   EXPECT_EQ(Wrong(sql, plan), "");
 }
 
-// Background sketches arrive column by column. Learning a lower bound of three
-// groups should not turn a partial gather into a hash exchange of the input.
-TEST_F(Placement, PartialGroupStatisticsKeepAnUninformativeEstimateAPlaceholder) {
+// A sketch for the first key can be the same for a six-group result and
+// a group per row. Check both before changing how partial statistics are costed.
+TEST_F(Placement, SmallGroupKeyDoesNotBoundAnUncountedSecondKey) {
   cost_ = Scaled(1);  // real rows, including the fallback number of groups
   Must(connection_, "CREATE TABLE flags AS SELECT i AS k, 'f' || (i % 3) AS f, 's' || (i % 2) AS s, "
                     "i % 25000 AS c, (i % 101)::DECIMAL(12, 2) AS v FROM range(400000) r(i)");
@@ -1275,9 +1275,12 @@ TEST_F(Placement, PartialGroupStatisticsKeepAnUninformativeEstimateAPlaceholder)
     Sketch("flags", column, false);
     const auto plan = Plan(sql, 3, tables);
     EXPECT_NE(plan.Explain().find("columns with no distinct count"), std::string::npos) << plan.Explain();
-    EXPECT_EQ(What(plan).rfind("partial AGGREGATE -> gather", 0), 0u) << plan.Explain();
     EXPECT_EQ(Wrong(sql, plan, true), "");
   }
+  Sketch("flags", "f", false);
+  const auto both = Plan(sql, 3, tables);
+  EXPECT_EQ(What(both).rfind("partial AGGREGATE -> gather", 0), 0u) << both.Explain();
+  EXPECT_EQ(Wrong(sql, both, true), "");
   // A large known lower bound still rules out gathering every state.
   const std::string many = "SELECT c, upper(s), count(*), sum(v) FROM flags GROUP BY c, upper(s)";
   sketches_.clear();
@@ -1285,6 +1288,16 @@ TEST_F(Placement, PartialGroupStatisticsKeepAnUninformativeEstimateAPlaceholder)
   const auto plan = Plan(many, 3, tables, kSplit);
   EXPECT_NE(plan.Explain().find("columns with no distinct count"), std::string::npos) << plan.Explain();
   EXPECT_NE(What(plan).rfind("partial AGGREGATE -> gather", 0), 0u) << plan.Explain();
+
+  // With a downstream top-N, each worker can discard most of the groups.
+  // Knowing only the small column must not introduce a second aggregation.
+  sketches_.clear();
+  Sketch("flags", "f", false);
+  const std::string top = "SELECT upper(f), k, sum(v) AS t FROM flags GROUP BY 1, 2 ORDER BY t DESC, k LIMIT 10";
+  const auto limited = Plan(top, 3, tables, kSplit);
+  EXPECT_NE(limited.Explain().find("columns with no distinct count"), std::string::npos) << limited.Explain();
+  EXPECT_EQ(limited.Explain().find("partial AGGREGATE"), std::string::npos) << limited.Explain();
+  EXPECT_EQ(Wrong(top, limited, true), "");
 }
 
 // The same groups when a side read at plan time makes the join's input larger than DuckDB said
