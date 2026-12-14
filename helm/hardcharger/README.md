@@ -17,6 +17,22 @@ Then `SELECT node_name, state, alive FROM hardcharger_cluster_members()`. The
 [distributed query guide](../../docs/distributed.md) explains how the cluster plans and runs
 statements, and its settings.
 
+### Client sessions and upgrades
+
+With multiple nodes, the client Service sends every connection to pod 0
+of the StatefulSet. Chargewire sessions and web sign-ins live in one
+server process. A load balancer or Ingress can change the source IP
+between connections. The headless Service still selects all nodes for
+distributed work. If pod 0 is unavailable, new clients must wait for it
+to become ready and reconnect after a restart.
+
+Upgrading a multi-node installation or scaling between one and several
+nodes changes the client Service selector. Plan for clients to reconnect
+and sign in again. A one-node installation retains its original selector
+and ClientIP affinity.
+
+### Storage and configuration
+
 The chart runs only the nodes: the data stays where you keep it. A distributed statement reads
 storage every node reaches: object storage (a DuckLake on S3, GCS or Azure, attached with
 `server.initSql`), or a shared filesystem mounted on every pod with `extraVolumes` and

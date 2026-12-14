@@ -100,6 +100,23 @@ def test_scratch_volume_and_certificate_regeneration():
     assert "scratch" not in {v["name"] for v in sts["spec"]["template"]["spec"]["volumes"]}
 
 
+@pytest.mark.parametrize("nodes", [1, 3])
+def test_client_service_keeps_sessions_on_the_first_worker(nodes):
+    rendered = render(f"cluster.nodes={nodes}")
+    sts = rendered["StatefulSet"][0]
+    name = sts["metadata"]["name"]
+    services = {s["metadata"]["name"]: s["spec"] for s in rendered["Service"]}
+    client = services[name]
+    labels = sts["spec"]["selector"]["matchLabels"]
+    assert services[sts["spec"]["serviceName"]]["selector"] == labels
+    if nodes == 1:
+        assert client["selector"] == labels
+        assert client["sessionAffinity"] == "ClientIP"
+    else:
+        assert client["selector"] == {**labels, "statefulset.kubernetes.io/pod-name": f"{name}-0"}
+        assert "sessionAffinity" not in client
+
+
 def test_a_generated_cluster_renders_a_node_certificate_per_pod():
     rendered = render("cluster.nodes=3")
     sts = rendered["StatefulSet"][0]

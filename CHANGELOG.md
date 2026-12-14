@@ -66,6 +66,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- Multi-node Helm installations route clients to pod 0 so sessions survive
+  source IP changes behind a proxy. Reconnect after upgrading. The headless
+  Service still includes all nodes. [#132](https://github.com/gizmodata/hardcharger/issues/132)
 - Cancelling a distributed attempt also cancels the statements on its
   reserved worker sessions. Chargewire retries the interrupt if cancellation
   arrives before DuckDB starts executing. Worker capacity remains charged
