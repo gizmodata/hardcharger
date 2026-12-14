@@ -6,6 +6,8 @@ the parallel pool and timed out on macOS CI."""
 import ast
 import pathlib
 
+from conftest import tsan_shard
+
 TESTS = pathlib.Path(__file__).resolve().parent
 
 
@@ -34,3 +36,13 @@ def test_the_check_finds_a_mark_on_a_helper():
     source = "import pytest\n\n@pytest.mark.serial\ndef helper():\n    pass\n\ndef test_x():\n    pass\n"
     assert marked_non_tests(source=source) == ["helper:3"]
     assert marked_non_tests(source=source.replace("def helper", "def test_helper")) == []
+
+
+def test_tsan_assigns_every_module_to_one_shard_regardless_of_working_directory():
+    names = {source.name for source in TESTS.glob(pattern="test_*.py")}
+    first, second = ({name for name in names if tsan_shard(filename=name) == shard} for shard in (1, 2))
+    assert first.isdisjoint(second) and first | second == names
+    assert "test_cluster_plan_exchange.py" in first
+    assert {"test_cluster_tpcds.py", "test_cluster_tpch.py"} <= second
+    for name in names:
+        assert tsan_shard(filename=f"server/tests/{name}") == tsan_shard(filename=name)

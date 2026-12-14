@@ -15,6 +15,8 @@ RELEASE_JOBS = [
     "install on glibc 2.28 (linux-amd64-baseline)", "install on glibc 2.28 (linux-arm64)",
     "web UI e2e (chromium)", "web UI e2e (webkit)",
     "windows / build and test (windows-amd64)", "windows / build and test (windows-arm64)",
+    "windows / server tests (windows-amd64, parallel)", "windows / server tests (windows-amd64, serial)",
+    "windows / server tests (windows-arm64, parallel)", "windows / server tests (windows-arm64, serial)",
     "windows / msi (windows-amd64)", "windows / msi (windows-arm64)", "checksums", "image",
     "address and undefined-behavior sanitizers (linux-arm64)", "thread sanitizer (linux-arm64, 1/2)",
     "thread sanitizer (linux-arm64, 2/2)", "release", "downstream",
@@ -23,8 +25,8 @@ CACHE = "warm sanitizer dependency caches (${{ matrix.name }})"
 
 
 class AlreadyTestedTests(unittest.TestCase):
-    def check_run(self, *, cache="skipped", failed=None, extra=None, artifacts=True):
-        jobs = [("failure" if name == failed else "success", name) for name in RELEASE_JOBS]
+    def check_run(self, *, cache="skipped", failed=None, extra=None, artifacts=True, missing=None):
+        jobs = [("failure" if name == failed else "success", name) for name in RELEASE_JOBS if name != missing]
         jobs.append((cache, CACHE))
         if extra:
             jobs.append(extra)
@@ -69,6 +71,14 @@ else:
 
     def test_failed_sanitizer_still_blocks_reuse(self):
         self.assertEqual(self.check_run(failed="thread sanitizer (linux-arm64, 2/2)")["tested"], "false")
+
+    def test_reuse_requires_both_windows_passes_for_each_platform(self):
+        for platform in ("windows-amd64", "windows-arm64"):
+            for phase in ("parallel", "serial"):
+                job = f"windows / server tests ({platform}, {phase})"
+                with self.subTest(job=job):
+                    self.assertEqual(first=self.check_run(missing=job)["tested"], second="false")
+                    self.assertEqual(first=self.check_run(failed=job)["tested"], second="false")
 
     def test_skipped_sanitizer_shards_may_skip(self):
         self.assertEqual(self.check_run(extra=("skipped", "thread sanitizer (linux-arm64, ${{ matrix.shard }}/2)"))["tested"], "true")

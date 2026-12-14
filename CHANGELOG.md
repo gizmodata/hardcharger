@@ -118,6 +118,10 @@ own changelog in `python/CHANGELOG.md`.
   changes and their journal entry. Other replicas can commit while a large
   catalog is being registered. A writer that loses a race rechecks permissions
   against the new version. [#125](https://github.com/gizmodata/hardcharger/issues/125)
+- The release workflow assigns ThreadSanitizer test files consistently and
+  runs the Windows serial and parallel suites on separate standard runners
+  against the same binaries. Both suites must pass before signing.
+  [#118](https://github.com/gizmodata/hardcharger/issues/118)
 - Cancelling a distributed attempt also cancels the statements on its
   reserved worker sessions. Chargewire retries the interrupt if cancellation
   arrives before DuckDB starts executing. Worker capacity remains charged

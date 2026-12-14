@@ -93,6 +93,9 @@ jobs:
       CC: cl
       CXX: cl
     steps:
+      - &start-clock
+        name: Start job timer
+        run: echo "HC_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - &build-checkout
         uses: actions/checkout@v7
       # The web UI every build embeds (server.yml's web-ui job).
@@ -289,7 +292,8 @@ jobs:
       # Windows Error Reporting writes a minidump of any test program that crashes, uploaded
       # below on failure: the unit tests once segfaulted at exit after every test passed
       # (2026-10-18, 1 run in 30), with no stack to go on.
-      - name: Crash dumps on
+      - &enable-crash-dumps
+        name: Crash dumps on
         shell: pwsh
         run: |
           $dir = Join-Path $env:RUNNER_TEMP 'crash-dumps'
@@ -313,27 +317,6 @@ jobs:
       - name: SDK unit tests
         if: ${{ !cancelled() && steps.chargewire.outcome == 'success' }}
         run: build-chargewire/chargewire-sdk-tests.exe --gtest_brief=1
-
-      # PostgreSQL for the access-control grant store (the tests fail without it). The
-      # x64 image ships PostgreSQL; elsewhere EnterpriseDB's x64 binaries (emulated on arm64).
-      - name: Start PostgreSQL
-        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
-        run: |
-          pgbin=""
-          for dir in "${PGBIN:-}" /c/Program\ Files/PostgreSQL/*/bin; do
-            if [ -n "$dir" ] && [ -x "$dir/initdb.exe" ]; then pgbin="$dir"; fi
-          done
-          if [ -z "$pgbin" ]; then
-            curl -sSfL --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o "$RUNNER_TEMP/pg.zip" https://get.enterprisedb.com/postgresql/postgresql-17.6-1-windows-x64-binaries.zip
-            pwsh -NoProfile -Command "Expand-Archive -Path '$RUNNER_TEMP/pg.zip' -DestinationPath '$RUNNER_TEMP/pg-bin'"
-            pgbin="$(cygpath -u "$RUNNER_TEMP")/pg-bin/pgsql/bin"
-          fi
-          echo "PostgreSQL from $pgbin"
-          tmp="$(cygpath -u "$RUNNER_TEMP")"
-          # Passwords are checked, as in the Linux jobs' container.
-          printf 'hardcharger\n' > "$tmp/pgpass"
-          "$pgbin/initdb.exe" -D "$tmp/pg" -U hardcharger --auth=scram-sha-256 --pwfile="$tmp/pgpass" -E UTF8
-          "$pgbin/pg_ctl.exe" -D "$tmp/pg" -o "-p 55433" -l "$tmp/pg.log" -w start
           PGPASSWORD=hardcharger "$pgbin/createdb.exe" -h 127.0.0.1 -p 55433 -U hardcharger hardcharger
 
       # Its cache key from the two test projects only: scanning the whole workspace for
@@ -344,38 +327,6 @@ jobs:
           cache-dependency-glob: |
             server/tests/pyproject.toml
             third_party/chargewire/conformance/pyproject.toml
-      # Everything, access control and the client included, on the one build, the one that
-      # ships. Deselected by marker, visibly: the DuckLake suites (Docker's PostgreSQL and
-      # S3 containers, which Windows runners can't run; as on macOS) and the client's
-      # cases at a terminal (pexpect.spawn needs a pty, which Windows lacks).
-      - name: Hardcharger tests
-        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
-        working-directory: server/tests
-        env:
-          PYTHONUTF8: "1"  # the servers and the client write UTF-8, not the ANSI code page
-        run: |
-          uv venv .venv --python ${{ matrix.test_python }}
-          uv pip install --python .venv/Scripts/python.exe -r pyproject.toml
-          # In parallel (pytest-xdist, as server.yml), then the `serial` tests alone. The tests
-          # that need a test-hooks build (test_hooks) run on Linux only (server.yml's gate).
-          # Both passes run whatever the first gives, so one run shows every failure.
-          # Each pass keeps its servers' logs in a folder of its own (uploaded on a failure).
-          rc=0
-          .venv/Scripts/python.exe -m pytest -q -rfE -n 4 -m "not serial and not services and not pty and not test_hooks" --durations=10 \
-            --basetemp="$RUNNER_TEMP/pytest-parallel" || rc=$?
-          .venv/Scripts/python.exe -m pytest -q -rfE -m "serial and not services and not pty and not test_hooks" --durations=5 \
-            --basetemp="$RUNNER_TEMP/pytest-serial" || rc=$?
-          exit $rc
-      - name: Upload the test servers' logs
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: test-server-logs-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}/pytest-parallel/**/*.log
-            ${{ runner.temp }}/pytest-serial/**/*.log
-          if-no-files-found: ignore
-          retention-days: 7
       - name: Chargewire conformance suite (Hardcharger)
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         working-directory: third_party/chargewire/conformance
@@ -524,6 +475,18 @@ jobs:
           name: ${{ inputs.sign && format('unsigned-{0}', matrix.name) || format('hardcharger-{0}', matrix.name) }}
           path: dist/hardcharger-${{ matrix.name }}.zip
           if-no-files-found: error
+      # Keep these out of the release's hardcharger-* artifacts. Each test job uses
+      # exactly the executables just built, with no second compile or dependency cache.
+      - name: Share the test binaries
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-binaries-${{ matrix.name }}
+          path: |
+            server/build/hardcharger*.exe
+            server/build/hardcharger*.pdb
+          if-no-files-found: error
+          retention-days: 7
       - name: Crash dumps
         if: failure()
         uses: actions/upload-artifact@v7
@@ -535,9 +498,95 @@ jobs:
             server/build/*.pdb
           if-no-files-found: ignore
           retention-days: 14
+      - &job-duration
+        name: Job duration
+        if: ${{ !cancelled() && env.HC_STARTED != '' }}
+        run: |
+          elapsed=$(( $(date +%s) - HC_STARTED ))
+          printf 'Elapsed time %dm %02ds\n' "$((elapsed/60))" "$((elapsed%60))" >> "$GITHUB_STEP_SUMMARY"
+
+  # In the v2.15.0 tag run the two passes took 25–28 and 18 minutes per platform.
+  # Serial tests still run alone. Both passes gate signing and MSI installation.
+  server-tests:
+    name: server tests (${{ matrix.platform.name }}, ${{ matrix.phase }})
+    needs: [plan, build]
+    if: ${{ !cancelled() && inputs.warm == '' && needs.plan.outputs.build_legs != '[]' && needs.plan.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(needs.plan.outputs.build_legs) }}
+        phase: [parallel, serial]
+    runs-on: ${{ matrix.platform.runner }}
+    steps:
+      - *start-clock
+      - *build-checkout
+      - *build-submodule
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-binaries-${{ matrix.platform.name }}
+          path: server/build
+      - *enable-crash-dumps
+      # PostgreSQL for the access-control grant store (the tests fail without it). The
+      # x64 image ships PostgreSQL; elsewhere EnterpriseDB's x64 binaries (emulated on arm64).
+      - name: Start PostgreSQL
+        run: |
+          pgbin=""
+          for dir in "${PGBIN:-}" /c/Program\ Files/PostgreSQL/*/bin; do
+            if [ -n "$dir" ] && [ -x "$dir/initdb.exe" ]; then pgbin="$dir"; fi
+          done
+          if [ -z "$pgbin" ]; then
+            curl -sSfL --retry 5 --retry-all-errors --retry-max-time 120 --proto =https --proto-redir =https -o "$RUNNER_TEMP/pg.zip" https://get.enterprisedb.com/postgresql/postgresql-17.6-1-windows-x64-binaries.zip
+            pwsh -NoProfile -Command "Expand-Archive -Path '$RUNNER_TEMP/pg.zip' -DestinationPath '$RUNNER_TEMP/pg-bin'"
+            pgbin="$(cygpath -u "$RUNNER_TEMP")/pg-bin/pgsql/bin"
+          fi
+          echo "PostgreSQL from $pgbin"
+          tmp="$(cygpath -u "$RUNNER_TEMP")"
+          # Passwords are checked, as in the Linux jobs' container.
+          printf 'hardcharger\n' > "$tmp/pgpass"
+          "$pgbin/initdb.exe" -D "$tmp/pg" -U hardcharger --auth=scram-sha-256 --pwfile="$tmp/pgpass" -E UTF8
+          "$pgbin/pg_ctl.exe" -D "$tmp/pg" -o "-p 55433" -l "$tmp/pg.log" -w start
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          cache-dependency-glob: server/tests/pyproject.toml
+      # Everything, access control and the client included, on the one build, the one that
+      # ships. Deselected by marker, visibly: the DuckLake suites (Docker's PostgreSQL and
+      # S3 containers, which Windows runners can't run; as on macOS) and the client's
+      # cases at a terminal (pexpect.spawn needs a pty, which Windows lacks).
+      - name: Hardcharger tests
+        working-directory: server/tests
+        env:
+          PHASE: ${{ matrix.phase }}
+          PYTHONUTF8: "1"  # the servers and the client write UTF-8, not the ANSI code page
+        run: |
+          uv venv .venv --python ${{ matrix.platform.test_python }}
+          uv pip install --python .venv/Scripts/python.exe -r pyproject.toml
+          if [ "$PHASE" = parallel ]; then
+            .venv/Scripts/python.exe -m pytest -q -rfE -n 4 -m "not serial and not services and not pty and not test_hooks" --durations=10 \
+              --basetemp="$RUNNER_TEMP/pytest-parallel"
+          else
+            .venv/Scripts/python.exe -m pytest -q -rfE -m "serial and not services and not pty and not test_hooks" --durations=5 \
+              --basetemp="$RUNNER_TEMP/pytest-serial"
+          fi
+      - name: Upload the test servers' logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-server-logs-${{ matrix.platform.name }}-${{ matrix.phase }}
+          path: ${{ runner.temp }}/pytest-${{ matrix.phase }}/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Crash dumps
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: crash-dumps-${{ matrix.platform.name }}-${{ matrix.phase }}
+          path: ${{ runner.temp }}/crash-dumps
+          if-no-files-found: ignore
+          retention-days: 14
       - name: PostgreSQL log
         if: failure()
         run: tail -100 "$(cygpath -u "$RUNNER_TEMP")/pg.log" || true
+      - *job-duration
 
   # Code signing, with `sign` only: both executables of each zip are signed with GizmoData's
   # code-signing certificate, whose key stays in Azure Key Vault (AzureSignTool signs through
@@ -545,11 +594,11 @@ jobs:
   # and the release then take. As GizmoSQL's sign-windows job. The `production` environment
   # holds the Azure secrets and admits only v* tags and release/* branches; the Azure app
   # trusts this job's OIDC token by the repository's immutable subject (docs/releasing.md).
-  # The tests ran on these same executables, unsigned, in the build job: signing appends a
+  # The tests ran on these same executables, unsigned. Signing appends a
   # signature and changes nothing else, and the zip is checked to differ only there.
   sign:
     name: sign (${{ matrix.name }})
-    needs: [plan, build]
+    needs: [plan, build, server-tests]
     if: inputs.sign
     strategy:
       fail-fast: false
@@ -638,9 +687,9 @@ jobs:
   # before the install test runs it).
   msi:
     name: msi (${{ matrix.name }})
-    needs: [plan, build, sign]
+    needs: [plan, build, server-tests, sign]
     if: >-
-      ${{ !cancelled() && needs.build.result == 'success'
+      ${{ !cancelled() && needs.build.result == 'success' && needs.server-tests.result == 'success'
           && ((inputs.sign && needs.sign.result == 'success') || (!inputs.sign && needs.sign.result == 'skipped')) }}
     # The environment (its Azure secrets, its tag/branch policy) only when signing.
     environment: ${{ inputs.sign && 'production' || '' }}

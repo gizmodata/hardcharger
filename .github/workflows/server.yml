@@ -1270,6 +1270,9 @@ jobs:
       HARDCHARGER_TEST_TIMEOUT_SCALE: "5"
       HARDCHARGER_TEST_PERF_SCALE: "5"
     steps:
+      - &sanitizer-clock
+        name: Start job timer
+        run: echo "HC_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
@@ -1450,6 +1453,13 @@ jobs:
         if: failure()
         run: tail -200 "$RUNNER_TEMP/conformance-server.log" || true
 
+      - &sanitizer-duration
+        name: Job duration
+        if: ${{ !cancelled() && env.HC_STARTED != '' }}
+        run: |
+          elapsed=$(( $(date +%s) - HC_STARTED ))
+          printf 'Elapsed time %dm %02ds\n' "$((elapsed/60))" "$((elapsed%60))" >> "$GITHUB_STEP_SUMMARY"
+
   # ThreadSanitizer: everything instrumented, built with clang (DuckDB with its patches
   # and built-in extensions, Arrow, the extensions' libraries, the server and its unit
   # tests; an uninstrumented dependency hides races and invents false ones), then the
@@ -1468,7 +1478,8 @@ jobs:
     # took 2-2.5 hours on the standard four-core runner.
     runs-on: hardcharger-linux-arm64-16core
     timeout-minutes: 360
-    # Half the test files each, on runners of their own: the whole selection on one 16 GB runner
+    # Stable module assignments (tsan_shard in conftest.py), with Chargewire conformance
+    # on shard 1. The whole selection on one 16 GB runner
     # ran out of memory (the runner was lost 13 to 26 minutes into the tests, 4 times) and, with
     # the workers it could hold, took more than 3 hours.
     strategy:
@@ -1498,6 +1509,7 @@ jobs:
       HARDCHARGER_TEST_TSAN_EXTENSIONS: "1"
       TSAN_REPORTS: ${{ github.workspace }}/tsan-reports
     steps:
+      - *sanitizer-clock
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
@@ -1708,6 +1720,7 @@ jobs:
           name: tsan-reports-${{ matrix.shard }}
           path: tsan-reports/
           if-no-files-found: ignore
+      - *sanitizer-duration
 
   # Built (and smoke-tested) on every run; pushed on a push to main (`:main`, `:sha-*`) and
   # on a v* tag. Skipped jobs don't hold it up (the UI's on an unrelated change, the

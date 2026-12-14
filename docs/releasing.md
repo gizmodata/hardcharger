@@ -32,6 +32,22 @@ release builds and ASan retain runtime loading, including signed-module reposito
 tests; only those two runtime replacement tests are omitted from the TSan job. All
 extension workloads still run there, and any unsuppressed sanitizer report fails the job.
 
+### Comparing release gate times
+
+For [#118](https://github.com/gizmodata/hardcharger/issues/118), compare full manual runs
+with the same test sources and dispatch options. Record elapsed time through the last gate,
+runner minutes by runner type, and the test counts in both passes on each platform.
+The Windows serial and parallel jobs test the same unsigned binaries on independent
+standard runners. Add their pytest counts **per architecture**. For ThreadSanitizer, add
+both passes across both shards and count Chargewire conformance once, on shard 1.
+
+The [v2.15.0 release run](https://github.com/gizmodata/hardcharger/actions/runs/48696153925)
+spent 58 and 81 minutes on the two ThreadSanitizer jobs. Their serial tests took 8 and
+45 minutes, and conformance added 18 minutes to the first job. The module assignments
+in `server/tests/conftest.py` keep the long TPC suites on the second job and put
+plan exchange on the first. When changing the split, compare the union of collected
+test IDs against an unsharded collection under the same markers and check for overlap.
+
 ## Versions
 
 Two forms, nothing else:

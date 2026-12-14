@@ -10,6 +10,7 @@ license.
 import contextlib
 import dataclasses
 import getpass
+import hashlib
 import json
 import os
 import pathlib
@@ -572,6 +573,22 @@ def pytest_terminal_summary(terminalreporter):
             terminalreporter.write_line(line)
 
 
+def tsan_shard(filename: str) -> int:
+    """Assign whole modules independently of collection order and the other files present."""
+    # The December 11 release spent 8 vs 45 minutes in serial tests, plus 18 minutes
+    # of Chargewire conformance on shard 1. Give shard 1 the plan exchange suite
+    # (~9 minutes) and leave the long TPC suites on shard 2. Keep the other files
+    # stable across additions, including calls from the repository root.
+    name = pathlib.PurePath(filename).name
+    if name == "test_cluster_plan_exchange.py":
+        return 1
+    if name in {"test_cluster_tpcds.py", "test_cluster_tpch.py"}:
+        return 2
+    digest = hashlib.sha256()
+    digest.update(name.encode(encoding="utf-8"))
+    return 1 + digest.digest()[0] % 2
+
+
 def pytest_collection_modifyitems(config, items):
     # Real Ranger Admin tests need the compose file's "ranger" profile, which nothing starts
     # by default: run them only when the -m expression asks for them by name.
@@ -585,16 +602,18 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         if "store" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.rbac_store)
-    # HARDCHARGER_TEST_SHARD=k/n: this run takes the k-th of n shares of the test files (whole
-    # files, every n-th in name order, so neighbouring suites such as the cluster files spread over
-    # the shares). For runners that can't hold the whole selection at once (the TSan job).
+    # HARDCHARGER_TEST_SHARD=k/n: whole files, with a measured split for the two TSan
+    # runners. Other counts and local runs keep the existing round-robin assignment.
     shard = os.environ.get("HARDCHARGER_TEST_SHARD", "")
     if shard:
         index, count = (int(part) for part in shard.split("/"))
         if not 1 <= index <= count:
             raise pytest.UsageError(f"HARDCHARGER_TEST_SHARD={shard}: expected k/n with 1 <= k <= n")
         files = sorted({item.nodeid.split("::", 1)[0] for item in items})
-        mine = {name for at, name in enumerate(files) if at % count == index - 1}
+        if TSAN_EXTENSIONS and count == 2:
+            mine = {name for name in files if tsan_shard(filename=name) == index}
+        else:
+            mine = {name for at, name in enumerate(files) if at % count == index - 1}
         kept = [item for item in items if item.nodeid.split("::", 1)[0] in mine]
         config.hook.pytest_deselected(items=[item for item in items if item.nodeid.split("::", 1)[0] not in mine])
         items[:] = kept
