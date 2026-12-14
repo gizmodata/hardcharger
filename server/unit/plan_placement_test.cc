@@ -477,6 +477,24 @@ TEST_F(Placement, ASideOnlyTheAskingNodeHasIsBroadcast) {
   EXPECT_EQ(Wrong(sql, plan), "");
 }
 
+TEST_F(Placement, BroadcastKeepsDistinctCountsInExportOrder) {
+  const std::string sql = "SELECT l.bonus, count(*), sum(f.v) FROM fact f JOIN local_only l ON f.d = l.d GROUP BY l.bonus";
+  Sketch("fact", "d");
+  Sketch("local_only", "d");
+  auto plan = Plan(sql, 4, kHashed, kSplit);
+  ASSERT_EQ(Outputs(plan), "1:broadcast,gather,1:result");
+  const auto& stage = plan.stages.front();
+  ASSERT_EQ(stage.distinct.size(), 2u) << stage.task_sql.front();
+  EXPECT_EQ(stage.distinct[0], 25) << stage.task_sql.front();
+  EXPECT_EQ(stage.distinct[1], 0) << stage.task_sql.front();
+  EXPECT_EQ(Wrong(sql, plan), "");
+  auto off = kSplit;
+  off.insert("ndv");
+  auto without = Plan(sql, 4, kHashed, off);
+  ASSERT_EQ(Outputs(without), "1:broadcast,gather,1:result");
+  EXPECT_TRUE(without.stages.front().distinct.empty());
+}
+
 TEST_F(Placement, SidesCutByTheSameRangesOfTheJoinKeyJoinWhereTheyAre) {
   const std::string sql = "SELECT segment, count(*), sum(v) FROM fact JOIN customer USING (c) GROUP BY segment";
   auto plan = Plan(sql, 4, kRanged, {"single-scan", "broadcast"});

@@ -22,6 +22,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
@@ -524,6 +525,8 @@ void OptimizeHook(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::Logical
 // Source: hardcharger_exchange_scan(statement, exchange)
 
 struct ScanBind : public dd::TableFunctionData {
+  dd::vector<dd::LogicalType> column_types;
+  std::vector<int64_t> distinct;
   std::shared_ptr<Inbound> inbound;  // null: bound in a planning session, which never runs it
   std::vector<uint32_t> partitions;
   int64_t rows = -1;  // the planner's estimate of what this node reads (-1: none)
@@ -548,6 +551,13 @@ dd::unique_ptr<dd::FunctionData> ScanBindFunction(dd::ClientContext& context, dd
   key.exchange = static_cast<uint32_t>(input.inputs[1].GetValue<int64_t>());
   auto result = dd::make_uniq<ScanBind>();
   if (input.inputs.size() > 2 && !input.inputs[2].IsNull()) result->rows = input.inputs[2].GetValue<int64_t>();
+  auto read_counts = [&] {
+    if (input.inputs.size() < 4 || input.inputs[3].IsNull() || result->rows <= 0) return;
+    const auto& counts = dd::ListValue::GetChildren(input.inputs[3]);
+    if (counts.size() != types.size()) return;
+    result->column_types = types;
+    for (const auto& count : counts) result->distinct.push_back(count.IsNull() ? 0 : count.GetValue<int64_t>());
+  };
   if (auto planned = context.registered_state->Get<PlannedState>(kPlannedStateName)) {
     // The session that plans the statement: the columns it declared, and no rows.
     std::lock_guard<std::mutex> lock(planned->mutex);
@@ -557,6 +567,7 @@ dd::unique_ptr<dd::FunctionData> ScanBindFunction(dd::ClientContext& context, dd
         types.push_back(found->second.types[i]);
         names.emplace_back(found->second.names[i]);
       }
+      read_counts();
       return result;
     }
   }
@@ -571,6 +582,7 @@ dd::unique_ptr<dd::FunctionData> ScanBindFunction(dd::ClientContext& context, dd
     types.push_back(spec.types[i]);
     names.emplace_back(i < spec.names.size() ? spec.names[i] : "c" + std::to_string(i));
   }
+  read_counts();
   result->partitions = inbound->OwnedPartitions();
   result->inbound = std::move(inbound);
   return result;
@@ -587,6 +599,15 @@ dd::unique_ptr<dd::GlobalTableFunctionState> ScanInitGlobal(dd::ClientContext&, 
 dd::unique_ptr<dd::LocalTableFunctionState> ScanInitLocal(dd::ExecutionContext&, dd::TableFunctionInitInput&,
                                                           dd::GlobalTableFunctionState*) {
   return dd::make_uniq<ScanLocal>();
+}
+
+dd::unique_ptr<dd::BaseStatistics> ScanStatistics(dd::ClientContext&, const dd::FunctionData* data, dd::column_t column) {
+  const auto& bind = data->Cast<ScanBind>();
+  if (column >= bind.distinct.size() || bind.distinct[column] <= 0) return nullptr;
+  // A sketch cannot rule out NULLs or values outside a sampled range.
+  auto stats = dd::make_uniq<dd::BaseStatistics>(dd::BaseStatistics::CreateUnknown(bind.column_types[column]));
+  stats->SetDistinctCount(static_cast<dd::idx_t>(std::min(bind.rows, bind.distinct[column])));
+  return stats;
 }
 
 dd::unique_ptr<dd::NodeStatistics> ScanCardinality(dd::ClientContext&, const dd::FunctionData* data) {
@@ -664,14 +685,16 @@ void AttachExchange(dd::DatabaseInstance& database, ExchangeNode* node) {
   hook.optimize_function = OptimizeHook;
   dd::OptimizerExtension::Register(config, hook);
 
-  // (statement, exchange) and (statement, exchange, rows): with the planner's estimate of the rows read here.
+  // Statement, exchange, optionally the rows read here and distinct counts by column.
   dd::TableFunctionSet scans("hardcharger_exchange_scan");
-  for (const bool estimated : {false, true}) {
+  for (int arity = 2; arity <= 4; ++arity) {
     dd::vector<dd::LogicalType> arguments{dd::LogicalType::VARCHAR, dd::LogicalType::BIGINT};
-    if (estimated) arguments.push_back(dd::LogicalType::BIGINT);
+    if (arity >= 3) arguments.push_back(dd::LogicalType::BIGINT);
+    if (arity == 4) arguments.push_back(dd::LogicalType::LIST(dd::LogicalType::BIGINT));
     dd::TableFunction scan("hardcharger_exchange_scan", std::move(arguments), ScanFunction, ScanBindFunction, ScanInitGlobal,
                            ScanInitLocal);
     scan.cardinality = ScanCardinality;
+    if (arity == 4) scan.statistics = ScanStatistics;
     scans.AddFunction(std::move(scan));
   }
   auto& catalog = dd::Catalog::GetSystemCatalog(database);

@@ -109,6 +109,9 @@ struct Stage {
   // that reads it is planned again where it runs, and must be told: a source of unknown size
   // there has been joined first, by an inequality, against a large table.
   double rows = 0;
+  // Distinct non-null values per broadcast column, in export order. Zero
+  // means unknown. Empty if no column has an estimate.
+  std::vector<int64_t> distinct;
   // A runtime filter's build (PlacementOptions::runtime_filters): each task gives one row, its
   // filter of its rows' join keys (column f, PlacementOptions::RuntimeFilters::build_sql). It is
   // read only by the probes of later stages (`filters`), never as rows by `inputs`.

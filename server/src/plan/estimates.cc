@@ -452,6 +452,13 @@ class Refiner {
   explicit Refiner(const NdvSource& source) : source_(source) {}
   PlanEstimates out;
 
+  void SaveDistinctCounts() {
+    for (const auto& [binding, origin] : origins_.origin) {
+      auto known = counts_.find({origin.get, origin.column});
+      if (known != counts_.end()) out.distinct.emplace(binding, known->second);
+    }
+  }
+
   // The side a join gives at most one row for each row of (-1: neither, or not such a join).
   static int KeptSide(const dd::LogicalOperator& op) {
     if (op.type != dd::LogicalOperatorType::LOGICAL_COMPARISON_JOIN && op.type != dd::LogicalOperatorType::LOGICAL_DELIM_JOIN &&
@@ -524,10 +531,12 @@ class Refiner {
     ColumnStats stats;
   };
 
+  std::map<std::pair<dd::LogicalGet*, std::string>, double> counts_;
   std::optional<ColumnStats> Stats(const ColumnOrigin& origin) {
     if (!source_.ndv) return std::nullopt;
     auto stats = source_.ndv(origin);
     if (!stats || stats->distinct <= 0 || stats->table_rows <= 0) return std::nullopt;
+    if (std::isfinite(stats->distinct)) counts_[{origin.get, origin.column}] = stats->distinct;
     return stats;
   }
 
@@ -922,6 +931,7 @@ std::string FilteredKeySql(dd::ClientContext& context, const FilteredSide& side,
 PlanEstimates RefineEstimates(dd::LogicalOperator& root, const NdvSource& source) {
   Refiner refiner(source);
   refiner.Refine(root);
+  refiner.SaveDistinctCounts();
   return std::move(refiner.out);
 }
 

@@ -2208,6 +2208,19 @@ void Placer::WriteTasks(const PendingPtr& pending, Stage& stage) {
         const auto names = StageColumns(root.GetColumnBindings().size());
         auto exported = Export(context_, root, replacements, &names);
         pending->fields = exported.fields;
+        // Every broadcast reader sees the same rows. Hash readers see a subset
+        // whose key distribution need not resemble the source's.
+        if (task == 0 && stage.output == Output::kBroadcast && pending->what == Pending::What::kRows &&
+            !estimates_.distinct.empty()) {
+          for (size_t i = 0; i < exported.fields.size(); ++i) {
+            const auto& binding = exported.fields[i].source_binding;
+            auto found = estimates_.distinct.find({binding.table_index.index, binding.column_index.GetIndex()});
+            if (found == estimates_.distinct.end()) continue;
+            if (stage.distinct.empty()) stage.distinct.resize(exported.fields.size());
+            const double count = std::min(stage.rows, found->second);
+            if (count >= 1 && count < static_cast<double>(INT64_MAX)) stage.distinct[i] = static_cast<int64_t>(count);
+          }
+        }
         if (pending->what == Pending::What::kPartialLimit) {
           sql = PartialLimitSql(std::move(exported), pending->limit);
         } else {

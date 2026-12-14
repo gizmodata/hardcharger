@@ -1665,8 +1665,17 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
                                            producer.types, columns);
           // What one node reads of it, for the plan that node makes of the reading stage.
           const double share = producer.output == plan::Output::kHash ? producer.rows / static_cast<double>(context.nodes.size()) : producer.rows;
+          std::string stats;
+          if (!producer.distinct.empty() && producer.distinct.size() == producer.types.size()) {
+            stats = ", [";
+            for (size_t i = 0; i < producer.distinct.size(); ++i) {
+              if (i) stats += ", ";
+              stats += std::to_string(producer.distinct[i]);
+            }
+            stats += "]";
+          }
           return "SELECT * FROM hardcharger_exchange_scan(" + Literal(context.exchange_statement) + ", " + std::to_string(input.stage) +
-                 ", " + std::to_string(static_cast<int64_t>(std::max(share, 1.0))) + ")";
+                 ", " + std::to_string(static_cast<int64_t>(std::max(share, 1.0))) + stats + ")";
         }
         if (!producer.on_workers || producer.output != plan::Output::kGather || producer.task_sql.size() != 1 || input.task < 0) {
           throw plan::NotPlaced("a stage of the nodes is gathered on the asking node only");

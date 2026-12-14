@@ -89,6 +89,9 @@ std::optional<std::pair<int32_t, int32_t>> DateRange(duckdb::ClientContext& cont
 double DatePartValues(const std::string& part, bool truncated, int32_t first, int32_t last);
 
 struct PlanEstimates {
+  // Whole-source distinct counts already looked up for estimation, by output
+  // binding. These are optimizer hints only, never bounds for pruning.
+  std::map<std::pair<uint64_t, uint64_t>, double> distinct;
   // Per refined join: the share of each child's rows (left, right) whose key is on the other
   // side (what a runtime filter built from the other side lets through, false positives aside).
   std::map<const duckdb::LogicalOperator*, std::pair<double, double>> kept;
