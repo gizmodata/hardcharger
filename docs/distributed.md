@@ -223,11 +223,12 @@ and decides operator by operator where each part runs:
 - **Large joins and aggregates** are repartitioned between the nodes by a hash of their
   keys, so every row of a key meets on one node. Window functions with `PARTITION BY` run
   the same way.
-- **`EXCEPT`** can run on the workers when both inputs hash every output column
-  in the same order and type. For example, each worker can remove duplicates
+- **`EXCEPT`** can run on the workers with direct exchange when both inputs
+  hash every output column in the same order and type. Each worker can remove duplicates
   from two `SELECT DISTINCT` inputs and compare the results locally. Matching rows,
   including rows with nulls in the same positions, always reach the same worker.
-  The coordinator still handles `EXCEPT ALL`, collated inputs and nested types.
+  The coordinator still handles `EXCEPT ALL`, collated inputs, nested types
+  and plans that exchange through object storage.
 - **Runtime filters:** before the rows of one side of a join leave their node, a Bloom
   filter of the other side's keys drops the rows that cannot match.
 - **The rest** (the final sort, what must see every row at once) runs on the node that

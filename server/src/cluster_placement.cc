@@ -1512,6 +1512,9 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
 #endif
       // Through object storage each stage waits for the manifests of the exchanges it reads.
       if (exchanges && ExchangeService::IsObjectPlanStatement(context.exchange_statement)) {
+        // A repartition for each EXCEPT input costs more than gathering
+        // directly on this path (Q87). Keep the existing placement here.
+        options.off.insert("except");
         double wait = options.cost.object_stage_seconds;
 #ifdef HARDCHARGER_TEST_HOOKS
         // Test builds only: HARDCHARGER_PLACEMENT_OBJECT_STAGE_SECONDS sets that wait (tests of the

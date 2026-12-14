@@ -293,7 +293,8 @@ struct PlacementOptions {
   // Rules not to use: "single-scan" (a scan that can be shared out is read whole in one
   // place), "replicated" (every task reads a table whole), "broadcast", "hash", "colocated",
   // "partial" (partial aggregates, limits and DISTINCTs), "local" (an aggregate, window or
-  // DISTINCT complete in each task), "runtime-filter", "ndv".
+  // DISTINCT complete in each task), "except" (EXCEPT on matching hash partitions),
+  // "runtime-filter", "ndv".
   std::set<std::string> off;
 };
 

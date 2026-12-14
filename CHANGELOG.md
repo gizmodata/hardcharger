@@ -102,7 +102,7 @@ own changelog in `python/CHANGELOG.md`.
 - Multi-node Helm installations route clients to pod 0 so sessions survive
   source IP changes behind a proxy. Reconnect after upgrading. The headless
   Service still includes all nodes. [#132](https://github.com/gizmodata/hardcharger/issues/132)
-- Workers can compute `EXCEPT` on matching partitions of two `SELECT DISTINCT`
+- With direct exchange, workers can compute `EXCEPT` on matching partitions of two `SELECT DISTINCT`
   inputs. For queries such as TPC-DS Q87, the coordinator can then gather
   one partial count per worker.
   [#126](https://github.com/gizmodata/hardcharger/issues/126)

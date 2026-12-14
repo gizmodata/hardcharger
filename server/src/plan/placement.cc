@@ -1839,8 +1839,8 @@ std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct, bool align_dist
 }
 
 std::vector<Alt> Placer::Except(dd::LogicalOperator& op) {
-  if (op.Cast<dd::LogicalSetOperation>().setop_all || !On("colocated") || !On("hash") || !On("local") ||
-      options_.tasks < 2 || op.children.size() != 2 || op.types.empty()) return AllSingle(op);
+  if (!On("except") || op.Cast<dd::LogicalSetOperation>().setop_all || !On("colocated") || !On("hash") || !On("local") ||
+      op.children.size() != 2 || op.types.empty()) return AllSingle(op);
   if (!dd::Settings::Get<dd::DefaultCollationSetting>(context_).empty() ||
       !std::all_of(op.types.begin(), op.types.end(), BinarySetColumn)) return AllSingle(op);
   for (auto& child : op.children) {

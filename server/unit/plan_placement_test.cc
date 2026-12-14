@@ -479,7 +479,7 @@ TEST_F(Placement, AlignedDistinctInputsKeepChainedExceptOnTheTasks) {
     EXPECT_EQ(Outputs(rows), "hash,hash,hash,gather,1:result");
     EXPECT_EQ(Wrong(difference, rows), "");
   }
-  for (const std::string rule : {"hash", "colocated", "local"}) {
+  for (const std::string rule : {"hash", "colocated", "local", "except"}) {
     auto plan = Plan(count, 3, kHashed, {"single-scan", rule});
     EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
     EXPECT_EQ(Wrong(count, plan), "");
