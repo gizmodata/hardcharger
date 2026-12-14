@@ -134,7 +134,7 @@ export class ColumnBuffer {
           bytes.set(p, at);
           at += p.length;
         }
-        data = makeData({ type: type as Utf8, length, nullCount, nullBitmap, valueOffsets: offsets, data: bytes });
+        data = makeData({ type: new Utf8(), length, nullCount, nullBitmap, valueOffsets: offsets, data: bytes });
         break;
       }
       case "DOUBLE":

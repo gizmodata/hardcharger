@@ -228,7 +228,7 @@ function GeometryMap({ items, crs, skipped, compact = false, testId }: MapProps)
           offset: [0, -6],
         });
         layer.bindPopup(() => popupFor(item), { maxWidth: 420, autoPanPadding: [24, 24] });
-        layer.on("mouseover", () => (layer as L.Path).setStyle(hover()));
+        if (layer instanceof L.Path) layer.on("mouseover", () => layer.setStyle(hover()));
         layer.on("mouseout", () => data.resetStyle(layer));
       },
     });
