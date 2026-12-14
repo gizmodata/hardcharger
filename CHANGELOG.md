@@ -91,6 +91,10 @@ own changelog in `python/CHANGELOG.md`.
 - Distributed DuckLake planning batches the catalog lookups for grouping
   and join columns and reuses identical file and delete listings within
   the same plan and snapshot. Each column still has its own distinct count.
+- Startup checks ownership and name holders through PostgreSQL's object
+  indexes while registering large catalogs. The [first-start benchmark](server/tests/bench_rbac_startup.py)
+  measures startup and scan counts at 30,000 and one million names.
+  [#124](https://github.com/gizmodata/hardcharger/issues/124)
 - Access-control updates take the shared version row only after writing the
   changes and their journal entry. Other replicas can commit while a large
   catalog is being registered. A writer that loses a race rechecks permissions

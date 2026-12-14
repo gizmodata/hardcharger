@@ -2463,7 +2463,11 @@ arrow::Result<std::map<std::string, StoreTransaction::NameState>> StoreTransacti
     for (const auto& key : keys) list.push_back(Text(key));
     param = dd::Value::LIST(dd::LogicalType::VARCHAR, std::move(list));
   }
-  const std::string matches = " WHERE object_key IN (SELECT object_key FROM wanted)";
+  // An IN subquery can become a hash semi-join with a full scan of each
+  // growing table per startup chunk, especially before PostgreSQL analyzes
+  // the new rows. An array lets it probe both object_key indexes directly.
+  const std::string matches = postgres ? " WHERE object_key = ANY(ARRAY(SELECT object_key FROM wanted))"
+                                       : " WHERE object_key IN (SELECT object_key FROM wanted)";
   const std::string schema = postgres ? "hardcharger_rbac" : kSchema;
   std::string sql = "WITH wanted(object_key) AS (" + wanted + ") SELECT object_key, true AS owned, owner_kind FROM " +
                     schema + ".owners" + matches + " UNION ALL SELECT object_key, false, server FROM " +
