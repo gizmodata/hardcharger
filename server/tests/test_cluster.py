@@ -526,7 +526,9 @@ def test_cluster_can_be_disabled_and_reenabled_without_losing_yaml(launcher, pki
     cluster_id = str(uuid.uuid4())
     cert, key = pki.node(cluster_id=cluster_id, node_name="saved-node")
     held = socket.socket()
-    held.bind(("127.0.0.1", 0))
+    # Keep this port reserved across the gap between releasing the listener
+    # and re-enabling the saved cluster, outside the OS ephemeral range.
+    held.bind(("127.0.0.1", free_port()))
     held.listen()
     port = held.getsockname()[1]
     config = {"cluster_enabled": disabled_by != "yaml", "cluster_id": cluster_id,
