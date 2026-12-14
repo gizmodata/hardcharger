@@ -81,6 +81,18 @@ rbacStore:
   existingSecret: ""   # a Secret with key HARDCHARGER_RBAC_STORE_URI instead
   shared: false
 
+# Disposable, in-cluster DuckLake demo. Uses the default storage class.
+# Override these multi-architecture images only with digest-pinned mirrors.
+quickstart:
+  enabled: false
+  postgres:
+    image: docker.io/library/postgres@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
+    size: 2Gi
+  minio:
+    image: docker.io/chainguard/minio@sha256:f6ecf956e424c4c2e1fc441a1066a49bf6fc941712572799185bc9670a595990
+    clientImage: docker.io/chainguard/minio-client@sha256:fac24f2b3ba950ce47bf3a8987c30458463eaccfe3b87e6878f9e54e92f9099e
+    size: 10Gi
+
 # The client port: a Service clients reach. Keep the cluster port off every Ingress.
 service:
   type: ClusterIP
@@ -90,7 +102,6 @@ service:
 # credentials): Kubernetes volume and volumeMount lists, as they are. A distributed
 # statement reads files every node can reach at the same path (or a lake on object storage).
 extraVolumes: []
-extraVolumeMounts: []
 extraVolumeMounts: []
 
 # The image runs as its own user (uid and gid 999); the pod's fsGroup lets that user read

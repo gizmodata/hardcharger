@@ -21,6 +21,10 @@ own changelog in `python/CHANGELOG.md`.
   Desktop and Helm expose the same settings. A local cluster divides the thread
   and memory budgets among its nodes.
   [#113](https://github.com/gizmodata/hardcharger/issues/113)
+- The [Kubernetes quickstart](docs/kubernetes-in-five-minutes.md) installs
+  PostgreSQL and MinIO with the Helm chart and opens a shared DuckLake on
+  every node. Enable it with `quickstart.enabled=true` for a disposable demo.
+  [#117](https://github.com/gizmodata/hardcharger/issues/117)
 - [`EXPLAIN DISTRIBUTED`](docs/distributed.md#reading-explain-distributed)
   shows files or row groups per node for each split scan and reports worker
   statement slots separately from recovery slots. Unrestricted administrators

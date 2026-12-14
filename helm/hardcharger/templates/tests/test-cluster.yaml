@@ -25,7 +25,16 @@ spec:
         - |
           q() { hardcharger --no-tls --host {{ include "hardcharger.fullname" . }} --port {{ .Values.server.port }} \
                  --username {{ .Values.auth.adminUsername | quote }} -q --csv --no-header --bail -c "$1"; }
+          {{- if .Values.quickstart.enabled }}
+          # A new store and lake can be ready before the last peer heartbeat.
+          for ((attempt=0; attempt<60; attempt++)); do
+            alive=$(q "SELECT count(*) FROM hardcharger_cluster_members() WHERE alive" 2>/dev/null) || alive=0
+            [ "$alive" = "{{ .Values.cluster.nodes }}" ] && break
+            sleep 2
+          done
+          {{- else }}
           alive=$(q "SELECT count(*) FROM hardcharger_cluster_members() WHERE alive")
+          {{- end }}
           echo "nodes alive: $alive of {{ .Values.cluster.nodes }}"
           q "SELECT node_name, state, alive, hardcharger_version FROM hardcharger_cluster_members() ORDER BY node_name"
           [ "$alive" = "{{ .Values.cluster.nodes }}" ] || { echo "not every node is alive"; exit 1; }

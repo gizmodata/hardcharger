@@ -18,6 +18,9 @@ spec:
       annotations:
         # New certificates or credentials restart the nodes.
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.quickstart.enabled }}
+        checksum/quickstart: {{ include "hardcharger.quickstartSql" (dict "extra" .Values.server.initSql) | sha256sum }}
+        {{- end }}
         {{- if .Values.cluster.regenerateCertificates }}
         certificates/regenerated: {{ .Release.Revision | quote }}
         {{- end }}
@@ -41,6 +44,42 @@ spec:
       {{- with .Values.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.quickstart.enabled }}
+      initContainers:
+        - name: wait-for-catalog
+          image: {{ .Values.quickstart.postgres.image | quote }}
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-hc-quickstart
+                  key: CATALOG_PASSWORD
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              # The first server creates the catalog. Its peers wait until
+              # those tables are committed before opening the same lake.
+              sql='SELECT 1'
+              case "$POD_NAME" in
+                *-0) ;;
+                *) sql="SELECT 1 WHERE to_regclass('public.ducklake_metadata') IS NOT NULL" ;;
+              esac
+              until psql -h {{ .Release.Name }}-hc-pg -U lake -d lake -Atqc "$sql" 2>/dev/null | grep -qx 1; do sleep 2; done
+              until wget -q -T 5 -O /dev/null http://{{ .Release.Name }}-hc-s3:9000/minio/health/ready; do sleep 2; done
+        - name: create-bucket
+          image: {{ .Values.quickstart.minio.clientImage | quote }}
+          args: ["--config-dir", "/tmp/mc", "mb", "--ignore-existing", "storage/lake"]
+          env:
+            - name: MC_HOST_storage
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-hc-quickstart
+                  key: MC_HOST_storage
       {{- end }}
       containers:
         - name: hardcharger
@@ -88,7 +127,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.auth.existingSecret | default (printf "%s-auth" (include "hardcharger.fullname" .)) }}
                   key: HARDCHARGER_SECRET_KEY
-            {{- if or .Values.rbacStore.uri .Values.rbacStore.existingSecret }}
+            {{- if .Values.quickstart.enabled }}
+            - name: HARDCHARGER_RBAC_STORE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-hc-quickstart
+                  key: HARDCHARGER_RBAC_STORE_URI
+            {{- else if or .Values.rbacStore.uri .Values.rbacStore.existingSecret }}
             - name: HARDCHARGER_RBAC_STORE_URI
               {{- if .Values.rbacStore.existingSecret }}
               valueFrom:
@@ -134,7 +179,7 @@ spec:
               value: {{ .Values.cluster.stageMemoryBytes | int64 | quote }}
             - name: HARDCHARGER_CLUSTER_HEARTBEAT_SECONDS
               value: {{ .Values.cluster.heartbeatSeconds | int64 | quote }}
-            {{- if not (or .Values.rbacStore.uri .Values.rbacStore.existingSecret) }}
+            {{- if not (or .Values.quickstart.enabled .Values.rbacStore.uri .Values.rbacStore.existingSecret) }}
             - name: HARDCHARGER_CLUSTER_PEERS
               value: {{ include "hardcharger.peers" . | quote }}
             {{- end }}
@@ -198,8 +243,17 @@ spec:
           {{- end }}
       volumes:
         - name: init-sql
+          {{- if .Values.quickstart.enabled }}
+          secret:
+            secretName: {{ .Release.Name }}-hc-quickstart
+            defaultMode: 0440
+            items:
+              - key: init.sql
+                path: init.sql
+          {{- else }}
           configMap:
             name: {{ include "hardcharger.fullname" . }}-init
+          {{- end }}
         - name: cluster-certs
           secret:
             secretName: {{ ternary (printf "%s-cluster-certs" (include "hardcharger.fullname" .)) .Values.cluster.certificatesSecret (eq .Values.cluster.certificates "generated") }}

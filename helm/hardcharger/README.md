@@ -17,6 +17,22 @@ Then `SELECT node_name, state, alive FROM hardcharger_cluster_members()`. The
 [distributed query guide](../../docs/distributed.md) explains how the cluster plans and runs
 statements, and its settings.
 
+### Try a shared DuckLake
+
+From a checkout, install a three-node demo with its own PostgreSQL server
+and MinIO bucket. Use a disposable namespace with a default storage class.
+
+```bash
+helm install lake ./helm/hardcharger --namespace hc-demo --create-namespace \
+  --set quickstart.enabled=true --wait --timeout 6m
+helm test lake --namespace hc-demo
+```
+
+Every node opens the same `lake` catalog and uses PostgreSQL for membership
+and grants. The demo uses unencrypted connections to its storage services.
+Read [Kubernetes in five minutes](../../docs/kubernetes-in-five-minutes.md)
+for the first query, upgrade behavior and cleanup.
+
 ### Client sessions and upgrades
 
 With multiple nodes, the client Service sends every connection to pod 0
@@ -33,7 +49,7 @@ and ClientIP affinity.
 
 ### Storage and configuration
 
-The chart runs only the nodes: the data stays where you keep it. A distributed statement reads
+By default the chart runs only the nodes. A distributed statement reads
 storage every node reaches: object storage (a DuckLake on S3, GCS or Azure, attached with
 `server.initSql`), or a shared filesystem mounted on every pod with `extraVolumes` and
 `extraVolumeMounts` (NFS, EFS, a ReadWriteMany volume). From a checkout, `./helm/hardcharger`
@@ -44,6 +60,10 @@ only adds the Kubernetes resources around them.
 
 | Value | Default | What it is |
 | --- | --- | --- |
+| `quickstart.enabled` | `false` | Install PostgreSQL and MinIO and open `lake` before running `server.initSql`. Leave `rbacStore` at its defaults. |
+| `quickstart.postgres.size` | `2Gi` | PostgreSQL persistent volume size |
+| `quickstart.minio.size` | `10Gi` | MinIO persistent volume size |
+| `quickstart.postgres.image`, `quickstart.minio.image`, `quickstart.minio.clientImage` | See `values.yaml` | Digest-pinned images for PostgreSQL, MinIO and bucket creation |
 | `cluster.nodes` | `3` | Nodes (pods). Each is named after its pod: `<release>-hardcharger-0`, ... |
 | `cluster.id` | derived from the release | The cluster's UUID, the same on every node and upgrade |
 | `cluster.port` | `31339` | The node-to-node listener; the headless Service `<fullname>-nodes` carries it, never an Ingress |
@@ -88,6 +108,10 @@ departed nodes' rows until they age out.
 
 The chart's tests are in `server/tests/test_helm_chart.py` (marker `helm`): they lint and
 render it, and check every variable it sets against the server's own option list.
+Run `python server/tests/helm_quickstart_smoke.py` for a separate live check
+with kind, Helm and kubectl. It creates and removes its own kind cluster,
+checks cross-node sign-in, verifies distributed CTAS and GROUP BY in SQL
+Monitor and checks that an upgrade keeps credentials and data.
 
 ## Certificates, GitOps and renewal
 

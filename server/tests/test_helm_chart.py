@@ -49,6 +49,65 @@ def test_duckdb_settings_are_passed_to_each_pod():
     assert env["HARDCHARGER_DUCKDB_PRESERVE_INSERTION_ORDER"] == "false"
 
 
+def test_quickstart_is_opt_in():
+    chart = render()
+    assert len(chart["StatefulSet"]) == 1 and len(chart["Service"]) == 2
+    server = chart["StatefulSet"][0]
+    assert "initContainers" not in server["spec"]["template"]["spec"]
+    assert "HARDCHARGER_RBAC_STORE_URI" not in env_of(statefulset=server)
+    assert "roles.sql" not in chart["ConfigMap"][0]["data"]
+    assert all(obj["metadata"]["name"] != "demo-hc-quickstart" for obj in chart["Secret"])
+
+
+def test_quickstart_adds_private_services_and_mounts_only_the_startup_sql():
+    helm("lint", str(object=CHART), "--set", "quickstart.enabled=true")
+    chart = render("quickstart.enabled=true", "quickstart.postgres.size=3Gi", "quickstart.minio.size=7Gi")
+    sets = {obj["metadata"]["name"]: obj["spec"] for obj in chart["StatefulSet"]}
+    services = {obj["metadata"]["name"]: obj["spec"] for obj in chart["Service"]}
+    assert set(sets) == {"demo-hardcharger", "demo-hc-pg", "demo-hc-s3"}
+    server = sets["demo-hardcharger"]
+    env = env_of(statefulset={"spec": server})
+    secret_name = "demo-hc-quickstart"
+    assert env["HARDCHARGER_RBAC_STORE_URI"] == {
+        "secretKeyRef": {"name": secret_name, "key": "HARDCHARGER_RBAC_STORE_URI"}
+    }
+    assert "HARDCHARGER_CLUSTER_PEERS" not in env
+    assert set(chart["ConfigMap"][0]["data"]) == {"roles.sql"}
+    pod = server["template"]["spec"]
+    startup = next(volume["secret"] for volume in pod["volumes"] if volume["name"] == "init-sql")
+    assert startup["secretName"] == secret_name
+    assert startup["items"] == [{"key": "init.sql", "path": "init.sql"}]
+    bootstrap = pod["initContainers"]
+    assert [item["name"] for item in bootstrap] == ["wait-for-catalog", "create-bucket"]
+    images = [item["image"] for item in bootstrap]
+    for name, size in (("demo-hc-pg", "3Gi"), ("demo-hc-s3", "7Gi")):
+        spec = sets[name]
+        assert spec["volumeClaimTemplates"][0]["spec"]["resources"]["requests"]["storage"] == size
+        images.append(spec["template"]["spec"]["containers"][0]["image"])
+        assert services[name]["clusterIP"] == "None"
+        assert services[name]["selector"] == spec["template"]["metadata"]["labels"]
+        assert services[name]["selector"] != server["selector"]["matchLabels"]
+    assert all(re.fullmatch(pattern=r".+@sha256:[0-9a-f]{64}", string=image) for image in images)
+    private = next(obj["data"] for obj in chart["Secret"] if obj["metadata"]["name"] == secret_name)
+    startup_sql = base64.b64decode(s=private["init.sql"]).decode(encoding="utf-8")
+    assert all(part in startup_sql for part in ("ATTACH 'ducklake:shared_lake' AS lake", "USE lake", "s3://lake/"))
+    # Check for accidental plaintext exposure without logging generated values.
+    public = json.dumps(obj={kind: items for kind, items in chart.items() if kind != "Secret"})
+    assert all(base64.b64decode(s=value).decode(encoding="utf-8") not in public for value in private.values())
+
+
+@pytest.mark.parametrize(argnames="setting", argvalues=[
+    "rbacStore.existingSecret=external", "rbacStore.uri=external", "rbacStore.shared=true",
+    "server.extraEnv.RBAC_STORE_URI=external", "server.extraEnv.INIT_SQL_COMMANDS_FILE=external",
+    "quickstart.minio.image=unversioned", "quickstart.postgres.image=unversioned",
+    "quickstart.minio.clientImage=unversioned",
+])
+def test_quickstart_refuses_conflicting_settings_and_unpinned_images(setting):
+    result = subprocess.run(args=["helm", "template", "demo", str(object=CHART), "--set",
+                                  f"quickstart.enabled=true,{setting}"], capture_output=True, text=True, timeout=60)
+    assert result.returncode != 0 and "quickstart" in result.stderr
+
+
 def test_the_chart_is_versioned_as_the_server():
     """The chart is released with the server under the server's version, and its default image
     is that release's (a stale appVersion installed a server without distributed query)."""
