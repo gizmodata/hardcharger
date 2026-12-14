@@ -1123,10 +1123,13 @@ Backend::Backend(Runtime& runtime, std::shared_ptr<authz::AccessControl> access)
       access_(std::move(access)),
       sensitive_paths_(std::make_shared<SensitivePaths>(
           runtime.config.block_sensitive_paths, runtime.config.sensitive_paths,
-          std::vector<std::string>{runtime.config.tls_key, runtime.config.tls_cert, runtime.config.mtls_ca_cert,
-                                   runtime.config.cluster_key, runtime.config.cluster_cert,
-                                   runtime.config.cluster_ca_cert, runtime.config.cluster_crl_file,
-                                   runtime.config.init_sql_commands_file, runtime.config.config_file})),
+          std::vector<std::string>{
+              runtime.config.tls_key, runtime.config.tls_cert, runtime.config.mtls_ca_cert, runtime.config.cluster_key,
+              runtime.config.cluster_cert, runtime.config.cluster_ca_cert, runtime.config.cluster_crl_file,
+              runtime.config.rbac_ranger_ca_file, runtime.config.rbac_ranger_client_cert,
+              runtime.config.rbac_ranger_client_key, runtime.config.rbac_ranger_audit_ca_file,
+              runtime.config.rbac_ranger_audit_client_cert, runtime.config.rbac_ranger_audit_client_key,
+              runtime.config.init_sql_commands_file, runtime.config.config_file})),
       private_files_(std::make_shared<PrivateFiles>()) {
   // Before anything else parses on the instance: every text DuckDB parses from here on,
   // the init SQL's included, goes through the parse guard's checks first.
@@ -1142,6 +1145,8 @@ Backend::Backend(Runtime& runtime, std::shared_ptr<authz::AccessControl> access)
   // instrumentation, catalog logging and the health check, carry no principal, so the
   // check leaves them alone.)
   if (access_) access_->InstallEnforcement(instance());
+  sensitive_paths_->AddPrivateDirectory(runtime.config.rbac_ranger_cache_dir, "the Ranger policy cache");
+  sensitive_paths_->AddPrivateDirectory(runtime.config.rbac_ranger_audit_spool_dir, "the Ranger audit spool");
   // A local cluster's certificates, every node's keys among them: no statement reads them.
   if (runtime_.config.local_cluster_plan) {
     sensitive_paths_->AddPrivateDirectory(runtime_.config.local_cluster_plan->pki.string(),

@@ -20,6 +20,7 @@
 
 #include "authz/locations.hpp"
 #include "authz/types.hpp"
+#include "thread_annotations.hpp"
 
 namespace hardcharger::authz {
 
@@ -354,6 +355,44 @@ struct AccessDecision {
   bool allowed = false;
   std::string reason;           // which grant satisfied it, or what is missing
   std::string satisfying_role;  // role (or "owner") whose grant allowed it
+  // Ranger mode: the policy that decided (-1: none did, the default deny), for the audit.
+  int64_t ranger_policy_id = -1;
+  int64_t ranger_policy_version = 0;
+};
+
+namespace ranger {
+class Evaluator;
+}  // namespace ranger
+
+// The row and masking policy records Ranger's row filters and masks are applied as
+// (ApplyPolicies reads records): made once per policy item and table (or column) for the
+// policies they come from, and kept while those are, so the pointers handed out stay valid.
+class RangerRecords {
+ public:
+  const RowPolicyRecord* RowPolicy(const std::string& key, const RowPolicyRecord& record) const;
+  const MaskingPolicyRecord* Mask(const std::string& key, const MaskingPolicyRecord& record) const;
+
+ private:
+  mutable Mutex mutex_;
+  mutable std::map<std::string, std::unique_ptr<RowPolicyRecord>> row_policies_ HC_GUARDED_BY(mutex_);
+  mutable std::map<std::string, std::unique_ptr<MaskingPolicyRecord>> masks_ HC_GUARDED_BY(mutex_);
+};
+
+// Apache Ranger decides data access (rbac_ranger_url): object and column privileges, the
+// listings that follow them, and (row filters, masks) what a table shows. The store keeps
+// users, credentials, tenants, system privileges and SYSTEM ADMIN.
+struct RangerMode {
+  // Never null in Ranger mode; over a null PolicySet while none is held (everything denied).
+  std::shared_ptr<const ranger::Evaluator> evaluator;
+  // rbac_ranger_native_roles_as_ranger_roles: the roles a user holds here count as Ranger
+  // roles of the same names too.
+  bool native_roles_as_ranger_roles = false;
+  // Increases with every policy set the engine publishes, so a snapshot with newer policies
+  // replaces one of the same store version.
+  int64_t generation = 0;
+  std::string service;  // the Ranger service, for messages
+  // The records its row filters and masks are applied as (one cache per policy set).
+  std::shared_ptr<const RangerRecords> records = std::make_shared<const RangerRecords>();
 };
 
 // What the store says about the servers that use it (RbacStore::TouchHolder), as this server
@@ -448,6 +487,21 @@ class Snapshot {
 
   int64_t version() const { return version_; }
 
+  // ---- Ranger mode ----
+  // This snapshot deciding data access by `mode` (nullptr: by its own grants again).
+  std::shared_ptr<const Snapshot> WithRanger(std::shared_ptr<const RangerMode> mode) const;
+  // Null unless Ranger decides data access.
+  const RangerMode* ranger() const { return ranger_.get(); }
+  const std::shared_ptr<const RangerMode>& ranger_mode() const { return ranger_; }
+  int64_t ranger_generation() const { return ranger_ ? ranger_->generation : 0; }
+  // Who the principal is in Ranger's terms (its user name, groups and Ranger roles); empty in
+  // the store's mode.
+  struct RangerIdentity {
+    std::string user;
+    std::set<std::string> groups;
+    std::set<std::string> roles;
+  };
+  RangerIdentity RangerIdentityOf(const Principal& principal) const;
   // Share unchanged rows and lookup indexes across heartbeat, conflict and version changes.
   std::shared_ptr<Snapshot> WithVersion(int64_t version) const;
   // During construction only, when no owner or holder key changed.
@@ -563,9 +617,18 @@ class Snapshot {
   std::vector<const RowPolicyRecord*> RowPoliciesOn(const ObjectPath& table) const;
   std::vector<const RowPolicyRecord*> ApplicableRowPolicies(const Principal& principal,
                                                             const ObjectPath& table) const;
-  // Masked columns of the table the principal is not exempt from: column -> policy.
+  // Masked columns of the table the principal is not exempt from: column -> policy. A null
+  // policy: the column must not be read (its policy is gone, or cannot be enforced).
+  // Ranger mode: the columns its mask policies name by value; pass the table's `columns` to
+  // have those a wildcard names too.
   std::vector<std::pair<std::string, const MaskingPolicyRecord*>> ApplicableMasks(
       const Principal& principal, const ObjectPath& table) const;
+  std::vector<std::pair<std::string, const MaskingPolicyRecord*>> ApplicableMasks(
+      const Principal& principal, const ObjectPath& table, const std::vector<std::string>& columns) const;
+  // The row policies that govern the table for the principal: natively every row policy on
+  // it (a role no permissive one covers then sees no rows); in Ranger mode the row filter
+  // that applies to the principal, if any (one no filter covers sees every row).
+  std::vector<const RowPolicyRecord*> GoverningRowPolicies(const Principal& principal, const ObjectPath& table) const;
 
   // Does the principal hold the system privilege through one of its roles (a storage
   // privilege: everywhere)? Always true for the administrator.
@@ -727,6 +790,11 @@ class Snapshot {
 
  private:
   bool GrantCovers(const ObjectGrantRecord& grant, const AccessRequest& request) const;
+  // Ranger mode: what Ranger's policies decide for `request` (after Check's own limits).
+  AccessDecision RangerCheck(const Principal& principal, const AccessRequest& request) const;
+  // Ranger mode, listings: is anything allowed on or under the resource `request` names
+  // (its privilege only places it)? After the limits Check applies to everyone.
+  bool RangerListed(const Principal& principal, const AccessRequest& request) const;
   // Every role `role_id` holds through memberships the administrator granted, itself included.
   std::set<std::string> AdministratorGrantedClosure(const std::string& role_id) const;
   // The one walk behind SYSTEM ADMIN, the account privileges and the policy exemptions: every
@@ -766,6 +834,7 @@ class Snapshot {
   std::shared_ptr<const std::map<std::string, NameHolders>> holders_ =
       std::make_shared<const std::map<std::string, NameHolders>>();
   int64_t version_;
+  std::shared_ptr<const RangerMode> ranger_;
   std::string local_holder_;
   std::shared_ptr<const ServerState> server_state_;
   std::shared_ptr<const std::set<std::string>> conflicts_;
