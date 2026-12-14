@@ -3,13 +3,13 @@ with the same answer, the statement after it, a lost race that costs the winner 
 what the race leaves alone (a transaction, session state) and a result too big to hold."""
 
 import csv
-from contextlib import ExitStack, contextmanager
 import io
 import json
 import subprocess
 import sys
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 
 import duckdb
 import httpx
@@ -30,19 +30,19 @@ HEAVY = "sum(length(md5(i::VARCHAR)))"
 def blocked_peer(*, launcher, pki, tmp_path):
     cluster_id, a, b = two_nodes(
         launcher=launcher, pki=pki,
-        args_a=["--enable-instrumentation", "--instrumentation-db-path", str(tmp_path / "monitor.duckdb")],
+        args_a=["--enable-instrumentation", "--instrumentation-db-path", str(object=tmp_path / "monitor.duckdb")],
         env={"HARDCHARGER_MEMORY_LIMIT": "2GiB", "HARDCHARGER_INIT_SQL_COMMANDS": "SET threads = 2"},
     )
     assert eventually(check=lambda: alive_names(node=a) == alive_names(node=b) == {"node-a", "node-b"})
     path = f"{b.cluster_url}/hardcharger/cluster/v1/admission"
     token = member_token(cluster_id=cluster_id, node_name="node-a", bound_to=a.identity)
-    attempt = str(uuid.uuid4())
+    attempt = str(object=uuid.uuid4())
 
     with httpx.Client(verify=pki.context(identity=a.identity), headers={"Authorization": f"Bearer {token}"}) as http:
         def wait_reason():
             # A third request sees FIFO with one ahead only after the internal
             # contender really queued. Release every probe, even while polling.
-            probe = str(uuid.uuid4())
+            probe = str(object=uuid.uuid4())
             try:
                 response = http.post(url=f"{path}/acquire/{probe}/1")
                 assert response.status_code == 202
@@ -158,7 +158,7 @@ def uneven_cluster(launcher, tmp_path, count=3):
     one node on a CPU-heavy aggregate (n0's own share alone is a third of the work)."""
     ports = [free_port() for _ in range(count)]
     cid = str(uuid.uuid4())
-    observe = ["--enable-instrumentation", "--instrumentation-db-path", str(tmp_path / "monitor.duckdb")]
+    observe = ["--enable-instrumentation", "--instrumentation-db-path", str(object=tmp_path / "monitor.duckdb")]
     nodes = [start_node(launcher=launcher, cluster_id=cid, node_name=f"n{i}", cluster_port=port,
                         peers=[f"http://127.0.0.1:{p}" for p in ports if p != port],
                         args=["--init-sql-commands", f"SET threads={1 if i == 0 else 4}", *(observe if i == 0 else [])])
