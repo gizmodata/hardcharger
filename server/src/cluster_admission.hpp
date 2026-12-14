@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -78,9 +79,19 @@ class ClusterPartBudget {
   int Update(const Key& key, std::string_view action, int slots, Clock::time_point now = Clock::now(),
              int64_t memory_capacity = std::numeric_limits<int64_t>::max(), bool coordinator = false,
              GatherRecovery* recovery = nullptr, AdmissionBlock* blocked = nullptr) {
-    std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     Sweep(now);
     auto it = entries_.find(key);
+    if (action == "cancel") {
+      if (it == entries_.end()) return 200;
+      // Fence new workers before interrupting the ones already running. A
+      // callback may itself drop a pin, so never invoke one under mutex_.
+      auto cancellation = it->second.cancellation;
+      Retire(it);
+      lock.unlock();
+      cancellation.request_stop();
+      return 200;
+    }
     if (action == "release") {
       if (it != entries_.end()) Retire(it);
       return 200;
@@ -132,7 +143,8 @@ class ClusterPartBudget {
   // A worker session pins one slot until its connection and result are finished. A
   // release/expired lease fences future opens, but a disconnected sender cannot free
   // the capacity of a worker that is still executing.
-  std::shared_ptr<void> Pin(const Key& key, Clock::time_point now = Clock::now(), bool coordinator = false) {
+  std::shared_ptr<void> Pin(const Key& key, Clock::time_point now = Clock::now(), bool coordinator = false,
+                            std::stop_token* cancellation = nullptr) {
     auto unpin = [this, key, coordinator](void*) {
       std::lock_guard lock(mutex_);
       auto it = entries_.find(key);
@@ -154,6 +166,7 @@ class ClusterPartBudget {
       entry.coordinator_active = true;
     } else {
       if (entry.active == entry.slots) return {};
+      if (cancellation) *cancellation = entry.cancellation.get_token();
       ++entry.active;
       active_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -171,6 +184,7 @@ class ClusterPartBudget {
     bool granted = false;
     bool closed = false;
     bool coordinator_active = false;
+    std::stop_source cancellation{};
   };
   using Entries = std::map<Key, Entry>;
 

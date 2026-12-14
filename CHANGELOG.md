@@ -60,6 +60,12 @@ own changelog in `python/CHANGELOG.md`.
   conditional requests (`304 Not Modified`), millisecond timeouts and POST with a body. The Ranger
   client and the audit sink use them.
 
+### Fixed
+
+- Cancelling a distributed query also interrupts the worker sessions pinned
+  to its reservation. A waiting statement can take their slots once the
+  workers finish. [#134](https://github.com/gizmodata/hardcharger/issues/134)
+
 ## [2.15.0] - 2026-12-11
 
 ### Added

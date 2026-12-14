@@ -546,6 +546,64 @@ def test_a_statement_too_big_to_race_is_planned_on_its_sketches(three, tmp_path)
     client.execute(sql="RESET hardcharger.race_max_rows")
 
 
+@pytest.mark.parametrize(argnames="mode", argvalues=["direct", "object_store"])
+@pytest.mark.native_speed
+@pytest.mark.test_hooks
+def test_cancelled_exchange_frees_capacity_for_a_waiting_aggregate(launcher, tmp_path, mode):
+    """Keep the CPU busy inside the worker query, then prove the next real query starts."""
+    assert_test_hooks()
+    location = tmp_path / "exchange"
+    location.mkdir()
+    nodes = plan_cluster(
+        launcher=launcher, threads=2,
+        args=["--memory-limit", "512MiB", "--cluster-exchange-mode", mode,
+              "--cluster-exchange-location", str(location)],
+        env={"HARDCHARGER_PLACEMENT_OBJECT_STAGE_SECONDS": "0", "HARDCHARGER_PLACEMENT_COST_SCALE": "1000"},
+    )
+    readers = [nodes[0].running.admin(), nodes[0].running.admin()]
+    monitors = watchers(nodes=nodes)
+    try:
+        for reader in readers:
+            reader.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1")
+        source = files_of(tmp_path=tmp_path, rows=400_000)
+        first, second = readers
+        # A high-cardinality grouping key forces an exchange. The computation
+        # happens in the scan, before it can send the completed groups.
+        digest = "s"
+        for _ in range(64):
+            digest = f"md5({digest})"
+        long_sql = (f"SELECT i AS k, count(*) AS n FROM read_parquet('{source}') "
+                    f"WHERE length({digest}) = 32 GROUP BY k ORDER BY n DESC, k LIMIT 10")
+        placement = explain(client=first, sql=long_sql)["placement"]
+        assert "on every node -> hash" in placement, placement
+        first_id = first.submit(sql=long_sql, headers={"Prefer": "respond-async"}).json()["statement_id"]
+
+        def pins():
+            return [monitor.scalar(sql="SELECT running_fragments FROM hardcharger_cluster_members() WHERE this_node")
+                    for monitor in monitors]
+
+        assert eventually(check=lambda: all(pins()), timeout=15), pins()
+        short_sql = f"SELECT g, count(*) FROM read_parquet('{source}') GROUP BY g ORDER BY g"
+        second_id = second.submit(sql=short_sql, headers={"Prefer": "respond-async"}).json()["statement_id"]
+        assert eventually(check=lambda: (second.status(statement_id=second_id).get("distribution") or {}).get("admission"),
+                          timeout=10), second.status(statement_id=second_id)
+        started = time.monotonic()
+        response = first.http.post(url=f"{first.url}/statements/{first_id}/cancel", headers=first.headers())
+        assert response.status_code == 202
+        assert first.wait_done(statement_id=first_id, timeout=5)["state"] == "cancelled"
+        document = second.wait_done(statement_id=second_id, timeout=5)
+        assert document["state"] == "succeeded" and document["distribution"]["fragments"], document
+        assert time.monotonic() - started < 5
+        result = second.result(statement_id=second_id)
+        assert result.status_code == 200
+        from chargewire_client import read_table
+        counts = read_table(content=result.content)
+        assert counts.num_rows == 7 and sum(counts.columns[1].to_pylist()) == 2_400_000
+        assert eventually(check=lambda: not any(pins()), timeout=5), pins()
+    finally:
+        close_all(sessions=monitors + readers)
+
+
 def test_a_cancelled_statement_leaves_nothing_on_any_node(three, tmp_path):
     nodes, client = three
     files = files_of(tmp_path, rows=1_500_000)

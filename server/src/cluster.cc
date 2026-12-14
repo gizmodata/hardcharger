@@ -370,7 +370,7 @@ class PartReservations {
         if (status == 200) {
           std::lock_guard lock(mutex_);
           held_.push_back(node);
-          if (!renewer_.joinable()) renewer_ = std::thread([this] { Renew(); });
+          if (!renewer_.joinable()) renewer_ = std::thread([this, stop] { Renew(stop); });
           break;
         }
         if (status != 202) {
@@ -392,19 +392,25 @@ class PartReservations {
   }
 
  private:
-  void Renew() {
+  void Renew(std::stop_token stop) {
     std::unique_lock lock(mutex_);
-    while (!changed_.wait_for(lock, ClusterPartBudget::lease / 4, [this] { return finished_; })) {
+    for (;;) {
+      changed_.wait_for(lock, stop, ClusterPartBudget::lease / 4, [this] { return finished_; });
+      const bool cancelled = stop.stop_requested();
+      if (finished_ && !cancelled) return;
       const auto nodes = held_;
       lock.unlock();
       bool lost = false;
       for (const auto& node : nodes) {
         try {
-          if (request_(node, "renew", 0, nullptr, nullptr) != 200) lost = true;
+          // A single control request reaches every pinned session on this
+          // node, even if the per-statement cancel missed its submission.
+          if (request_(node, cancelled ? "cancel" : "renew", 0, nullptr, nullptr) != 200) lost = true;
         } catch (const std::exception&) {
           lost = true;
         }
       }
+      if (cancelled) return;
       lock.lock();
       if (lost) {
         failed_ = true;
@@ -490,7 +496,8 @@ std::shared_ptr<void> ClusterRegistry::Admit(const std::string& attempt, const s
     // A running worker's wait probe already established that this node has
     // stopped answering. Its lease will reclaim the grant and retain active
     // worker pins. Do not spend another peer timeout on cleanup before retry.
-    if (action == "release" && SilentFor(Link(target->second, node), false) >= options_.node_timeout) return -1;
+    if ((action == "release" || action == "cancel") &&
+        SilentFor(Link(target->second, node), false) >= options_.node_timeout) return -1;
     const auto reply = PeerControl(node, target->second, std::string(kAdmissionPath) + "/" + std::string(action) +
                                    "/" + attempt + "/" + std::to_string(slots));
     // An older listener's fallback response cannot authorize opening sessions.
@@ -516,14 +523,16 @@ std::shared_ptr<void> ClusterRegistry::Admit(const std::string& attempt, const s
   return grants;
 }
 
-std::shared_ptr<void> ClusterRegistry::PinForwardedSession(const chargewire::Principal& principal) {
+std::shared_ptr<void> ClusterRegistry::PinForwardedSession(const chargewire::Principal& principal,
+                                                          std::stop_token& cancellation) {
   const auto* claim = principal.claims.if_contains(kAdmissionClaim);
   if (claim && !(claim->is_string() && claim->as_string() == "forwarded")) {
     if (claim->is_object()) {
       const auto* node = claim->as_object().if_contains("node");
       const auto* id = claim->as_object().if_contains("id");
       if (node && node->is_string() && id && id->is_string()) {
-        if (auto pin = part_budget_.Pin({std::string(node->as_string()), std::string(id->as_string())})) return pin;
+        if (auto pin = part_budget_.Pin({std::string(node->as_string()), std::string(id->as_string())},
+                                        ClusterPartBudget::Clock::now(), false, &cancellation)) return pin;
       }
     }
     throw Error(ErrorCode::kExecutionError, "no reserved stage slot is available for this plan attempt");

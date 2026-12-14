@@ -786,6 +786,40 @@ TEST(ClusterPartBudget, GrantsWholeRequestsInArrivalOrderAndPinsRetiringWorkers)
   EXPECT_EQ(budget.Update(second, "acquire", 1), 200);
 }
 
+TEST(ClusterPartBudget, CancellationFencesOneAttemptAndInterruptsItsWorkersOutsideTheBudgetLock) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(3);
+  const Budget::Key owner{"coordinator-a", "attempt"}, unrelated{"coordinator-b", "attempt"};
+  const Budget::Key next{"coordinator-a", "retry"};
+  const auto now = Budget::Clock::now();
+  ASSERT_EQ(budget.Update(owner, "acquire", 2, now), 200);
+  ASSERT_EQ(budget.Update(unrelated, "acquire", 1, now), 200);
+  std::stop_token first, second, other;
+  auto one = budget.Pin(owner, now, false, &first);
+  auto two = budget.Pin(owner, now, false, &second);
+  auto three = budget.Pin(unrelated, now, false, &other);
+  ASSERT_TRUE(one && two && three);
+  int signals = 0;
+  std::stop_callback interrupt(first, [&] {
+    ++signals;
+    EXPECT_FALSE(budget.Pin(owner, now));
+    one.reset();
+  });
+  ASSERT_EQ(budget.Update(next, "acquire", 2, now), 202);
+  EXPECT_EQ(budget.Update(owner, "cancel", 0, now), 200);
+  EXPECT_EQ(budget.Update(owner, "cancel", 0, now), 200);
+  EXPECT_EQ(signals, 1);
+  EXPECT_TRUE(second.stop_requested());
+  EXPECT_FALSE(other.stop_requested());
+  EXPECT_EQ(budget.active(), 2);
+  EXPECT_EQ(budget.Update(owner, "renew", 0, now), 409);
+  EXPECT_EQ(budget.Update(next, "acquire", 2, now), 202);
+  two.reset();
+  EXPECT_EQ(budget.Update(next, "acquire", 2, now), 200);
+  EXPECT_EQ(budget.Update(unrelated, "release", 0, now), 200);
+  EXPECT_FALSE(other.stop_requested());
+}
+
 TEST(ClusterPartBudget, ExpiredAndAbandonedGrantsFenceNewWorkAndReclaimOnlyIdleSlots) {
   using Budget = hardcharger::ClusterPartBudget;
   Budget budget(2);

@@ -625,7 +625,9 @@ class Session : public chargewire_duckdb::DuckDBSession {
   const SensitivePaths& sensitive_paths_;
   // A stage session's claim, taken out of the principal: what this session asks of other nodes
   // (fragments, stages of its own) is asked as the caller, never as this stage.
+  std::stop_token worker_cancellation_;
   std::shared_ptr<void> worker_slot_;  // remains pinned through destruction of this stage's sessions and rows
+  std::optional<std::stop_callback<std::function<void()>>> worker_interrupt_;
   const boost::json::value exchange_stage_claim_;
   const chargewire::Principal principal_;
   const bool access_controlled_;  // bound to access control (RBAC, or catalog_access rules only)

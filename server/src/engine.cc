@@ -1637,7 +1637,7 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
     : DuckDBSession(instance, static_cast<std::size_t>(runtime.config.result_batch_rows)),
       runtime_(runtime),
       sensitive_paths_(sensitive_paths),
-      worker_slot_(runtime.cluster ? runtime.cluster->PinForwardedSession(principal) : nullptr),
+      worker_slot_(runtime.cluster ? runtime.cluster->PinForwardedSession(principal, worker_cancellation_) : nullptr),
       exchange_stage_claim_(StageClaimOf(principal)),
       principal_(WithoutStageClaim(std::move(principal))),
       // A rules-only administrator without catalog_access rules is unchecked and runs no
@@ -1740,6 +1740,11 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
   else if (!exchange_stage_claim_.is_null()) {
     throw Error(ErrorCode::kPermissionDenied, "this exchange stage session is refused: this node runs no exchange network", "42501");
   }
+  // A worker session belongs to exactly one reservation. The control path
+  // only signals DuckDB here, without closing the session or releasing its pin.
+  if (worker_cancellation_.stop_possible()) {
+    worker_interrupt_.emplace(worker_cancellation_, [this] { DuckDBSession::Interrupt(); });
+  }
   runtime_.sessions.Add(this, capped);
   runtime_.metrics.CountSessionOpened();
   if (runtime_.instrumentation != nullptr) runtime_.instrumentation->SessionStarted(*this);
@@ -1781,6 +1786,7 @@ std::string Session::OriginSessionId() const {
 }
 
 Session::~Session() {
+  worker_interrupt_.reset();
   // The guard may outlive this session briefly (the store's listener holds it while it
   // walks the sessions); it must not reach the connection once the base class closes it.
   if (guard_) guard_->Detach();
@@ -2427,6 +2433,8 @@ chargewire::StatementOutcome Session::Track(StatementKind kind, const TrackedTex
   // The coordinator holds the caller's statement quota. Charging its pinned
   // workers again can make the statement wait on the very slot it owns.
   const bool admitted_worker = worker_slot_ && grant && grant->is_object();
+  if (admitted_worker && worker_cancellation_.stop_requested())
+    throw Error(ErrorCode::kStatementCancelled, "distributed attempt cancelled before worker execution", "57014");
   if (!admitted_worker && queue.Limit() > 0) {
     const auto mine = settings();
     // Admins skip the queue unless they asked not to; nobody else can skip it.

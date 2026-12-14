@@ -277,7 +277,7 @@ class ClusterRegistry {
   std::optional<std::string> ExchangeAddress(const std::string& node, const std::string& url);
   std::string StageSpec(const std::string& coordinator, const std::string& hash, uint64_t max_bytes);
   std::shared_ptr<void> PinAuxiliarySlot();
-  std::shared_ptr<void> PinForwardedSession(const chargewire::Principal& principal);
+  std::shared_ptr<void> PinForwardedSession(const chargewire::Principal& principal, std::stop_token& cancellation);
   ClusterRegistry(Runtime& runtime, ClusterOptions options);
   ~ClusterRegistry();
   ClusterRegistry(const ClusterRegistry&) = delete;
