@@ -546,6 +546,44 @@ def test_a_statement_too_big_to_race_is_planned_on_its_sketches(three, tmp_path)
     client.execute(sql="RESET hardcharger.race_max_rows")
 
 
+@pytest.mark.native_speed
+@pytest.mark.test_hooks
+def test_attempt_cancel_survives_worker_query_start(launcher, tmp_path):
+    """Only the reservation cancel reaches node-c. No client cancel or session close can rescue it."""
+    assert_test_hooks()
+    control = tmp_path / "hold-stage"
+    nodes = plan_cluster(launcher=launcher, args=["--memory-limit", "512MiB"], env={STAGE_FILE: str(control)})
+    first, second = nodes[0].running.admin(), nodes[2].running.admin()
+    monitors = watchers(nodes=nodes)
+    try:
+        for client in (first, second):
+            client.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1; "
+                               "SET hardcharger.stage_retries=0")
+        source = files_of(tmp_path=tmp_path, rows=200_000)
+        small = f"SELECT g, count(*) AS n FROM read_parquet('{source}') GROUP BY g ORDER BY g"
+        expected, doc = run_query(session=first, sql=small)
+        stage = stage_on_worker(document=doc, kind="gather")
+        control.write_text(data=f"node-c:{stage}:cancel-at-start")
+        slow = small.replace(" GROUP BY", " WHERE length(md5(repeat(s, 64))) = 32 GROUP BY")
+        start = time.monotonic()
+        statement = first.submit(sql=slow, headers={"Prefer": "respond-async"}).json()["statement_id"]
+        done = first.wait_done(statement_id=statement, timeout=10 * TIMEOUT_SCALE)
+        assert any(r.get("message") == "test hook: delivered attempt cancel" for r in nodes[2].running.log_records())
+        assert done["state"] in ("failed", "cancelled"), done["state"]
+        assert "cancel" in str(done.get("error")).lower(), done.get("error")
+        control.unlink()
+        actual, replacement = run_query(session=second, sql=small)
+        assert time.monotonic() - start < 5 * TIMEOUT_SCALE
+        assert fragment_nodes(doc=replacement) == ["node-a", "node-b", "node-c"]
+        assert_same_result(expected=expected, actual=actual)
+        assert eventually(check=lambda: all(m.scalar(sql="SELECT running_fragments FROM hardcharger_cluster_members() "
+                                                         "WHERE this_node") == 0 for m in monitors),
+                          timeout=5 * TIMEOUT_SCALE)
+    finally:
+        control.unlink(missing_ok=True)
+        close_all(sessions=[first, second, *monitors])
+
+
 @pytest.mark.parametrize(argnames="mode", argvalues=["direct", "object_store"])
 @pytest.mark.native_speed
 @pytest.mark.test_hooks
@@ -582,24 +620,24 @@ def test_cancelled_exchange_frees_capacity_for_a_waiting_aggregate(launcher, tmp
             return [monitor.scalar(sql="SELECT running_fragments FROM hardcharger_cluster_members() WHERE this_node")
                     for monitor in monitors]
 
-        assert eventually(check=lambda: all(pins()), timeout=15), pins()
+        assert eventually(check=lambda: all(pins()), timeout=15 * TIMEOUT_SCALE), pins()
         short_sql = f"SELECT g, count(*) FROM read_parquet('{source}') GROUP BY g ORDER BY g"
         second_id = second.submit(sql=short_sql, headers={"Prefer": "respond-async"}).json()["statement_id"]
         assert eventually(check=lambda: (second.status(statement_id=second_id).get("distribution") or {}).get("admission"),
-                          timeout=10), second.status(statement_id=second_id)
+                          timeout=10 * TIMEOUT_SCALE), second.status(statement_id=second_id)
         started = time.monotonic()
         response = first.http.post(url=f"{first.url}/statements/{first_id}/cancel", headers=first.headers())
         assert response.status_code == 202
-        assert first.wait_done(statement_id=first_id, timeout=5)["state"] == "cancelled"
-        document = second.wait_done(statement_id=second_id, timeout=5)
+        assert first.wait_done(statement_id=first_id, timeout=5 * TIMEOUT_SCALE)["state"] == "cancelled"
+        document = second.wait_done(statement_id=second_id, timeout=5 * TIMEOUT_SCALE)
         assert document["state"] == "succeeded" and document["distribution"]["fragments"], document
-        assert time.monotonic() - started < 5
+        assert time.monotonic() - started < 5 * TIMEOUT_SCALE
         result = second.result(statement_id=second_id)
         assert result.status_code == 200
         from chargewire_client import read_table
         counts = read_table(content=result.content)
         assert counts.num_rows == 7 and sum(counts.columns[1].to_pylist()) == 2_400_000
-        assert eventually(check=lambda: not any(pins()), timeout=5), pins()
+        assert eventually(check=lambda: not any(pins()), timeout=5 * TIMEOUT_SCALE), pins()
     finally:
         close_all(sessions=monitors + readers)
 

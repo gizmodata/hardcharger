@@ -60,11 +60,12 @@ own changelog in `python/CHANGELOG.md`.
   conditional requests (`304 Not Modified`), millisecond timeouts and POST with a body. The Ranger
   client and the audit sink use them.
 
-### Fixed
+### Changed
 
-- Cancelling a distributed query also interrupts the worker sessions pinned
-  to its reservation. A waiting statement can take their slots once the
-  workers finish. [#134](https://github.com/gizmodata/hardcharger/issues/134)
+- Cancelling a distributed attempt also cancels the statements on its
+  reserved worker sessions. Chargewire retries the interrupt if cancellation
+  arrives before DuckDB starts executing. Worker capacity remains charged
+  until the session releases it. [#134](https://github.com/gizmodata/hardcharger/issues/134)
 
 ## [2.15.0] - 2026-12-11
 

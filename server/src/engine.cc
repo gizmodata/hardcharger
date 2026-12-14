@@ -844,7 +844,8 @@ namespace {
 #ifdef HARDCHARGER_TEST_HOOKS
 // A worker with this fixture holds the named plan stage until released, failed or cancelled.
 // The stage number is stable across equivalent statements. Their generated prefixes differ.
-void WaitForTestStage(const std::string& node, const std::string& query_tag, std::stop_token stop, bool streaming = false) {
+void WaitForTestStage(const std::string& node, const std::string& query_tag, std::stop_token stop, bool streaming = false,
+                      ClusterRegistry* cluster = nullptr, const json::value* grant = nullptr) {
   const char* file = std::getenv("HARDCHARGER_TEST_STAGE_FILE");
   if (!file || query_tag.empty()) return;
   auto tag = json::parse(query_tag);
@@ -858,6 +859,7 @@ void WaitForTestStage(const std::string& node, const std::string& query_tag, std
     std::string line;
     while (std::getline(in, line)) {
       if (line == hold) return 1;
+      if (cluster && grant && line == target + ":cancel-at-start") return 3;
       if (!streaming && line == target + ":fail") return 2;
     }
     return 0;
@@ -873,6 +875,15 @@ void WaitForTestStage(const std::string& node, const std::string& query_tag, std
     current = action();
   }
   if (current == 2) throw Error(ErrorCode::kExecutionError, "injected stage failure on " + node);
+  if (current == 3) {
+    // Deliver only the reservation cancel, between Track's check and DuckDB
+    // startup. The coordinator keeps reading and never closes the session early.
+    const auto& claim = grant->as_object();
+    const std::string path = std::string(kAdmissionPath) + "/cancel/" + std::string(claim.at("id").as_string()) + "/0";
+    if (cluster->AdmissionRequest(std::string(claim.at("node").as_string()), path) != 200)
+      throw Error(ErrorCode::kExecutionError, "could not inject attempt cancel");
+    Log(LogLevel::kInfo, "test hook: delivered attempt cancel");
+  }
 }
 
 // Hold after two batches so the coordinator has opened the stream and the worker still owns its part.
@@ -1740,10 +1751,15 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
   else if (!exchange_stage_claim_.is_null()) {
     throw Error(ErrorCode::kPermissionDenied, "this exchange stage session is refused: this node runs no exchange network", "42501");
   }
-  // A worker session belongs to exactly one reservation. The control path
-  // only signals DuckDB here, without closing the session or releasing its pin.
+  // Each worker session belongs to one attempt. Cancel its Chargewire
+  // statements so a pre-start interrupt cleared by DuckDB is retried until
+  // that statement ends. Track also rejects submissions after retirement.
   if (worker_cancellation_.stop_possible()) {
-    worker_interrupt_.emplace(worker_cancellation_, [this] { DuckDBSession::Interrupt(); });
+    worker_interrupt_.emplace(worker_cancellation_, [this] {
+      if (!CancelSessionWork(runtime_, id_, chargewire::SessionCancelReason::kCancelled).value_or(0)) {
+        DuckDBSession::Interrupt();
+      }
+    });
   }
   runtime_.sessions.Add(this, capped);
   runtime_.metrics.CountSessionOpened();
@@ -2516,7 +2532,9 @@ chargewire::StatementOutcome Session::Track(StatementKind kind, const TrackedTex
   chargewire::StatementOutcome outcome;
   try {
 #ifdef HARDCHARGER_TEST_HOOKS
-    if (runtime_.cluster) WaitForTestStage(runtime_.cluster->options().node_name, request_query_tag_, execution->fragment_cancellation.get_token());
+    if (runtime_.cluster) WaitForTestStage(runtime_.cluster->options().node_name, request_query_tag_,
+                                           execution->fragment_cancellation.get_token(), false,
+                                           runtime_.cluster, admitted_worker ? grant : nullptr);
 #endif
     outcome = work();
   } catch (const Error& error) {
