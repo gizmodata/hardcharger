@@ -227,8 +227,13 @@ and decides operator by operator where each part runs:
   hash every output column in the same order and type. Each worker can remove duplicates
   from two `SELECT DISTINCT` inputs and compare the results locally. Matching rows,
   including rows with nulls in the same positions, always reach the same worker.
-  The coordinator still handles `EXCEPT ALL`, collated inputs, nested types
-  and plans that exchange through object storage.
+  The coordinator still handles `EXCEPT ALL`, nested types and plans that
+  exchange through object storage.
+- **Text collations in set operations** keep the entire statement on one node.
+  A collation on either input of `EXCEPT`, `INTERSECT` or `UNION` can change
+  which rows compare equal. This also covers `ALL` and the session's default
+  collation for text inputs. In `force` mode the planner reports why it
+  cannot distribute the statement.
 - **Runtime filters:** before the rows of one side of a join leave their node, a Bloom
   filter of the other side's keys drops the rows that cannot match.
 - **The rest** (the final sort, what must see every row at once) runs on the node that

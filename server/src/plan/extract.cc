@@ -5,8 +5,10 @@
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
 #include <duckdb/common/error_data.hpp>
+#include <duckdb/common/type_visitor.hpp>
 #include <duckdb/main/capi_v2/capi_v2_internal.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/main/settings.hpp>
 #include <duckdb/optimizer/cte_inlining.hpp>
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
@@ -34,6 +36,30 @@ namespace hardcharger::plan {
 namespace dd = duckdb;
 
 namespace {
+
+// DuckDB can take a set comparison's collation from either input. The
+// operator's own output types describe only its first input. Arrow carries
+// the string bytes but not their collation, so even a gather to one node
+// could change the result. Check the bound inputs before the optimizer can
+// remove a projection or compress a field. Resolve each subtree at most once.
+void CheckSetCollations(dd::LogicalOperator& op, dd::ClientContext& context, bool resolved = false) {
+  if (op.type == dd::LogicalOperatorType::LOGICAL_EXCEPT || op.type == dd::LogicalOperatorType::LOGICAL_INTERSECT ||
+      op.type == dd::LogicalOperatorType::LOGICAL_UNION) {
+    if (!resolved) op.ResolveOperatorTypes();
+    resolved = true;
+    const bool collated = !dd::Settings::Get<dd::DefaultCollationSetting>(context).empty();
+    for (const auto& child : op.children) {
+      for (const auto& type : child->types) {
+        if (dd::TypeVisitor::Contains(type, [collated](const dd::LogicalType& field) {
+              return field.id() == dd::LogicalTypeId::VARCHAR && (collated || !dd::StringType::GetCollation(field).empty());
+            })) {
+          throw NotPlaced("a set operation with a text collation must run on one node");
+        }
+      }
+    }
+  }
+  for (auto& child : op.children) CheckSetCollations(*child, context, resolved);
+}
 
 // The name of the volatile function in `expression` (deepest first); empty when it calls none.
 // error() is not one: DuckDB marks it volatile only so that it is never folded (its own
@@ -100,6 +126,7 @@ OptimizedPlan Optimize(dd::ClientContext& context, const std::string& sql) {
   if (!statement.named_param_map.empty()) throw NotPlaced("the statement has parameters");
   dd::Planner planner(context);
   planner.CreatePlan(std::move(parser.statements[0]));
+  CheckSetCollations(*planner.plan, context);
   OptimizedPlan out;
   for (const auto& name : planner.names) out.names.push_back(name.GetIdentifierName());
   out.types = planner.types;

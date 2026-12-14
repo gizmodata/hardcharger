@@ -493,16 +493,19 @@ TEST_F(Placement, ExceptRespectsCollationsAndBagSemantics) {
   auto binary = Plan(query, 3, kHashed, kSplit);
   EXPECT_EQ(Outputs(binary), "hash,hash,gather,1:result");
   EXPECT_EQ(Wrong(query, binary), "");
-  for (const auto& sql : {"SELECT count(*) FROM ((" + a + ") EXCEPT ALL (" + b + "))",
-                          "SELECT count(*) FROM ((" + a + ") EXCEPT (SELECT DISTINCT upper(repeat(s, 10)) COLLATE nocase, t FROM fact WHERE s <> 's1'))"}) {
-    auto plan = Plan(sql, 3, kHashed, kSplit);
-    EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
-    EXPECT_EQ(Wrong(sql, plan), "");
+  const auto all = "SELECT count(*) FROM ((" + a + ") EXCEPT ALL (" + b + "))";
+  auto plan = Plan(all, 3, kHashed, kSplit);
+  EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
+  EXPECT_EQ(Wrong(all, plan), "");
+  const std::string collated = "SELECT DISTINCT upper(repeat(s, 10)) COLLATE nocase, t FROM fact WHERE s <> 's1'";
+  for (const std::string op : {"EXCEPT", "EXCEPT ALL", "INTERSECT", "INTERSECT ALL", "UNION", "UNION ALL"}) {
+    EXPECT_THROW(Plan("(" + a + ") " + op + " (" + collated + ")", 3, kHashed, kSplit), NotPlaced);
+    EXPECT_THROW(Plan("(" + collated + ") " + op + " (" + a + ")", 3, kHashed, kSplit), NotPlaced);
   }
   Must(connection_, "SET default_collation='nocase'");
-  auto plan = Plan(query, 3, kHashed, kSplit);
-  EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
-  EXPECT_EQ(Wrong(query, plan), "");
+  EXPECT_THROW(Plan(query, 3, kHashed, kSplit), NotPlaced);
+  const std::string numbers = "SELECT g FROM fact EXCEPT SELECT g FROM fact WHERE g < 4";
+  EXPECT_EQ(Wrong(numbers, Plan(numbers, 3, kHashed, kSplit)), "");
 }
 
 TEST_F(Placement, ASideEveryNodeCanReadIsReadWholeByEachTask) {
