@@ -261,7 +261,7 @@ def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path, launc
     files.mkdir()
     for i in range(1056):
         prefix = "Z" if i % 2 else "a"
-        shutil.copyfile(src=source, dst=files / f"{prefix}'{i:04d}.parquet")
+        shutil.copyfile(src=source, dst=files / f"{prefix}'雪-hardcharger_cluster_node()-{i:04d}.parquet")
     table = f"read_parquet('{files}/*.parquet')"
     if ducklake:
         attach = f"ATTACH 'ducklake:{tmp_path / 'many.ducklake'}' AS lake"
@@ -285,9 +285,13 @@ def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path, launc
         fragment = plan["fragment_sql"]
         assert plan["would_distribute"] == "true"
         assert "collate" in fragment.lower() and "filename in (" not in fragment.lower()
-        assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+        doc = same_as_one_node(client=client, sql=sql, settings=BY_ROWS)
+        actual = doc["distribution"]["fragments"][0]
+        assert "雪" not in actual["sql"]
+        parameters = {p["name"]: p["value"] for p in actual["parameters"]}
+        assert sum("雪" in path for path in parameters.values()) == 2
         for session in sessions:
-            profile = session.rows(sql="EXPLAIN ANALYZE " + fragment)
+            profile = session.rows(sql="EXPLAIN ANALYZE " + actual["sql"], parameters=parameters)
             text = "\n".join(str(v) for row in profile for v in row.values())
             read = re.findall(pattern=r"Total Files Read:\s*(\d+)", string=text)
             if ducklake:

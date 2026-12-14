@@ -8,16 +8,29 @@
 #include "sql_text.hpp"
 
 namespace hardcharger {
+
+std::string InternalStatement::PinnedSql(const std::string& node) const {
+  std::string pinned;
+  const auto literal = SqlLiteral(node);
+  std::size_t copied = 0;
+  for (auto at : node_calls) {
+    pinned.append(sql, copied, at - copied);
+    pinned += literal;
+    copied = at + std::string_view("hardcharger_cluster_node()").size();
+  }
+  pinned.append(sql, copied);
+  return pinned;
+}
+
 InternalStatement BindInternalSql(duckdb_v2_connection_handle connection, std::string_view sql) {
   InternalStatement result{std::string(sql)};
   const auto pieces = SplitStatements(connection, sql);
   if (pieces.size() != 1) return result;
   const auto& t = pieces[0].tokens;
   // Existing binds belong to the caller. Never collide with or partially rebind them.
-  for (const auto& token : t) {
-    if (!token.Is(DUCKDB_V2_TOKEN_TYPE_STRING_LITERAL) &&
-        (token.text.starts_with('$') || token.text.starts_with('?'))) return result;
-  }
+  const bool already_bound = std::any_of(t.begin(), t.end(), [](const Token& token) {
+    return !token.Is(DUCKDB_V2_TOKEN_TYPE_STRING_LITERAL) && (token.text.starts_with('$') || token.text.starts_with('?'));
+  });
   std::map<std::size_t, std::string> selected;
   auto string = [&](std::size_t at) { return at < t.size() && t[at].Is(DUCKDB_V2_TOKEN_TYPE_STRING_LITERAL) &&
       (t[at].text.starts_with('\'') || t[at].text.starts_with('$')); };
@@ -33,12 +46,24 @@ InternalStatement BindInternalSql(duckdb_v2_connection_handle connection, std::s
     }
   };
   for (std::size_t i = 0; i < t.size(); ++i) {
-    // The planner's filename IN / NOT IN lists, including qualified/quoted columns.
+    // Match just the planner's unqualified call, never a quoted token, comment,
+    // longer identifier, or text inside a nested SQL argument.
+    if (t[i].IsWord("hardcharger_cluster_node") && i + 2 < t.size() && (i == 0 || t[i - 1].text != ".") &&
+        t[i + 1].text == "(" && t[i + 2].text == ")" &&
+        t[i + 2].text.data() == t[i].text.data() + t[i].text.size() + 1) {
+      selected[i] = "node";
+    }
+    if (already_bound) continue;
+    // The planner's filename lists and binary path ranges.
     if ((t[i].Is(DUCKDB_V2_TOKEN_TYPE_IDENTIFIER) || t[i].Is(DUCKDB_V2_TOKEN_TYPE_KEYWORD)) &&
         t[i].Value() == "filename") {
       auto at = i + 1;
       if (at < t.size() && t[at].IsWord("NOT")) ++at;
       if (at + 1 < t.size() && t[at].IsWord("IN") && t[at + 1].text == "(") list(at + 2, ")");
+      if (i + 4 < t.size() && t[i + 1].IsWord("COLLATE") && t[i + 2].Value() == "binary" &&
+          (t[i + 3].text == "<" || t[i + 3].text == ">=") && string(i + 4)) {
+        selected[i + 4] = "file";
+      }
     }
     if (!t.empty() && t[0].IsWord("COPY") && t[i].IsWord("TO") && string(i + 1)) selected[i + 1] = "file";
     if (i + 1 >= t.size() || t[i + 1].text != "(") continue;
@@ -67,6 +92,13 @@ InternalStatement BindInternalSql(duckdb_v2_connection_handle connection, std::s
   std::string out;
   std::size_t copied = 0;
   for (const auto& [at, kind] : selected) {
+    const auto begin = static_cast<std::size_t>(t[at].text.data() - sql.data());
+    out += sql.substr(copied, begin - copied);
+    if (kind == "node") {
+      result.node_calls.push_back(out.size());
+      copied = begin;
+      continue;
+    }
     const auto value = t[at].Value();
     const auto key = std::make_pair(kind, value);
     auto found = names.find(key);
@@ -77,14 +109,12 @@ InternalStatement BindInternalSql(duckdb_v2_connection_handle connection, std::s
       names[key] = name;
       parameters[name] = value;
     }
-    const auto begin = static_cast<std::size_t>(t[at].text.data() - sql.data());
-    out += sql.substr(copied, begin - copied);
     out += "$" + name;
     copied = begin + t[at].text.size();
   }
   out += sql.substr(copied);
   result.sql = std::move(out);
-  result.parameters = std::move(parameters);
+  if (!parameters.empty()) result.parameters = std::move(parameters);
   return result;
 }
 

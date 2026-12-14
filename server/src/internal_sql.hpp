@@ -5,6 +5,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace hardcharger {
 struct InternalStatement {
@@ -13,6 +14,10 @@ struct InternalStatement {
   std::stop_token cancellation;  // local execution owning this peer request, never serialized
   int profile_mode = -1;  // inherit the worker default unless the caller requests capture or overrides it
   boost::json::value parameters;  // named scalar binds; null when none
+  // Byte positions in the bound SQL, captured while the session can tokenize.
+  // A replacement can run on a pump thread with no access to that connection.
+  std::vector<std::size_t> node_calls;
+  std::string PinnedSql(const std::string& node) const;
 };
 // Token-aware: filenames in scan arguments/assignment predicates, COPY destinations,
 // registration lists, and nested SQL arguments of distributed helpers. Never user SQL.

@@ -100,6 +100,7 @@ own changelog in `python/CHANGELOG.md`.
 - Distributed DuckLake and Parquet scans with more than 1,024 distinct files use compact filename
   ranges when their byte balance is close to the greedy file assignment.
   This avoids evaluating long lists of filenames before opening each file.
+  Worker retries preserve SQL-like text in quoted paths and comments.
   [#137](https://github.com/gizmodata/hardcharger/issues/137)
 - Distributed DuckLake planning batches the catalog lookups for grouping
   and join columns and reuses identical file and delete listings within

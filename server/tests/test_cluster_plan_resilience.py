@@ -4,6 +4,7 @@ snapshot), a cancelled statement and a dead coordinator (nothing left on any nod
 
 from concurrent.futures import ThreadPoolExecutor
 import os
+import shutil
 import signal
 import sys
 import threading
@@ -246,6 +247,34 @@ def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path
             assert_same_result(expected=expected_scan, actual=answer)
     finally:
         close_all(sessions=[slow, fast])
+
+
+@pytest.mark.test_hooks
+def test_replacing_a_range_preserves_node_call_text_in_paths(launcher, tmp_path):
+    assert_test_hooks()
+    hold = tmp_path / "hold-stage"
+    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(hold)})
+    client = nodes[0].running.admin()
+    try:
+        source = tmp_path / "source.parquet"
+        files = tmp_path / "many"
+        files.mkdir()
+        with duckdb.connect() as writer:
+            writer.execute(query=f"COPY (SELECT range AS i FROM range(32)) TO '{source}' (FORMAT parquet)")
+        for i in range(1056):
+            shutil.copyfile(src=source, dst=files / f"雪-it's-hardcharger_cluster_node()-{i:04d}.parquet")
+        sql = f"SELECT sum(i) AS total FROM read_parquet('{files}/*.parquet')"
+        expected = one_node(client=client, sql=sql)
+        client.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1; "
+                           "SET hardcharger.stage_retries=0")
+        _, plan = run_query(session=client, sql=sql)
+        stage = stage_on_worker(document=plan, kind="gather")
+        answer, _ = run_killing_held(client=client, node=nodes[2], sql=sql, stage=stage, mode="hold", hold_file=hold)
+        assert_same_result(expected=expected, actual=answer)
+        assert any(record.get("message") == "fragment retried on another node"
+                   for record in nodes[0].running.log_records())
+    finally:
+        close_all(sessions=[client])
 
 
 @pytest.mark.test_hooks

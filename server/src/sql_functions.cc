@@ -1489,30 +1489,6 @@ bool NodeUnreachable(const std::string& error) {
          error.find("the exchange connection broke") != std::string::npos;
 }
 
-// Whether `sql` keys a share by HARDCHARGER_CLUSTER_NODE() (so it can be run as another node).
-bool HasNodeNameCall(const std::string& sql) {
-  static const std::string kCall = "hardcharger_cluster_node()";
-  return std::search(sql.begin(), sql.end(), kCall.begin(), kCall.end(),
-                     [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; }) != sql.end();
-}
-
-// `sql` with every hardcharger_cluster_node() pinned to `node`: a fragment or a producer
-// keys its share by the name, so a live node can run a lost node's share as that node.
-std::string PinNodeName(const std::string& sql, const std::string& node) {
-  std::string pinned = sql;
-  static const std::string kCall = "hardcharger_cluster_node()";
-  const std::string literal = SqlLiteral(node);
-  for (std::size_t at = 0;;) {
-    auto found = std::search(pinned.begin() + static_cast<std::ptrdiff_t>(at), pinned.end(), kCall.begin(), kCall.end(),
-                             [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
-    if (found == pinned.end()) break;
-    const auto index = static_cast<std::size_t>(found - pinned.begin());
-    pinned.replace(index, kCall.size(), literal);
-    at = index + literal.size();
-  }
-  return pinned;
-}
-
 // A node's result stream as an Arrow reader, holding the node's session and the link it
 // runs on (NodeStream::hold) until the reader goes.
 class HeldStream : public arrow::RecordBatchReader {
@@ -1995,7 +1971,7 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   // its share runs once more on a live node, as that node (the fragment keys its share by
   // HARDCHARGER_CLUSTER_NODE(), which the retry pins to the lost node's name). A node that
   // answered with an error keeps it: the statement is wrong, not the node.
-  const bool keyed_by_name = HasNodeNameCall(sql);
+  const bool keyed_by_name = !bound.node_calls.empty();
   // A retry pins the bound statement's text to the lost node's name (string work only: it
   // may run on a pump's thread, where the session's connection is busy with the statement
   // that reads these rows).
@@ -2006,7 +1982,8 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   auto rerun = [&runtime, token, bound, allowed = std::move(allowed), session_id = caller.id(), user = caller.principal().name](const NodeStream& lost) {
     NodeStream out;
     InternalStatement pinned = bound;
-    pinned.sql = PinNodeName(bound.sql, lost.node_name);
+    pinned.sql = bound.PinnedSql(lost.node_name);
+    pinned.node_calls.clear();
     std::string replacement;
     for (const auto& member : runtime.cluster->Members()) {
       if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), member.node_name) == allowed.end()) continue;

@@ -171,6 +171,27 @@ TEST_F(SqlText, InternalFilenameBindsPreservePredicatesAndReuseValues) {
   EXPECT_TRUE(original->Equals(*actual));
 }
 
+TEST_F(SqlText, RetryPinsOnlyUnquotedCallsAfterBindingRangeBoundaries) {
+  const std::string untouched =
+      ",'hardcharger_cluster_node()', \"hardcharger_cluster_node()\", $q$hardcharger_cluster_node()$q$, "
+      "prefix_hardcharger_cluster_node(), x.hardcharger_cluster_node() /* hardcharger_cluster_node() */ "
+      "-- hardcharger_cluster_node()\n";
+  const auto bound = hardcharger::BindInternalSql(connection_.get(),
+      "SELECT HARDCHARGER_CLUSTER_NODE(), filename COLLATE \"binary\" < '雪''hardcharger_cluster_node()', "
+      "hardcharger_cluster_node(), filename COLLATE \"binary\" >= '雪''hardcharger_cluster_node()'" + untouched);
+  ASSERT_TRUE(bound.parameters.is_object());
+  ASSERT_EQ(bound.parameters.as_object().size(), 1);
+  EXPECT_EQ(bound.parameters.as_object().at("hc_file_1").as_string(), "雪'hardcharger_cluster_node()");
+  EXPECT_EQ(bound.PinnedSql("it's-c"), "SELECT 'it''s-c', filename COLLATE \"binary\" < $hc_file_1, "
+                                      "'it''s-c', filename COLLATE \"binary\" >= $hc_file_1" + untouched);
+  const auto literal = hardcharger::BindInternalSql(connection_.get(), "SELECT 1" + untouched);
+  EXPECT_TRUE(literal.node_calls.empty());
+  EXPECT_EQ(literal.PinnedSql("node-b"), literal.sql);
+  const auto prior = hardcharger::BindInternalSql(connection_.get(), "SELECT $1, hardcharger_cluster_node()");
+  EXPECT_TRUE(prior.parameters.is_null());
+  EXPECT_EQ(prior.PinnedSql("node-b"), "SELECT $1, 'node-b'");
+}
+
 TEST_F(SqlText, InternalBindsRespectSqlBoundariesAndNestedSql) {
   const std::string nested = "SELECT * FROM read_parquet('a.parquet') WHERE filename IN ('a.parquet')";
   const auto bound = hardcharger::BindInternalSql(connection_.get(),
