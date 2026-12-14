@@ -462,6 +462,49 @@ TEST_F(Placement, ADistinctAggregateIsNotSplitButExchangedByItsGroups) {
   EXPECT_EQ(Wrong(sql, plan), "");
 }
 
+TEST_F(Placement, AlignedDistinctInputsKeepChainedExceptOnTheTasks) {
+  // Duplicates and nulls in either column, including an all-null row on both
+  // sides. Compare rows as well as counts so errors can't cancel each other.
+  const std::string columns = "SELECT DISTINCT repeat(s, 10), nullif(t, DATE '2024-01-01') AS n FROM fact WHERE ";
+  const std::string a = columns + "k < 30000";
+  const std::string b = columns + "k >= 30000 AND g < 3";
+  const std::string c = columns + "k >= 30000 AND g > 6 AND s IS NOT NULL";
+  const auto difference = "(" + a + ") EXCEPT (" + b + ") EXCEPT (" + c + ")";
+  const auto count = "SELECT count(*) FROM (" + difference + ")";
+  for (int tasks : {2, 3, 5}) {
+    auto plan = Plan(count, tasks, kHashed, kSplit);
+    EXPECT_EQ(Outputs(plan), "hash,hash,hash,gather,1:result");
+    EXPECT_EQ(Wrong(count, plan), "");
+    auto rows = Plan(difference, tasks, kHashed, kSplit);
+    EXPECT_EQ(Outputs(rows), "hash,hash,hash,gather,1:result");
+    EXPECT_EQ(Wrong(difference, rows), "");
+  }
+  for (const std::string rule : {"hash", "colocated", "local"}) {
+    auto plan = Plan(count, 3, kHashed, {"single-scan", rule});
+    EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
+    EXPECT_EQ(Wrong(count, plan), "");
+  }
+}
+
+TEST_F(Placement, ExceptRespectsCollationsAndBagSemantics) {
+  const std::string a = "SELECT DISTINCT repeat(s, 10), t FROM fact WHERE k < 20000";
+  const std::string b = "SELECT DISTINCT upper(repeat(s, 10)), t FROM fact WHERE k >= 20000 AND s <> 's1'";
+  const auto query = "SELECT count(*) FROM ((" + a + ") EXCEPT (" + b + "))";
+  auto binary = Plan(query, 3, kHashed, kSplit);
+  EXPECT_EQ(Outputs(binary), "hash,hash,gather,1:result");
+  EXPECT_EQ(Wrong(query, binary), "");
+  for (const auto& sql : {"SELECT count(*) FROM ((" + a + ") EXCEPT ALL (" + b + "))",
+                          "SELECT count(*) FROM ((" + a + ") EXCEPT (SELECT DISTINCT upper(repeat(s, 10)) COLLATE nocase, t FROM fact WHERE s <> 's1'))"}) {
+    auto plan = Plan(sql, 3, kHashed, kSplit);
+    EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
+    EXPECT_EQ(Wrong(sql, plan), "");
+  }
+  Must(connection_, "SET default_collation='nocase'");
+  auto plan = Plan(query, 3, kHashed, kSplit);
+  EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
+  EXPECT_EQ(Wrong(query, plan), "");
+}
+
 TEST_F(Placement, ASideEveryNodeCanReadIsReadWholeByEachTask) {
   const std::string sql = "SELECT f.k, f.v, name FROM fact f JOIN dim USING (d) WHERE f.g = 2 AND region = 1";
   auto plan = Plan(sql, 4, kHashed, kSplit);

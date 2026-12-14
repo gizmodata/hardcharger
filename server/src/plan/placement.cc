@@ -2,6 +2,7 @@
 
 #include <duckdb/common/type_visitor.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/main/settings.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/bound_expression_sql_exporter.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
@@ -141,6 +142,14 @@ bool HashesByValue(const dd::LogicalType& type) {
   return !dd::TypeVisitor::Contains(type, [](const dd::LogicalType& child) {
     return child.id() == dd::LogicalTypeId::MAP || child.id() == dd::LogicalTypeId::UNION || child.id() == dd::LogicalTypeId::VARIANT;
   });
+}
+
+// A binary set operation compares rows using null-safe equality. A collation
+// from either child could equate strings with different hashes. Keep nested
+// values on the existing route too, since fields may carry collations.
+bool BinarySetColumn(const dd::LogicalType& type) {
+  return !type.IsNested() && HashesByValue(type) &&
+         (type.id() != dd::LogicalTypeId::VARCHAR || dd::StringType::GetCollation(type).empty());
 }
 
 double EstimatedRows(const dd::LogicalOperator& op) {
@@ -463,9 +472,9 @@ class Placer {
     return moved / rates_.exchange_bytes_per_s;
   }
 
-  std::vector<Alt> Place(dd::LogicalOperator& op);
+  std::vector<Alt> Place(dd::LogicalOperator& op, bool align_distinct = false);
   std::vector<Alt> Scan(dd::LogicalGet& get);
-  std::vector<Alt> RowLocal(dd::LogicalOperator& op);
+  std::vector<Alt> RowLocal(dd::LogicalOperator& op, bool align_distinct);
   std::vector<Alt> Aggregate(dd::LogicalAggregate& aggregate);
   std::vector<Alt> Join(dd::LogicalOperator& op);
   // A join side's alternatives, as exchange inputs only where DuckDB misjudges its rows and an
@@ -473,10 +482,11 @@ class Placer {
   std::vector<Alt> AsInputs(dd::LogicalOperator& side_op, std::vector<Alt> alts, const std::vector<Alt>& others);
   std::vector<Alt> Limit(dd::LogicalOperator& op);
   std::vector<Alt> Window(dd::LogicalWindow& window);
-  std::vector<Alt> Distinct(dd::LogicalDistinct& distinct);
+  std::vector<Alt> Distinct(dd::LogicalDistinct& distinct, bool align_distinct);
+  std::vector<Alt> Except(dd::LogicalOperator& op);
   std::vector<Alt> Union(dd::LogicalOperator& op);
   std::vector<Alt> Values(dd::LogicalOperator& op);
-  std::vector<Alt> AllSingle(dd::LogicalOperator& op);
+  std::vector<Alt> AllSingle(dd::LogicalOperator& op, const std::vector<std::vector<Alt>>& inputs = {});
 
   // Enforcers: the alternative `alt` of `op` under another distribution, when it can be had.
   std::optional<Alt> ToSingle(const Alt& alt, dd::LogicalOperator& op);
@@ -810,7 +820,7 @@ std::optional<Alt> Placer::BestResult(const std::vector<Alt>& alts, dd::LogicalO
 // ---------------------------------------------------------------------------------------------
 // Operators
 
-std::vector<Alt> Placer::AllSingle(dd::LogicalOperator& op) {
+std::vector<Alt> Placer::AllSingle(dd::LogicalOperator& op, const std::vector<std::vector<Alt>>& inputs) {
   Alt out;
   // For a caller that insists on the tasks (PlacementOptions::across): when the cheapest
   // inputs leave all the work here, the same with the one input whose work on the tasks
@@ -821,7 +831,8 @@ std::vector<Alt> Placer::AllSingle(dd::LogicalOperator& op) {
   double swap_more = 0;
   for (size_t i = 0; i < op.children.size(); i++) {
     auto& child = *op.children[i];
-    const auto alts = Place(child);
+    const auto placed = inputs.empty() ? Place(child) : std::vector<Alt>{};
+    const auto& alts = inputs.empty() ? placed : inputs[i];
     auto single = BestSingle(alts, child);
     if (!single) throw NotPlaced("no placement for " + dd::LogicalOperatorToString(child.type));
     if (options_.across && !single->fragment.across) {
@@ -1012,10 +1023,10 @@ std::vector<Alt> Placer::Scan(dd::LogicalGet& get) {
 }
 
 // Filters and projections: each row on its own, wherever it is.
-std::vector<Alt> Placer::RowLocal(dd::LogicalOperator& op) {
+std::vector<Alt> Placer::RowLocal(dd::LogicalOperator& op, bool align_distinct) {
   std::vector<Alt> alts;
   const bool is_volatile = Volatile(op);
-  auto placed = Place(*op.children[0]);
+  auto placed = Place(*op.children[0], align_distinct);
   if (op.type == dd::LogicalOperatorType::LOGICAL_PROJECTION) {
     auto& projection = op.Cast<dd::LogicalProjection>();
     for (size_t i = 0; i < projection.expressions.size(); ++i) {
@@ -1774,12 +1785,26 @@ std::vector<Alt> Placer::Window(dd::LogicalWindow& window) {
   return alts;
 }
 
-std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct) {
+std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct, bool align_distinct) {
   auto& child = *distinct.children[0];
   const bool plain = distinct.distinct_type == dd::DistinctType::DISTINCT && !distinct.order_by;
+  // EXCEPT may need the DISTINCT rows on the same task as matching rows
+  // from its other side. Repartition before dropping duplicates. Each task
+  // then has every occurrence of a row, including any NULLs in that row.
+  const bool align = align_distinct && plain && On("local") &&
+      std::all_of(distinct.distinct_targets.begin(), distinct.distinct_targets.end(), [](const auto& target) {
+        return target->GetExpressionClass() == dd::ExpressionClass::BOUND_COLUMN_REF && BinarySetColumn(target->GetReturnType());
+      });
   std::vector<Alt> alts;
   for (const auto& alt : Place(child)) {
     if (alt.dist.Partitioned()) {
+      if (align) {
+        if (auto hashed = ToHash(alt, child, Pointers(distinct.distinct_targets), true)) {
+          hashed->cost += Work(hashed->dist, Rows(child), rates_.build_row);
+          Hold(*hashed, Spill(hashed->dist, Rows(distinct), RowBytes(distinct)));
+          Keep(alts, std::move(*hashed));
+        }
+      }
       if (On("local") && KeysWithin(alt.dist, Images(distinct.distinct_targets))) {
         Alt out = alt;
         out.cost += Work(out.dist, Rows(child), rates_.build_row);
@@ -1810,6 +1835,53 @@ std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct) {
     }
   }
   if (alts.empty()) throw NotPlaced("no placement for a DISTINCT");
+  return alts;
+}
+
+std::vector<Alt> Placer::Except(dd::LogicalOperator& op) {
+  if (op.Cast<dd::LogicalSetOperation>().setop_all || !On("colocated") || !On("hash") || !On("local") ||
+      options_.tasks < 2 || op.children.size() != 2 || op.types.empty()) return AllSingle(op);
+  if (!dd::Settings::Get<dd::DefaultCollationSetting>(context_).empty() ||
+      !std::all_of(op.types.begin(), op.types.end(), BinarySetColumn)) return AllSingle(op);
+  for (auto& child : op.children) {
+    if (child->types != op.types || !std::all_of(child->types.begin(), child->types.end(), BinarySetColumn)) return AllSingle(op);
+  }
+  // Plan each child once, even for a chain of EXCEPTs. Keep the asking
+  // node's alternatives alongside the fully partitioned one.
+  std::vector<std::vector<Alt>> inputs;
+  for (auto& child : op.children) inputs.push_back(Place(*child, true));
+  auto alts = AllSingle(op, inputs);
+  Alt out;
+  out.dist.kind = Kind::kHash;
+  const auto output = op.GetColumnBindings();
+  if (output.size() != op.types.size()) return alts;
+  for (size_t k = 0; k < output.size(); ++k) out.dist.keys.push_back({KeyColumn{output[k], op.types[k].ToString()}});
+  // Both sides must hash all output columns in the same order and type.
+  // An optimizer's compressed representation isn't enough to align them.
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto bindings = op.children[i]->GetColumnBindings();
+    if (bindings.size() != output.size()) return alts;
+    const Alt* best = nullptr;
+    for (const auto& alt : inputs[i]) {
+      if (alt.dist.kind != Kind::kHash || alt.dist.keys.size() != bindings.size() || alt.fragment.Pinned()) continue;
+      bool aligned = true;
+      for (size_t k = 0; k < bindings.size(); ++k) {
+        const auto* have = Find(alt.dist.keys[k], bindings[k]);
+        if (!have || !have->exact || have->hashed_as != out.dist.keys[k].front().hashed_as) {
+          aligned = false;
+          break;
+        }
+      }
+      if (aligned && (!best || alt.Total() < best->Total())) best = &alt;
+    }
+    if (!best) return alts;
+    out.cost += best->cost + Work(best->dist, Rows(*op.children[i]), rates_.build_row);
+    out.spill += best->spill;
+    out.latency = std::max(out.latency, best->latency);
+    out.dist.busiest = std::max(out.dist.busiest, best->dist.busiest);
+    Merge(out.fragment, best->fragment);
+  }
+  Keep(alts, std::move(out));
   return alts;
 }
 
@@ -1953,7 +2025,7 @@ double Placer::RowBytes(const dd::LogicalOperator& op) const {
   return std::max(bytes, 1.0);
 }
 
-std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
+std::vector<Alt> Placer::Place(dd::LogicalOperator& op, bool align_distinct) {
   switch (op.type) {
     case dd::LogicalOperatorType::LOGICAL_GET:
       return Scan(op.Cast<dd::LogicalGet>());
@@ -1982,7 +2054,7 @@ std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
       return Values(op);
     case dd::LogicalOperatorType::LOGICAL_PROJECTION:
     case dd::LogicalOperatorType::LOGICAL_FILTER:
-      return RowLocal(op);
+      return RowLocal(op, align_distinct);
     case dd::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
       return Aggregate(op.Cast<dd::LogicalAggregate>());
     case dd::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -1997,7 +2069,9 @@ std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
     case dd::LogicalOperatorType::LOGICAL_WINDOW:
       return Window(op.Cast<dd::LogicalWindow>());
     case dd::LogicalOperatorType::LOGICAL_DISTINCT:
-      return Distinct(op.Cast<dd::LogicalDistinct>());
+      return Distinct(op.Cast<dd::LogicalDistinct>(), align_distinct);
+    case dd::LogicalOperatorType::LOGICAL_EXCEPT:
+      return Except(op);
     case dd::LogicalOperatorType::LOGICAL_UNION:
       return Union(op);
     case dd::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
@@ -2007,7 +2081,7 @@ std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
       return alts;
     }
     default:
-      // Sorts, EXCEPT and INTERSECT, and whatever has no rule yet: on the asking node, over
+      // Sorts, INTERSECT, and whatever has no rule yet: on the asking node, over
       // whatever its inputs could do across the nodes.
       return AllSingle(op);
   }
