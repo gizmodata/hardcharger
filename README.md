@@ -915,6 +915,46 @@ print_queries: true
 init_sql_commands_file: /etc/hardcharger/init.sql
 ```
 
+### DuckDB startup settings
+
+Use `duckdb` to set built-in DuckDB options when the instance opens, before init SQL
+or any client session. On a small VM, leave CPU and memory for the operating system
+and the server's networking threads.
+
+```yaml
+memory_limit: 8GB
+duckdb:
+  threads: 4
+  preserve_insertion_order: false
+  temp_directory: /mnt/scratch/duckdb
+```
+
+The equivalent flags are `--memory-limit 8GB --duckdb threads=4 --duckdb preserve_insertion_order=false --duckdb temp_directory=/mnt/scratch/duckdb`.
+You can also set each entry in the environment, for example
+`HARDCHARGER_DUCKDB_THREADS=4`. Precedence applies per setting. A repeated flag
+uses the last value. Aliases such as `worker_threads` resolve to the same setting.
+Use either `memory_limit` or `duckdb.memory_limit` (including its alias `max_memory`).
+Configuring both is an error.
+
+An unknown setting, a value DuckDB rejects, or an attempt to override a server-managed
+setting stops startup. Use `read_only`, `storage_version`, `max_sql_nesting` and
+`capture_query_profile` for the corresponding server controls. The `duckdb` section
+cannot change extension trust, access controls, credentials or parser protections.
+For settings provided by an extension, load it and configure it in init SQL.
+
+The ready log records effective startup values. An unrestricted administrator can
+also read them after startup with
+`SELECT name, value FROM hardcharger_settings() WHERE name LIKE 'hardcharger.duckdb.%'`.
+These values include the effect of init SQL. For live values after a later `SET`,
+use `current_setting('threads')` or `duckdb_settings()`.
+
+With `--local-cluster N`, `threads` and `memory_limit` are machine totals. Each
+node gets an equal share rounded down, with at least one thread per node. Other
+settings apply on every node. For a cluster on separate machines, configure each
+server individually. The [Helm chart](helm/hardcharger/README.md) accepts
+`server.duckdb` per pod. In [Desktop](desktop/README.md) enter one `setting=value`
+per line in the `duckdb` server option.
+
 ### Startup banner and logging
 
 Started with a text log (the default), the server opens it with a banner: the wordmark,

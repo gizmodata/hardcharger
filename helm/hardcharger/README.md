@@ -62,6 +62,7 @@ only adds the Kubernetes resources around them.
 | `cluster.certificateDays` | `825` | how long the chart's node certificates last |
 | `server.initSql` | a comment | SQL every node runs at startup: attach the shared storage (a DuckLake, Parquet on object storage), create secrets, `USE` the lake |
 | `server.database` | `:memory:` | Each node's own database; the cluster's data lives in the lake |
+| `server.duckdb` | `{}` | DuckDB startup settings per pod, for example `{ threads: 4, preserve_insertion_order: false }`. Each entry becomes a `HARDCHARGER_DUCKDB_<SETTING>` variable. |
 | `server.extraEnv` | `{}` | More options as `HARDCHARGER_<NAME>` variables |
 | `auth.adminPassword`, `auth.secretKey` | generated, kept | Or `auth.existingSecret` with `HARDCHARGER_ADMIN_PASSWORD` and `HARDCHARGER_SECRET_KEY` |
 | `rbacStore.uri` | none | A PostgreSQL store: users, roles, grants, and the cluster's membership and object log (then no peer list is needed); or `rbacStore.existingSecret` with `HARDCHARGER_RBAC_STORE_URI` |

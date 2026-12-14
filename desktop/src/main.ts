@@ -7,7 +7,7 @@ import { connectionPanel, bindConnectionPanel } from "./connectionPanel";
 import { localAdminCard, localAdminDialog, bindLocalAdmin, forgetRevealedPassword, confirmingNewPassword, type LocalAdminStatus } from "./localAdmin";
 import { updateBadge, updateAbout, updateDialogs, bindUpdates, startUpdates } from "./updates";
 import { defaultNetwork, minPasswordCharacters, storedSecret, networkErrors, certificateCovers, lostAddress, normalHost, isGizmoDataCloudHost, type NetworkSettings, type NetworkInfo, type GeneratedCertificate, type WorkspaceTrust } from "./network";
-import { parseConfiguration, exportConfiguration, optionChoices, choiceValue, type ServerOption } from "./configuration";
+import { parseConfiguration, exportConfiguration, optionChoices, choiceValue, duckdbEntries, type ServerOption } from "./configuration";
 import "./style.css";
 import "./palette.css";
 
@@ -184,7 +184,10 @@ function readSettings(): Settings {
       if (!text.trim() || !Number.isSafeInteger(value)) throw new Error(`${option.name} must be an integer.`);
       options[option.name] = value;
     } else if (option.type === "boolean") options[option.name] = text === "true";
-    else if (option.type === "list") options[option.name] = text.split("\n").filter(v => v !== "");
+    else if (option.type === "list") {
+      const entries = text.split("\n").filter(v => v !== "");
+      options[option.name] = option.name === "duckdb" ? duckdbEntries(entries, option) : entries;
+    }
     else options[option.name] = text;
   }
   const previous = current?.settings.network ?? defaultNetwork;

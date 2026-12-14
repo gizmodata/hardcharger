@@ -156,6 +156,9 @@ chargewire_duckdb::DuckDBBackend::Options EngineOptions(const Config& config) {
   if (!config.memory_limit.empty()) {
     options.instance_options.emplace_back("memory_limit", config.memory_limit);
   }
+  for (const auto& [name, value] : config.duckdb) {
+    if (name != "memory_limit") options.instance_options.emplace_back(name, value);
+  }
   if (config.allow_unsigned_extensions) {
     options.instance_options.emplace_back("allow_unsigned_extensions", "true");
   }
@@ -1338,6 +1341,15 @@ Backend::Backend(Runtime& runtime, std::shared_ptr<authz::AccessControl> access)
   // After the init SQL, which attaches the catalogs the defaults name, and after the
   // instrumentation and log catalogs are known (neither can be the default).
   ResolveDefaultLocation();
+  // Read back the engine's effective startup values (including any init SQL and
+  // the node's memory reservation). Use a fresh connection like a new session.
+  if (!runtime.config.duckdb.empty()) {
+    chargewire_duckdb::Connection fresh;
+    chargewire_duckdb::Call([&](auto* err) { return duckdb_v2_connection_create(instance(), fresh.out(), err); });
+    for (const auto& [name, _] : runtime.config.duckdb) {
+      runtime.duckdb_startup[name] = chargewire_duckdb::QueryText(fresh.get(), "SELECT current_setting(" + SqlLiteral(name) + ")::VARCHAR");
+    }
+  }
   // Both after the init SQL, which may attach their catalogs.
   if (catalog_log_) {
     catalog_log_->Start();

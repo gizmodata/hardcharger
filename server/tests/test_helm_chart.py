@@ -42,6 +42,13 @@ def env_of(statefulset: dict) -> dict[str, str | dict]:
     return {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
 
 
+def test_duckdb_settings_are_passed_to_each_pod():
+    chart = render("server.duckdb.threads=4", "server.duckdb.preserve_insertion_order=false")
+    env = env_of(statefulset=chart["StatefulSet"][0])
+    assert env["HARDCHARGER_DUCKDB_THREADS"] == "4"
+    assert env["HARDCHARGER_DUCKDB_PRESERVE_INSERTION_ORDER"] == "false"
+
+
 def test_the_chart_is_versioned_as_the_server():
     """The chart is released with the server under the server's version, and its default image
     is that release's (a stale appVersion installed a server without distributed query)."""

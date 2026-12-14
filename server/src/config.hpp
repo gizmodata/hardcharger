@@ -299,6 +299,9 @@ struct Config {
   std::string metrics_bind_address = "0.0.0.0";
 
   std::string config_file;  // the YAML file the rest came from, if any
+  // Built-in DuckDB settings by canonical name. memory_limit also supplies the
+  // existing node budget, so it goes to the engine only once.
+  std::map<std::string, std::string> duckdb;
 };
 
 // What an option left at its automatic value resolves to. The runtime and

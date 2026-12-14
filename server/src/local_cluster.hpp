@@ -70,6 +70,7 @@ struct LocalClusterPlan {
   std::string executable;  // this program, which the workers run
   // Settings the workers take from this server (cluster_* tuning, as flags).
   std::vector<std::string> forwarded_flags;
+  std::vector<std::string> duckdb_environment;
   std::vector<std::string> option_variables;  // HARDCHARGER_<option> names the workers don't inherit
   std::string secret_key;  // the key every node shares (in the workers' environment)
   std::string store_uri;   // a PostgreSQL access-control store every node shares; empty: none

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -275,11 +276,19 @@ void PrepareLocalCluster(Loaded& loaded) {
   fs::remove(ca.key, ec);
 
   // An equal share of this machine for every node.
-  const int64_t cpus = std::max<int64_t>(1, static_cast<int64_t>(std::thread::hardware_concurrency()));
+  int64_t cpus = std::max<int64_t>(1, static_cast<int64_t>(std::thread::hardware_concurrency()));
+  if (auto it = c.duckdb.find("threads"); it != c.duckdb.end()) {
+    const auto& value = it->second;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), cpus);
+    if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || cpus < 1) {
+      throw std::invalid_argument("local_cluster requires a positive integer for duckdb.threads");
+    }
+  }
   plan->threads_per_node = std::max<int64_t>(1, cpus / plan->nodes);
+  c.duckdb["threads"] = std::to_string(plan->threads_per_node);
   const int64_t physical = PhysicalMemoryBytes();
   const std::optional<int64_t> total = MemoryLimitBytes(c.memory_limit.empty() ? "80%" : c.memory_limit, physical);
-  if (!total || *total <= 0) throw std::invalid_argument("local_cluster: can't read memory_limit '" + c.memory_limit + "'");
+  if (!total || *total <= 0) throw std::invalid_argument("local_cluster: can't read memory_limit");
   plan->memory_per_node_bytes = *total / plan->nodes;
   plan->forwarded_flags = LocalClusterForwardedFlags(c);
   plan->option_variables = LocalClusterOptionVariables();
@@ -289,7 +298,14 @@ void PrepareLocalCluster(Loaded& loaded) {
   plan->secret_key = c.secret_key;
   if (postgres_store) plan->store_uri = store;
   c.memory_limit = std::to_string(plan->memory_per_node_bytes) + "B";
-  std::string init = "SET GLOBAL threads = " + std::to_string(plan->threads_per_node) + ";\n";
+  if (c.duckdb.contains("memory_limit")) c.duckdb["memory_limit"] = c.memory_limit;
+  for (const auto& [name, value] : c.duckdb) {
+    if (name == "memory_limit") continue;  // already passed by --memory-limit
+    std::string variable = "HARDCHARGER_DUCKDB_" + name;
+    std::transform(variable.begin(), variable.end(), variable.begin(), [](unsigned char ch) { return std::toupper(ch); });
+    plan->duckdb_environment.push_back(variable + "=" + value);
+  }
+  std::string init;
   if (!c.init_sql_commands.empty()) init += c.init_sql_commands + ";\n";
   init += LocalClusterSampleAttachSql(directory);
   c.init_sql_commands = init;
@@ -380,7 +396,7 @@ bool KeepVariable(const std::string& entry, const std::vector<std::string>& drop
 #ifdef _WIN32
   std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return std::toupper(ch); });
 #endif
-  return std::find(dropped.begin(), dropped.end(), name) == dropped.end();
+  return !name.starts_with("HARDCHARGER_DUCKDB_") && std::find(dropped.begin(), dropped.end(), name) == dropped.end();
 }
 
 }  // namespace
@@ -445,9 +461,7 @@ void LocalCluster::Spawn(Process& process) {
   }
   std::string peer_list;
   for (const auto& peer : peers) peer_list += (peer_list.empty() ? "" : ",") + peer;
-  const std::string init = "SET GLOBAL threads = " + std::to_string(p.threads_per_node) + ";\n" +
-                           "SET GLOBAL temp_directory = " + SqlLiteral(Utf8Path(w.directory / "tmp")) + ";\n" +
-                           LocalClusterSampleAttachSql(p.directory);
+  const std::string init = LocalClusterSampleAttachSql(p.directory);
   std::vector<std::string> args = {
       p.executable, "--local-cluster=0", "--host=127.0.0.1", "--port=" + std::to_string(w.client_port),
       "--database=:memory:", "--web-ui=false", "--health-port=0", "--metrics-port=0", "--no-banner",
@@ -468,7 +482,12 @@ void LocalCluster::Spawn(Process& process) {
   }
 
   const std::vector<std::string>& dropped = p.option_variables;
-  std::vector<std::string> environment;
+  auto environment = p.duckdb_environment;
+  if (std::none_of(environment.begin(), environment.end(), [](const auto& entry) {
+        return entry.starts_with("HARDCHARGER_DUCKDB_TEMP_DIRECTORY=");
+      })) {
+    environment.push_back("HARDCHARGER_DUCKDB_TEMP_DIRECTORY=" + Utf8Path(w.directory / "tmp"));
+  }
   // Secrets in the environment, never on a command line: the key every node shares, and an
   // administrator password nobody needs (nodes sign in to each other with certificates).
   environment.push_back("HARDCHARGER_SECRET_KEY=" + p.secret_key);

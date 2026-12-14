@@ -971,6 +971,23 @@ std::shared_ptr<arrow::RecordBatch> SettingsTable(const Session& session) {
     opt(env_var, env);
     (void)description.Append(s.description);
   }
+  // These are the settings supplied at startup, after DuckDB has normalized
+  // them. A subsequent SET affects current_setting(), not this record.
+  if (session.full_admin()) {
+    for (const auto& [setting, effective] : session.runtime().duckdb_startup) {
+      (void)name.Append("hardcharger.duckdb." + setting);
+      (void)value.Append(effective);
+      (void)session_value.AppendNull();
+      (void)global_value.Append(effective);
+      (void)scope.Append("STARTUP");
+      (void)settable.Append(false);
+      (void)cli_flag.Append("--duckdb");
+      (void)input_type.Append("VARCHAR");
+      (void)default_value.AppendNull();
+      (void)env_var.Append("HARDCHARGER_DUCKDB_" + Upper(setting));
+      (void)description.Append("DuckDB " + setting + " at server startup.");
+    }
+  }
   std::vector<std::shared_ptr<arrow::Array>> columns(11);
   (void)name.Finish(&columns[0]);
   (void)value.Finish(&columns[1]);

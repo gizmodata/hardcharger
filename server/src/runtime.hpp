@@ -70,6 +70,7 @@ struct Runtime {
   }
 
   const Config& config;
+  std::map<std::string, std::string> duckdb_startup;  // effective settings after init SQL, before clients
   const std::string instance_id;  // a UUID, new for every process
 
   SessionRegistry sessions;

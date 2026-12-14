@@ -157,6 +157,10 @@ minimizes the dashboard, reopens the existing instance and verifies a clean shut
 - Settings groups, option names, defaults, and descriptions come from the bundled server's
   `--print-options-json`. Custom values are type-checked before saving; the server performs
   semantic validation at its next start. Settings can change while the server is stopped.
+- In the `duckdb` option enter one startup setting per line, for example `threads=4`
+  and `preserve_insertion_order=false`. YAML import accepts a `duckdb` mapping or
+  a list of assignments. Export uses the list form. The bundled server provides
+  the supported names and validates the values when it opens the database.
 - Standalone / Join changes `cluster_enabled`, preserving the saved cluster fields and
   credential-store key. Disabled cluster settings survive YAML import/export and app
   reloads; re-enabling validates membership/transport before joining on the next start.

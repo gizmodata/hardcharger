@@ -138,6 +138,25 @@ spec:
             - name: HARDCHARGER_CLUSTER_PEERS
               value: {{ include "hardcharger.peers" . | quote }}
             {{- end }}
+            {{- if not (kindIs "map" .Values.server.duckdb) }}
+            {{- fail "server.duckdb must be a mapping" }}
+            {{- end }}
+            {{- $duckvars := dict }}
+            {{- range $name, $value := .Values.server.duckdb }}
+            {{- if or (not (regexMatch "^[a-zA-Z_][a-zA-Z0-9_]*$" $name)) (kindIs "map" $value) (kindIs "slice" $value) (kindIs "invalid" $value) }}
+            {{- fail "server.duckdb requires setting names and scalar values" }}
+            {{- end }}
+            {{- $variable := printf "DUCKDB_%s" (upper $name) }}
+            {{- if hasKey $duckvars $variable }}
+            {{- fail (printf "duplicate DuckDB setting %s" $name) }}
+            {{- end }}
+            {{- $_ := set $duckvars $variable true }}
+            {{- if hasKey $.Values.server.extraEnv $variable }}
+            {{- fail (printf "set server.duckdb.%s or server.extraEnv.%s, not both" $name $variable) }}
+            {{- end }}
+            - name: HARDCHARGER_{{ $variable }}
+              value: {{ $value | quote }}
+            {{- end }}
             {{- range $name, $value := .Values.server.extraEnv }}
             - name: HARDCHARGER_{{ $name }}
               value: {{ $value | quote }}

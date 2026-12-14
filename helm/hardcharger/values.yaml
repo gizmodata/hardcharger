@@ -55,6 +55,8 @@ server:
   webUi: true
   logFormat: json
   enableInstrumentation: true
+  # DuckDB startup settings per pod. For example, { threads: 4, preserve_insertion_order: false }.
+  duckdb: {}
   # SQL every node runs at startup: attach the storage the nodes share (a DuckLake, Parquet
   # on object storage), create secrets, USE the lake.
   initSql: |

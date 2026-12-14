@@ -1283,6 +1283,9 @@ int main(int argc, char** argv) {
       ready.emplace_back("cluster_membership", cluster->mode());
       ready.emplace_back("exchange_endpoint", exchange_service->network().endpoint());
     }
+    for (const auto& [name, value] : runtime.duckdb_startup) {
+      ready.emplace_back("duckdb." + name, hc::RedactCredentials(value));
+    }
     hc::LogSuccess("Hardcharger is ready", ready);
     if (config.web_ui) {
       hc::LogFields ui = url_fields("/ui/");
@@ -1371,7 +1374,9 @@ int main(int argc, char** argv) {
     // error may quote a connection string (the store's, an ATTACH's) or a credential, so it
     // gets the redaction the store's and the engine's errors get (and so does the app that
     // embeds the server).
-    const std::string error = hc::RedactCredentials(e.what(), {config.rbac_store_uri});
+    std::vector<std::string> hidden = {config.rbac_store_uri};
+    for (const auto& [name, value] : config.duckdb) hidden.push_back(value);
+    const std::string error = hc::RedactCredentials(e.what(), hidden);
     hc::LogFatal(error);
     hc::embedding::Failed(error);
     return 1;

@@ -15,6 +15,12 @@ own changelog in `python/CHANGELOG.md`.
   Packaging tests open the SQL workspace and check zoom shortcuts in both windows.
   See the [Linux installation guide](docs/desktop-app.md#install-on-linux).
   [#82](https://github.com/gizmodata/hardcharger/issues/82)
+- The [`duckdb` configuration section](README.md#duckdb-startup-settings) applies
+  built-in DuckDB settings such as `threads` at startup. It also accepts
+  `HARDCHARGER_DUCKDB_<SETTING>` and repeated `--duckdb setting=value` flags.
+  Desktop and Helm expose the same settings. A local cluster divides the thread
+  and memory budgets among its nodes.
+  [#113](https://github.com/gizmodata/hardcharger/issues/113)
 - [`EXPLAIN DISTRIBUTED`](docs/distributed.md#reading-explain-distributed)
   shows files or row groups per node for each split scan and reports worker
   statement slots separately from recovery slots. Unrestricted administrators
