@@ -189,6 +189,7 @@ cd src-tauri
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 HARDCHARGER_DESKTOP_TEST_SERVER=/absolute/path/to/bin/hardcharger-server cargo test --locked
+cargo test --locked --release workspace_passwords::tests::only_the_workspace_on_its_origin_reaches_the_commands -- --exact
 ```
 
 The native lifecycle test uses a real server and CLI: port collisions, custom configuration,

@@ -190,6 +190,11 @@ mod tests {
     use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
     use tauri::webview::InvokeRequest;
 
+    #[tauri::command]
+    fn controller_only() -> Result<(), String> {
+        Err("Reached the controller.".into())
+    }
+
     /// The ACL, through Tauri's own runtime: nothing reaches the commands until the app grants
     /// them, then only the workspace window on its origin does, and the app's own commands
     /// stay out of the page's reach. Each call names an invalid id, so a command that runs
@@ -197,6 +202,7 @@ mod tests {
     #[test]
     fn only_the_workspace_on_its_origin_reaches_the_commands() {
         let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![controller_only])
             .plugin(init())
             .plugin(init_servers())
             .manage(WorkspaceOrigin::default())
@@ -210,14 +216,17 @@ mod tests {
         )
         .build()
         .unwrap();
-        let call = |url: &str, cmd: &str| {
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        let call = |target: &WebviewWindow<tauri::test::MockRuntime>, url: &str, cmd: &str| {
             let body = if cmd.starts_with("plugin:remote-servers|") {
                 serde_json::json!({"server": {"id": "../not-an-id", "host": "h", "port": 1, "prefix": ""}, "name": "N"})
             } else {
-                serde_json::json!({"id": "../not-an-id"})
+                serde_json::json!({"id": "../not-an-id", "password": ""})
             };
             get_ipc_response(
-                &window,
+                target,
                 InvokeRequest {
                     cmd: cmd.into(),
                     callback: CallbackFn(0),
@@ -229,37 +238,61 @@ mod tests {
                 },
             )
             .unwrap_err()
-            .to_string()
+            .as_str()
+            .unwrap()
+            .to_owned()
+        };
+        let denied = |target: &WebviewWindow<tauri::test::MockRuntime>, url: &str, cmd: &str| {
+            let error = call(target, url, cmd);
+            // Tauri deliberately omits the window, URL and permission details
+            // in release builds. Require an ACL denial in both profiles.
+            if cfg!(debug_assertions) {
+                let name = cmd.trim_start_matches("plugin:").replace('|', ".");
+                assert!(error.starts_with(&format!("{name} not allowed")), "{error}");
+            } else {
+                assert_eq!(error, format!("Command {cmd} not allowed by ACL"));
+            }
         };
         let page = format!("{origin}/ui/");
-        let ran = "Not a saved connection's id.";
-        let before = call(&page, "plugin:remote-passwords|delete");
-        assert!(!before.contains(ran));
-        assert!(call(&page, "plugin:remote-servers|remove").contains("not allowed"));
+        let local = main.url().unwrap();
+        let commands = [
+            "plugin:remote-passwords|get",
+            "plugin:remote-passwords|set",
+            "plugin:remote-passwords|delete",
+            "plugin:remote-servers|remove",
+            "plugin:remote-servers|rename",
+        ];
+        for cmd in commands {
+            denied(&window, &page, cmd);
+        }
         grant(app.handle(), origin).unwrap();
         grant(app.handle(), origin).unwrap(); // reopening on the same origin
-        for cmd in [
-            "remote-passwords|get",
-            "remote-passwords|delete",
-            "remote-servers|remove",
-            "remote-servers|rename",
-        ] {
-            assert!(call(&page, &format!("plugin:{cmd}")).contains(ran), "{cmd}");
+        for cmd in commands {
+            assert_eq!(
+                call(&window, &page, cmd),
+                "Not a saved connection's id.",
+                "{cmd}"
+            );
+            denied(&window, "http://127.0.0.1:6666/ui/", cmd);
+            denied(&main, &page, cmd);
+            denied(&window, local.as_str(), cmd);
         }
-        // Another origin in the same window, and an app command from the page: refused.
-        assert!(
-            call("http://127.0.0.1:6666/ui/", "plugin:remote-servers|rename")
-                .contains("not allowed on window")
+        assert_eq!(
+            call(&main, local.as_str(), "controller_only"),
+            "Reached the controller."
         );
-        let other = call(
-            "http://127.0.0.1:6666/ui/",
-            "plugin:remote-passwords|delete",
-        );
-        assert!(!other.contains(ran));
-        assert!(before.contains("not allowed"), "{before}");
-        assert!(other.contains("not allowed on window"), "{other}");
-        // Granted for the remote origin only: never as a local (bundled) page.
-        assert!(!other.contains("URL: local"), "{other}");
+        denied(&window, &page, "controller_only");
+
+        // Tauri remembers prior grants. Switching workspaces must still revoke
+        // access from the previous page at the command's own origin check.
+        grant(app.handle(), "http://127.0.0.1:6666").unwrap();
+        for cmd in commands {
+            assert_eq!(
+                call(&window, &page, cmd),
+                "Remembered passwords are for the SQL workspace only.",
+                "{cmd}"
+            );
+        }
     }
 
     #[test]

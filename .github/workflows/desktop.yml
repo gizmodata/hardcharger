@@ -182,6 +182,11 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
           cargo test --locked --target "$TARGET" -- --nocapture
+      - name: Check workspace command access with release ACL diagnostics
+        working-directory: desktop/src-tauri
+        run: |
+          cargo test --locked --release --target "$TARGET" \
+            workspace_passwords::tests::only_the_workspace_on_its_origin_reaches_the_commands -- --exact
       - name: Package Linux desktop and check both distributions
         if: runner.os == 'Linux'
         working-directory: desktop

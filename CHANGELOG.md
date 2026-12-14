@@ -97,6 +97,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- The desktop command access test now checks all five workspace commands in both
+  debug and release builds, including rejections from other windows and origins.
+  [#129](https://github.com/gizmodata/hardcharger/issues/129)
 - A Linux server with `--stop-on-stdin-close` can now exit on SIGTERM while
   its parent still holds the pipe open. On Fedora 43, closing the desktop
   app could previously hang after the server reported it had stopped.
