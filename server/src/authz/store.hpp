@@ -9,9 +9,8 @@
 // does not stop the same process from opening it a second time. Unit tests use an
 // in-memory store.
 //
-// Every mutation runs in one store transaction that first bumps a data version
-// row, which serializes writers across replicas; readers poll that version to
-// know when to reload.
+// Each mutation reads a data version and advances it as its final write in
+// the same transaction. Readers poll that version to know when to reload.
 //
 // Every store round trip is bounded (StoreOptions::timeout): a store that stops answering
 // (PostgreSQL paused, overloaded, or unreachable without a reset) fails the call with
@@ -156,11 +155,9 @@ class RbacStore {
   // The store format this server keeps the store in (meta.schema_version once it opened).
   static std::string FormatVersion();
 
-  // Run `fn` in one store transaction. The data version is bumped first (so
-  // concurrent writers on any replica serialize), `fn` receives a snapshot read
-  // inside the transaction and a handle to write with. Commits when `fn`
-  // returns OK; rolls back otherwise. A serialization conflict with another
-  // replica is retried.
+  // Run `fn` with a snapshot read in the transaction and a handle to write
+  // with. Commit only after `fn` succeeds and the original data version
+  // advances. A conflict with another replica retries the entire callback.
   arrow::Status Mutate(const std::function<arrow::Status(StoreTransaction&, const Snapshot&)>& fn);
 
   // A write that needs nothing read first (an object's owner record): as Mutate, without
@@ -245,8 +242,8 @@ class RbacStore {
                                                             const StoreChanges& changes);
   // Accessed only while holding a StoreTurn. An uncommitted snapshot never goes here.
   std::shared_ptr<const Snapshot> cached_;
-  // One store transaction: BEGIN, the data version bumped (and read into `version`, when
-  // given), `body`, COMMIT; a conflict with another replica is retried.
+  // Read the version, run the body, journal the changes and advance the
+  // version atomically. Return the committed version when requested.
   arrow::Status Transact(const std::function<arrow::Status(StoreTransaction&)>& body, int64_t* version);
   // Waits for the caller's turn at the store's connection. Turns are given in the order
   // callers asked (a mutex lets a caller barge ahead, so with many waiting one could wait

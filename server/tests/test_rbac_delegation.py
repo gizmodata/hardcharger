@@ -85,11 +85,20 @@ def test_revoke_cascades_through_what_was_granted_with_it(world):
     assert world.error(user="ann", sql="GRANT SELECT ON orders TO team WITH GRANT OPTION") == ""
     assert world.error(user="bob", sql="GRANT SELECT ON orders TO others") == ""
     assert world.can(user="cat", privilege="SELECT")
-    # RESTRICT refuses while others depend on it, and changes nothing.
+    # RESTRICT discovers the dependent grants after the tentative delete.
+    # Both the canonical rows and the store version must roll back.
+    def versions():
+        return world.admin.run(sql="SELECT rbac_store_data_version, rbac_loaded_data_version "
+                                   "FROM hardcharger_server_info()").to_pylist()[0]
+
+    before = versions()
     assert "other grants depend on this one" in world.error(user="admin",
                                                             sql="REVOKE SELECT ON orders FROM leads RESTRICT")
+    assert versions() == before
     assert world.can(user="cat", privilege="SELECT")
     expect_allowed(client=world.admin, sql="REVOKE SELECT ON orders FROM leads")
+    after = versions()
+    assert after["rbac_store_data_version"] == after["rbac_loaded_data_version"] == before["rbac_store_data_version"] + 1
     assert not world.can(user="ann", privilege="SELECT")
     assert not world.can(user="bob", privilege="SELECT"), "a grant made through a revoked option survived"
     assert not world.can(user="cat", privilege="SELECT"), "a second-hand grant survived"

@@ -1312,14 +1312,12 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
   // (no snapshot load under the store's lock), and what it commits stays committed (the next
   // start or ATTACH goes on from there). All of it within a time budget.
   //
-  // A chunk holds the store's version row, and with it every other server's writes, until it
-  // commits; so its size follows how long chunks take here (a loaded or slow host gets smaller
-  // ones), to hold the row about kChunkHold at most.
+  // Bound the work a chunk must repeat if another replica commits while
+  // it runs. A loaded or slow host gets smaller chunks.
   constexpr std::size_t kMaxNamesPerTransaction = 2000;
   constexpr std::size_t kMinNamesPerTransaction = 250;
   constexpr auto kChunkHold = std::chrono::milliseconds(250);
-  // Between chunks only (never on a statement's write): hands the store's version row to
-  // writers waiting on it (see the pause below).
+  // Give other writers time to finish between chunks.
   constexpr auto kChunkGap = std::chrono::milliseconds(50);
   std::size_t names_per_transaction = kMaxNamesPerTransaction;
   const auto chunks_began = std::chrono::steady_clock::now();
@@ -1408,11 +1406,8 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
       note_conflicts(chunk_conflicts, false);
       log_conflicts(chunk_conflicts);
     }
-    // A pause between chunks, so another server's write waiting on the store's version row
-    // gets its turn: its transaction began before this chunk committed, so PostgreSQL fails
-    // it ("could not serialize") the moment this one commits, and without a gap the next
-    // chunk takes the row again before its retry arrives, chunk after chunk, for the whole
-    // take-up (seconds for tens of thousands of names).
+    // A writer that lost to this chunk must retry from a fresh snapshot.
+    // Leave a gap so the next chunk is less likely to invalidate it again.
     if (next_todo < todo.size() || next_release < released.size()) {
       std::this_thread::sleep_for(kChunkGap);
     }

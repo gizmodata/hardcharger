@@ -90,6 +90,10 @@ own changelog in `python/CHANGELOG.md`.
 - Distributed DuckLake planning batches the catalog lookups for grouping
   and join columns and reuses identical file and delete listings within
   the same plan and snapshot. Each column still has its own distinct count.
+- Access-control updates take the shared version row only after writing the
+  changes and their journal entry. Other replicas can commit while a large
+  catalog is being registered. A writer that loses a race rechecks permissions
+  against the new version. [#125](https://github.com/gizmodata/hardcharger/issues/125)
 - Cancelling a distributed attempt also cancels the statements on its
   reserved worker sessions. Chargewire retries the interrupt if cancellation
   arrives before DuckDB starts executing. Worker capacity remains charged
