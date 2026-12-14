@@ -527,6 +527,9 @@ const std::vector<Option>& Options() {
        "run a statement across the cluster's nodes when the planner can (auto), never (off), or fail one it "
        "can't (force); SET hardcharger.distribution changes it per session",
        TEXT(cluster_distribution)},
+      {"cluster_distribution_admission_timeout", Kind::kInt,
+       "seconds a statement may wait for distributed capacity across nodes and retries (0: unlimited)",
+       NUMBER(cluster_distribution_admission_timeout)},
       {"cluster_spill_directory", Kind::kString,
        "parent directory for private distributed stage/exchange spill files (empty: server scratch); "
        "SET GLOBAL hardcharger.cluster_spill_directory changes it while no stages are retained",
@@ -635,6 +638,7 @@ const std::vector<std::pair<std::string, std::string>>& Groups() {
       {"block_sensitive_paths", "Guards"},
       {"cluster_id", "Cluster"},
       {"cluster_exchange_bloom_max_bytes", "Cluster"},
+      {"cluster_distribution_admission_timeout", "Cluster"},
       {"cluster_stage_memory_bytes", "Cluster"},
       {"log_level", "Operations"},
       {"enable_instrumentation", "Instrumentation"},
@@ -979,6 +983,8 @@ void ValidateCluster(Config& c) {
 
 void Validate(Loaded& loaded) {
   Config& c = loaded.config;
+  if (c.cluster_distribution_admission_timeout < 0 || c.cluster_distribution_admission_timeout > 2147483647)
+    throw std::invalid_argument("cluster_distribution_admission_timeout must be between 0 and 2147483647");
   if (c.admin_password.empty()) {
     throw std::invalid_argument("an administrator password is required: set HARDCHARGER_ADMIN_PASSWORD");
   }

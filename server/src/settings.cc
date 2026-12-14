@@ -47,6 +47,12 @@ int64_t ParseSetInt(const std::optional<std::string>& value, const std::string& 
   Invalid("Invalid value for " + name + ": '" + *value + "' is not a whole number");
 }
 
+int64_t AdmissionTimeout(const std::optional<std::string>& value) {
+  const auto seconds = ParseSetInt(value, "distribution_admission_timeout");
+  if (seconds > 2147483647) Invalid("distribution_admission_timeout exceeds 2147483647 seconds");
+  return seconds;
+}
+
 bool ParseSetBool(const std::optional<std::string>& value, const std::string& name) {
   if (!value) Invalid(name + " needs a value");
   const std::string v = Lower(*value);
@@ -266,20 +272,23 @@ std::vector<Setting> Build() {
                }});
   s.push_back(
       {.name = "distribution_admission_timeout",
-       .scope = SettingScope::kSession,
+       .scope = SettingScope::kSessionOrGlobal,
        .input_type = "INTEGER",
-       .default_value = "300",
+       .option = "cluster_distribution_admission_timeout",
+       .default_value = number(kDefaults.cluster_distribution_admission_timeout),
        .description = "Seconds a statement can wait for distributed capacity across all nodes and attempts (0: unlimited).",
        .get_session = [](const Session& x) -> O {
          auto v = x.settings().distribution_admission_timeout;
          return v ? O(std::to_string(*v)) : std::nullopt;
        },
+       .get_global = [](const Runtime& r) -> O { return std::to_string(r.distribution_admission_timeout.load()); },
        .set_session = [](Session& x, const O& v) {
          std::optional<int64_t> seconds;
-         if (v) seconds = ParseSetInt(v, "distribution_admission_timeout");
-         if (seconds && *seconds > 2147483647)
-           throw Error(ErrorCode::kSqlError, "distribution_admission_timeout exceeds 2147483647 seconds", "22023");
+         if (v) seconds = AdmissionTimeout(v);
          x.UpdateSettings([&](Session::Settings& s) { s.distribution_admission_timeout = seconds; });
+       },
+       .set_global = [](Runtime& r, const O& v) {
+         r.distribution_admission_timeout = v ? AdmissionTimeout(v) : r.config.cluster_distribution_admission_timeout;
        }});
   s.push_back(
       {.name = "race_delay_ms",
@@ -876,6 +885,7 @@ void CheckReadOnlySetting(const Session& session, const SettingCommand& command)
   if (!session.read_only_session()) return;
   const bool local = command.scope != SettingCommand::Scope::kGlobal;
   const bool allowed = command.name == "query_timeout" ||
+                       command.name == "distribution_admission_timeout" ||
                        command.name == "idle_in_transaction_session_timeout" ||
                        command.name == "session_tag" || command.name == "query_tag";
   if (!local || !allowed) {

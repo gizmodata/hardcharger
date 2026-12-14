@@ -3478,7 +3478,7 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   }
   std::shared_ptr<void> grants;
   AdmissionWait wait;
-  wait.limit = std::chrono::seconds(settings().distribution_admission_timeout.value_or(300));
+  wait.limit = std::chrono::seconds(settings().distribution_admission_timeout.value_or(runtime_.distribution_admission_timeout.load()));
   wait.elapsed = owner->admission_elapsed;
   wait.report = [&](const std::string& node, int slots, const AdmissionBlock& blocked) {
     {

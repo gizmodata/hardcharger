@@ -2467,8 +2467,9 @@ objects, access-control grants, and other sessions. Refusals use Chargewire `rea
 and SQLSTATE `25006`. Prepared statements are checked at execution, including those
 prepared before the connection became read-only. Hardcharger's monitoring tables remain
 available with their existing permissions. The session may change its own
-`hardcharger.query_timeout`, `hardcharger.idle_in_transaction_session_timeout`,
-`hardcharger.session_tag`, and `hardcharger.query_tag`; global settings, client-selected
+`hardcharger.query_timeout`, `hardcharger.distribution_admission_timeout`,
+`hardcharger.idle_in_transaction_session_timeout`, `hardcharger.session_tag`,
+and `hardcharger.query_tag`. Global settings, client-selected
 profiling changes, `KILL SESSION`, and administrative mutation functions are refused.
 Server-configured instrumentation continues to record reads.
 

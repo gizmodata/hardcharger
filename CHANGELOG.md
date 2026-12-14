@@ -11,9 +11,11 @@ own changelog in `python/CHANGELOG.md`.
 
 - Distributed statements waiting for worker slots, memory or an earlier request
   report the blocked node in query progress, SQL Monitor and the interactive
-  client. Set `hardcharger.distribution_admission_timeout` to limit the wait
-  in seconds. It defaults to 300 across all nodes and retries. Zero removes
-  that limit. [#135](https://github.com/gizmodata/hardcharger/issues/135)
+  client. Previously a statement could wait indefinitely for workers. The new
+  default is 300 seconds across all nodes and retries. Set
+  `cluster_distribution_admission_timeout` at startup or change
+  `hardcharger.distribution_admission_timeout` per session or globally.
+  Zero removes that limit. [#135](https://github.com/gizmodata/hardcharger/issues/135)
 
 - **Apache Ranger can decide data access (opt-in).** With `rbac_ranger_url` and
   `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies

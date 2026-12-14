@@ -26,6 +26,27 @@ def applied(session, sql):
         {"node_name": "node-a", "status": "applied"}, {"node_name": "node-b", "status": "applied"}]
 
 
+def test_admission_timeout_has_local_global_and_cluster_scopes(pair):
+    a, b = pair
+    left, right = a.running.admin(), b.running.admin()
+    name = "distribution_admission_timeout"
+    effective = f"SELECT value FROM hardcharger_settings() WHERE name='hardcharger.{name}'"
+    assert [value(session=s, name=name) for s in (left, right)] == ["300", "300"]
+    left.execute(sql=f"SET GLOBAL hardcharger.{name}=60")
+    assert [value(session=s, name=name) for s in (left, right)] == ["60", "300"]
+    left.execute(sql=f"SET hardcharger.{name}=0")
+    applied(session=right, sql=f"SET GLOBAL hardcharger.{name}=45 ON CLUSTER")
+    assert [s.scalar(sql=effective) for s in (left, right)] == ["0", "45"]
+    left.execute(sql=f"RESET hardcharger.{name}")
+    assert left.scalar(sql=effective) == "45"
+    for scope in ("SESSION", "GLOBAL"):
+        for invalid in ("-1", "2147483648"):
+            assert left.error(sql=f"SET {scope} hardcharger.{name}={invalid}")["sqlstate"] == "22023"
+            assert left.scalar(sql=effective) == "45"
+    applied(session=left, sql=f"RESET GLOBAL hardcharger.{name} ON CLUSTER")
+    assert [s.scalar(sql=effective) for s in (left, right)] == ["300", "300"]
+
+
 def test_hardcharger_global_is_local_unless_on_cluster_and_resets(pair):
     a, b = pair
     left, right = a.running.admin(), b.running.admin()
@@ -231,6 +252,11 @@ def test_read_only_session_stays_local_and_refuses_cluster_commands(pair):
         assert problem["code"] == "read_only", problem
         assert problem["sqlstate"] == "25006", problem
     reader.execute(sql="SET hardcharger.query_timeout = 10")
+    reader.execute(sql="SET hardcharger.distribution_admission_timeout = 23")
+    assert reader.scalar(sql="SELECT value FROM hardcharger_settings() "
+                             "WHERE name = 'hardcharger.distribution_admission_timeout'") == "23"
+    assert reader.error(sql="SET GLOBAL hardcharger.distribution_admission_timeout=0")["sqlstate"] == "25006"
+    reader.execute(sql="RESET hardcharger.distribution_admission_timeout")
     problem = reader.error(sql="SET hardcharger.query_timeout = 11; "
                                "SET GLOBAL hardcharger.query_timeout = 42 ON CLUSTER")
     assert problem["code"] == "read_only", problem

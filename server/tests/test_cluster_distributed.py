@@ -143,7 +143,8 @@ def test_distributed_wait_reports_capacity_fifo_and_timeout(launcher, pki, tmp_p
     first, second = a.running.admin(), a.running.admin()
     for client in (first, second):
         client.execute(sql="SET hardcharger.distribution = 'force'; SET hardcharger.race_delay_ms = -1")
-    first.execute(sql=f"SET hardcharger.distribution_admission_timeout = {int(3 * TIMEOUT_SCALE)}")
+    # The first client inherits the administrator's default. The second overrides it.
+    monitor.execute(sql=f"SET GLOBAL hardcharger.distribution_admission_timeout = {int(3 * TIMEOUT_SCALE)}")
     second.execute(sql="SET hardcharger.distribution_admission_timeout = 0")
 
     def submit(client):
@@ -188,7 +189,7 @@ def test_distributed_wait_reports_capacity_fifo_and_timeout(launcher, pki, tmp_p
         finally:
             assert http.post(url=f"{path}/release/{attempt}/0").status_code == 200
     # The timed out and cancelled statements must both leave the queue.
-    first.execute(sql="RESET hardcharger.distribution_admission_timeout")
+    monitor.execute(sql="RESET GLOBAL hardcharger.distribution_admission_timeout")
     table, doc = run_query(session=first, sql=sql)
     assert table.num_rows == 5 and "admission" not in doc["distribution"]
 

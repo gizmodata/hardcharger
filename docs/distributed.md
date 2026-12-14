@@ -405,8 +405,28 @@ per statement in this example. The budget is shared across nodes and retries.
 The default is 300 seconds and zero allows an unlimited wait. The local
 `hardcharger.max_queue_wait` limit is separate. An earlier statement deadline
 or client cancellation can end either wait. A distributed timeout identifies
-the blocking node and releases partial reservations. Use `RESET
-hardcharger.distribution_admission_timeout` to restore the default.
+the blocking node and releases partial reservations. In v2.15.0 this wait
+had no separate deadline.
+
+Set the startup default with `--cluster-distribution-admission-timeout`
+or the YAML option `cluster_distribution_admission_timeout`. Administrators
+can change the default for new statements on the connected node or on all
+current members. Each node restores its own startup value on global reset.
+
+```sql
+SET GLOBAL hardcharger.distribution_admission_timeout = 120 ON CLUSTER;
+RESET GLOBAL hardcharger.distribution_admission_timeout ON CLUSTER;
+```
+
+A session override takes precedence until
+`RESET hardcharger.distribution_admission_timeout`. Read-only sessions can
+change their own value. Read-only queries currently run locally.
+
+For eligible partial aggregates, the coordinator first tries to reserve
+capacity to replace lost workers locally. If that grant cannot fit, it can
+reserve just the required slots, even on an idle node. Losing a worker then
+requires retrying the statement. A streaming plan or a plan with no retries
+left must keep the recovery capacity it needs.
 
 ### Execution progress
 
@@ -497,7 +517,7 @@ variables. They take effect at startup.
 | --- | --- | --- | --- |
 | `hardcharger.distribution` | `cluster_distribution` | session or global | `auto`, `off` or `force`. |
 | `hardcharger.race_delay_ms` | `1000` | session | When the cluster joins a race (`0`: at once, `-1`: no race). |
-| `hardcharger.distribution_admission_timeout` | `300` | session | Seconds to [wait for workers](#waiting-for-workers) across a statement's attempts. Zero allows an unlimited wait. |
+| `hardcharger.distribution_admission_timeout` | `cluster_distribution_admission_timeout` | session or global | Seconds to [wait for workers](#waiting-for-workers) across a statement's attempts. Default 300. Zero allows an unlimited wait. |
 | `hardcharger.race_min_rows` | `1000000` | session | Fewer rows than this: one node, no race. |
 | `hardcharger.race_max_rows` | `2000000000` | session | More rows than this: across the nodes, no race (`0`: no bound). |
 | `hardcharger.stage_retries` | `2` | session | How often a `SELECT` that lost a node runs again without it (0 to 10). |
