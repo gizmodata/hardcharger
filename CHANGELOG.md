@@ -9,6 +9,8 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Added
 
+- The [local cluster diagnostic](bench/cluster-progress.md) records worker CPU,
+  memory, fragment progress and admission waits during paired queries.
 - Distributed statements waiting for worker slots, memory or an earlier request
   report the blocked node in query progress, SQL Monitor and the interactive
   client. Previously a statement could wait indefinitely for workers. The new
@@ -64,6 +66,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- A distributed GROUP BY can still aggregate on each worker when only some
+  grouping columns have statistics. A small known lower bound no longer
+  triggers a repartition of the input by itself.
 - Cancelling a distributed attempt also cancels the statements on its
   reserved worker sessions. Chargewire retries the interrupt if cancellation
   arrives before DuckDB starts executing. Worker capacity remains charged

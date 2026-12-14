@@ -1130,7 +1130,10 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
   const double fewest = floor == estimates_.group_floor.end() ? rates_.guessed_few_groups
                                                                : std::max(rates_.guessed_few_groups, floor->second);
   if (guessed && fewest < estimated) {
-    const bool placeholder = floor == estimates_.group_floor.end() &&
+    // A partial sketch that does not raise the few-group scenario tells us
+    // nothing more about the large one. Keep treating DuckDB's placeholder
+    // as such while the other columns are being sketched (TPC-H Q1).
+    const bool placeholder = fewest == rates_.guessed_few_groups &&
                              (estimated * 2 >= in || estimates_.placeholder_groups.count(&aggregate)) &&
                              in > 10 * rates_.guessed_few_groups * options_.tasks;
     if (placeholder) scenarios.clear();

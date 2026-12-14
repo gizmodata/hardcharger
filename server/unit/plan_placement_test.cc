@@ -1261,6 +1261,32 @@ TEST_F(Placement, UncountedGroupsOfALargeInputAreAggregatedWhereTheRowsAre) {
   EXPECT_EQ(Wrong(sql, plan), "");
 }
 
+// Background sketches arrive column by column. Learning a lower bound of three
+// groups should not turn a partial gather into a hash exchange of the input.
+TEST_F(Placement, PartialGroupStatisticsKeepAnUninformativeEstimateAPlaceholder) {
+  cost_ = Scaled(1);  // real rows, including the fallback number of groups
+  Must(connection_, "CREATE TABLE flags AS SELECT i AS k, 'f' || (i % 3) AS f, 's' || (i % 2) AS s, "
+                    "i % 25000 AS c, (i % 101)::DECIMAL(12, 2) AS v FROM range(400000) r(i)");
+  const std::map<std::string, TestTable> tables = {{"flags", {true, "k"}}};
+  // Expressions hide the table's built-in distinct counts, as for a file scan.
+  const std::string sql = "SELECT upper(f), upper(s), count(*), sum(v), avg(v) FROM flags GROUP BY 1, 2 ORDER BY 1, 2";
+  for (const std::string column : {"f", "s"}) {
+    sketches_.clear();
+    Sketch("flags", column, false);
+    const auto plan = Plan(sql, 3, tables);
+    EXPECT_NE(plan.Explain().find("columns with no distinct count"), std::string::npos) << plan.Explain();
+    EXPECT_EQ(What(plan).rfind("partial AGGREGATE -> gather", 0), 0u) << plan.Explain();
+    EXPECT_EQ(Wrong(sql, plan, true), "");
+  }
+  // A large known lower bound still rules out gathering every state.
+  const std::string many = "SELECT c, upper(s), count(*), sum(v) FROM flags GROUP BY c, upper(s)";
+  sketches_.clear();
+  Sketch("flags", "c");
+  const auto plan = Plan(many, 3, tables, kSplit);
+  EXPECT_NE(plan.Explain().find("columns with no distinct count"), std::string::npos) << plan.Explain();
+  EXPECT_NE(What(plan).rfind("partial AGGREGATE -> gather", 0), 0u) << plan.Explain();
+}
+
 // The same groups when a side read at plan time makes the join's input larger than DuckDB said
 // (heads' filter keeps 1,334 of 2,000; DuckDB guessed 400): the input grows with it, the groups'
 // guess does not (groups do not grow with their input), and the guess is still DuckDB's
