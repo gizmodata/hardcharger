@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <tuple>
 #include <map>
 #include <optional>
 #include <set>
@@ -502,24 +503,35 @@ struct Identity {
   double rows = 0;
 };
 
+struct LakeColumn {
+  std::string table_id, column_id;
+};
+
+struct FileListings {
+  std::map<std::string, std::string> parquet;
+  // Table names and column ids can change across snapshots. A single table
+  // can also have multiple scans with different sets of files.
+  using LakeTable = std::tuple<std::string, std::string, std::string, std::string>;  // lake, snapshot, schema, table
+  std::map<LakeTable, std::map<std::string, LakeColumn>> columns;
+  std::map<std::string, std::string> lake_files;  // exact listing SQL, including snapshot, table id and file paths
+};
+
 // A Parquet source's files as the caller sees them (read_blob and parquet_file_metadata, under
 // the caller's own file access: READ FILESYSTEM or their file grants): each file's identity is
 // its path, size and modification time, so a rewritten file is a new one.
-using FileListings = std::map<std::string, std::string>;
-
 std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerContext& context, const NdvRequest& request,
                                                               FileListings& listings, double* total_rows, std::string* why) {
   std::string paths;
   for (const auto& file : request.files) paths += (paths.empty() ? "" : ", ") + Literal(file.path);
   // All columns of the same file list need the same metadata. Keep the column
   // and hashing mode in each sketch's own identity below.
-  auto found = listings.find(paths);
-  if (found == listings.end()) {
+  auto found = listings.parquet.find(paths);
+  if (found == listings.parquet.end()) {
     auto result = chargewire_duckdb::QueryText(
         context.connection,
         "SELECT coalesce(string_agg(concat_ws(chr(1), b.filename, b.size::VARCHAR, epoch_us(b.last_modified)::VARCHAR, m.num_rows::VARCHAR), chr(2)), '') "
         "|| chr(3) || count(*) FROM read_blob([" + paths + "]) b JOIN parquet_file_metadata([" + paths + "]) m ON m.file_name = b.filename");
-    found = listings.emplace(std::move(paths), std::move(result)).first;
+    found = listings.parquet.emplace(std::move(paths), std::move(result)).first;
   }
   const auto& listing = found->second;
   const auto end = listing.rfind('\3');
@@ -565,8 +577,97 @@ std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerConte
   return identity;
 }
 
+// Resolve just the columns this plan asked for. Send the catalog one join
+// per table and pass, even if many columns need sketches. Use ordinals on
+// the way back so no column name has to survive a delimiter encoding.
+void ReadLakeColumns(const PlannerContext& context, const std::string& metadata, const NdvRequest& request,
+                     const std::vector<NdvRequest>& wanted, const std::string& visible,
+                     std::map<std::string, LakeColumn>& columns) {
+  std::vector<std::string> names;
+  std::string values;
+  for (const auto& other : wanted) {
+    if (other.lake != request.lake || other.schema != request.schema || other.table != request.table ||
+        !columns.try_emplace(other.column).second) continue;
+    values += (values.empty() ? "(" : ", (") + std::to_string(names.size()) + ", " + Literal(other.column) + ")";
+    names.push_back(other.column);
+  }
+  // Keep a single column a simple predicate on the catalog scan.
+  const std::string ordinal = names.size() == 1 ? "'0'" : "x.i::VARCHAR";
+  const std::string match = names.size() == 1 ? " AND lower(c.column_name) = lower(" + Literal(names.front()) + ")"
+      : " JOIN (VALUES " + values + ") x(i, col) ON lower(c.column_name) = lower(x.col)";
+  const auto rows = chargewire_duckdb::QueryText(
+      context.connection,
+      "SELECT coalesce(string_agg(DISTINCT " + ordinal + " || '|' || t.table_id::VARCHAR || '|' || c.column_id::VARCHAR, ','), '') FROM " +
+          metadata + ".ducklake_table t JOIN " + metadata + ".ducklake_schema s ON s.schema_id = t.schema_id JOIN " + metadata +
+          ".ducklake_column c ON c.table_id = t.table_id" + match + " WHERE lower(t.table_name) = lower(" + Literal(request.table) +
+          ") AND lower(s.schema_name) = lower(" + Literal(request.schema) + ") AND c.parent_column IS NULL AND " + visible);
+  if (rows.empty() || rows.find_first_not_of("0123456789|,") != std::string::npos) return;
+  std::set<size_t> seen;
+  for (const auto& row : Fields(rows, ',')) {
+    const auto fields = Fields(row, '|');
+    if (fields.size() != 3 || fields[0].empty()) continue;
+    const auto index = std::stoull(fields[0]);
+    if (index >= names.size()) continue;
+    // As before, an absent or ambiguous id means no estimate for that column.
+    columns.at(names[index]) = seen.insert(index).second ? LakeColumn{fields[1], fields[2]} : LakeColumn{};
+  }
+}
+
+std::optional<std::map<std::string, Identity>> LakeIdentities(const PlannerContext& context, const NdvRequest& request,
+                                                              const std::vector<NdvRequest>& wanted, const std::string& snapshot,
+                                                              FileListings& listings, double* total_rows, std::string* why) {
+  const std::string metadata = Ident("__ducklake_metadata_" + request.lake);
+  auto at = [&snapshot](const std::string& alias) {
+    return alias + ".begin_snapshot <= " + snapshot + " AND (" + alias + ".end_snapshot IS NULL OR " + alias + ".end_snapshot > " + snapshot + ")";
+  };
+  std::string paths;
+  for (const auto& file : request.files) paths += (paths.empty() ? "" : ", ") + Literal(file.path);
+  auto& columns = listings.columns[{request.lake, snapshot, request.schema, request.table}];
+  if (!columns.contains(request.column)) ReadLakeColumns(context, metadata, request, wanted, at("t") + " AND " + at("c"), columns);
+  const auto& column = columns.at(request.column);
+  if (column.table_id.empty() || column.column_id.empty()) {
+    *why = "the lake's catalog has no single column for it";
+    return std::nullopt;
+  }
+  // Per listed file: the delete file it is read with at the snapshot (part of its identity),
+  // and its rows less the deleted ones. One catalog row per file, or nothing.
+  std::string sql =
+      "SELECT coalesce(string_agg(concat_ws(chr(1), file, del, n::VARCHAR, matches::VARCHAR), chr(2)), '') || chr(3) || count(*) FROM ("
+      "SELECT l.file, coalesce(d.path, '-') AS del, coalesce(f.record_count, -1) - coalesce(d.delete_count, 0) AS n, "
+      "count(*) OVER (PARTITION BY l.file) AS matches FROM (SELECT unnest([" +
+          paths + "]) AS file) l LEFT JOIN " + metadata + ".ducklake_data_file f ON f.table_id IN (" + column.table_id +
+          ") AND parse_filename(f.path) = parse_filename(l.file) AND ends_with(l.file, f.path) LEFT JOIN " + metadata +
+          ".ducklake_delete_file d ON d.data_file_id = f.data_file_id AND " + at("d") + ")";
+  auto found = listings.lake_files.find(sql);
+  if (found == listings.lake_files.end()) {
+    auto result = chargewire_duckdb::QueryText(context.connection, sql);
+    found = listings.lake_files.emplace(std::move(sql), std::move(result)).first;
+  }
+  const auto& listing = found->second;
+  std::map<std::string, Identity> identity;
+  *total_rows = 0;
+  const auto end = listing.rfind('\3');
+  if (end == std::string::npos || listing.substr(end + 1) != std::to_string(request.files.size())) {
+    *why = "the lake's catalog does not list its files";
+    return std::nullopt;
+  }
+  for (const auto& entry : Fields(listing.substr(0, end), '\2')) {
+    const auto fields = Fields(entry, '\1');
+    if (fields.size() != 4 || fields[3] != "1" || fields[2].empty() || fields[2][0] == '-' || identity.count(fields[0])) {
+      *why = "a file of it is not in the lake's catalog once";
+      return std::nullopt;
+    }
+    const double rows = std::stod(fields[2]);
+    *total_rows += rows;
+    identity[fields[0]] = Identity{"ndv\n" + request.lake + "\n" + fields[0] + "\n" + fields[1] + "\n" + column.column_id + "\n" +
+                                      (request.whole ? "1" : "0"), rows};
+  }
+  return identity;
+}
+
 std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientContext& client, const NdvRequest& request,
-                                  const std::string& snapshot, const std::string& tag_suffix, FileListings& listings, std::string* why) {
+                                  const std::vector<NdvRequest>& wanted, const std::string& snapshot, const std::string& tag_suffix,
+                                  FileListings& listings, std::string* why) {
   std::map<std::string, Identity> identity;
   double total_rows = 0;
   if (request.lake.empty()) {
@@ -574,72 +675,10 @@ std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientConte
     if (!listed) return std::nullopt;
     identity = std::move(*listed);
   } else {
-  const std::string metadata = Ident("__ducklake_metadata_" + request.lake);
-  auto at = [&snapshot](const std::string& alias) {
-    return alias + ".begin_snapshot <= " + snapshot + " AND (" + alias + ".end_snapshot IS NULL OR " + alias + ".end_snapshot > " + snapshot + ")";
-  };
-  std::string paths;
-  for (const auto& file : request.files) paths += (paths.empty() ? "" : ", ") + Literal(file.path);
-  std::string ids, listing;
-  {
     authz::RbacSessionState::BypassScope own(client);
-    ids = chargewire_duckdb::QueryText(
-        context.connection,
-        "SELECT coalesce(string_agg(DISTINCT t.table_id::VARCHAR, ','), '') || '|' || coalesce(string_agg(DISTINCT c.column_id::VARCHAR, ','), '') FROM " +
-            metadata + ".ducklake_table t JOIN " + metadata + ".ducklake_schema s ON s.schema_id = t.schema_id JOIN " + metadata +
-            ".ducklake_column c ON c.table_id = t.table_id WHERE lower(t.table_name) = lower(" + Literal(request.table) +
-            ") AND lower(s.schema_name) = lower(" + Literal(request.schema) + ") AND lower(c.column_name) = lower(" + Literal(request.column) +
-            ") AND c.parent_column IS NULL AND " + at("t") + " AND " + at("c"));
-    const auto bar = ids.find('|');
-    if (bar == std::string::npos || bar == 0 || bar + 1 >= ids.size() || ids.find_first_not_of("0123456789|") != std::string::npos) {
-      *why = "the lake's catalog has no single column for it";
-      return std::nullopt;
-    }
-    const std::string tables = ids.substr(0, bar);
-    // Per listed file: the delete file it is read with at the snapshot (part of its identity),
-    // and its rows less the deleted ones. One catalog row per file, or nothing.
-    listing = chargewire_duckdb::QueryText(
-        context.connection,
-        "SELECT coalesce(string_agg(concat_ws(chr(1), file, del, n::VARCHAR, matches::VARCHAR), chr(2)), '') || chr(3) || count(*) FROM ("
-        "SELECT l.file, coalesce(d.path, '-') AS del, coalesce(f.record_count, -1) - coalesce(d.delete_count, 0) AS n, "
-        "count(*) OVER (PARTITION BY l.file) AS matches FROM (SELECT unnest([" +
-            paths + "]) AS file) l LEFT JOIN " + metadata + ".ducklake_data_file f ON f.table_id IN (" + tables +
-            ") AND parse_filename(f.path) = parse_filename(l.file) AND ends_with(l.file, f.path) LEFT JOIN " + metadata +
-            ".ducklake_delete_file d ON d.data_file_id = f.data_file_id AND " + at("d") + ")");
-  }
-  const std::string column_id = ids.substr(ids.find('|') + 1);
-  const auto end = listing.rfind('\3');
-  if (end == std::string::npos || listing.substr(end + 1) != std::to_string(request.files.size())) {
-    *why = "the lake's catalog does not list its files";
-    return std::nullopt;
-  }
-  {
-    const std::string body = listing.substr(0, end);
-    size_t from = 0;
-    while (from < body.size()) {
-      size_t next = body.find('\2', from);
-      if (next == std::string::npos) next = body.size();
-      std::vector<std::string> fields;
-      size_t f = from;
-      while (true) {
-        const size_t sep = body.find('\1', f);
-        if (sep == std::string::npos || sep > next) {
-          fields.push_back(body.substr(f, next - f));
-          break;
-        }
-        fields.push_back(body.substr(f, sep - f));
-        f = sep + 1;
-      }
-      from = next + 1;
-      if (fields.size() != 4 || fields[3] != "1" || fields[2].empty() || fields[2][0] == '-') {
-        *why = "a file of it is not in the lake's catalog once";
-        return std::nullopt;
-      }
-      const double rows = std::stod(fields[2]);
-      total_rows += rows;
-      identity[fields[0]] = Identity{"ndv\n" + request.lake + "\n" + fields[0] + "\n" + fields[1] + "\n" + column_id + "\n" + (request.whole ? "1" : "0"), rows};
-    }
-  }
+    auto listed = LakeIdentities(context, request, wanted, snapshot, listings, &total_rows, why);
+    if (!listed) return std::nullopt;
+    identity = std::move(*listed);
   }
   // The files sketched: all, or an even sample.
   std::vector<const plan::ScanFile*> chosen;
@@ -1748,13 +1787,13 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
     }
     // Sketches are asked for once the lakes are pinned (they are read at the pinned snapshot).
     bool sketched = false;
-    for (const auto& request : std::vector<NdvRequest>(ndv_wanted)) {
+    for (const auto& request : ndv_wanted) {
       auto snapshot = snapshots.find(LakeKey(request.lake));
       if ((!request.lake.empty() && snapshot == snapshots.end()) || ndv_answers.count(request.id)) continue;
       std::string why;
       try {
         ndv_answers[request.id] =
-            FetchNdv(context, client, request, request.lake.empty() ? "" : snapshot->second, tag_suffix, file_listings, &why);
+            FetchNdv(context, client, request, ndv_wanted, request.lake.empty() ? "" : snapshot->second, tag_suffix, file_listings, &why);
       } catch (const std::exception& e) {
         // A sketch that cannot be had leaves DuckDB's estimate in place; the statement goes on.
         ndv_answers[request.id] = std::nullopt;

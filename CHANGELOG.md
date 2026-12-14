@@ -74,6 +74,9 @@ own changelog in `python/CHANGELOG.md`.
 - Multi-node Helm installations route clients to pod 0 so sessions survive
   source IP changes behind a proxy. Reconnect after upgrading. The headless
   Service still includes all nodes. [#132](https://github.com/gizmodata/hardcharger/issues/132)
+- Distributed DuckLake planning batches the catalog lookups for grouping
+  and join columns and reuses identical file and delete listings within
+  the same plan and snapshot. Each column still has its own distinct count.
 - Cancelling a distributed attempt also cancels the statements on its
   reserved worker sessions. Chargewire retries the interrupt if cancellation
   arrives before DuckDB starts executing. Worker capacity remains charged

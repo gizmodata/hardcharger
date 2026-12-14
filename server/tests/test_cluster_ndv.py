@@ -328,6 +328,32 @@ def test_a_wide_side_is_bounded_by_the_columns_it_reads(module_launcher):
         cluster.stop()
 
 
+def test_ducklake_columns_share_catalog_reads_only_within_one_plan(tpch):
+    _, session = tpch
+    sql = """SELECT l_returnflag, l_linestatus, count(*) FROM lineitem
+             GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus"""
+    session.execute(sql="SET hardcharger.ndv_estimates=true; SET hardcharger.ndv_background=false")
+    try:
+        for count in (1, 2):
+            session.execute(sql="SET hardcharger.distribution='force'; CALL enable_logging('QueryLog')")
+            try:
+                placement = h.explain(session=session, sql=sql)["placement"]
+                assert "l_returnflag (3, exact)" in placement and "l_linestatus (2, exact)" in placement
+            finally:
+                session.execute(sql="CALL disable_logging(); SET hardcharger.distribution='off'")
+            # Even the warm plan has to recheck the table, columns and snapshot.
+            counts = session.rows(sql="""
+                SELECT count(*) FILTER (WHERE message ILIKE 'SELECT %ducklake_column c ON c.table_id%') AS columns_read,
+                       count(*) FILTER (WHERE message ILIKE 'SELECT %ducklake_delete_file d ON d.data_file_id%') AS files_read
+                FROM duckdb_logs WHERE type='QueryLog'
+            """)
+            assert counts == [{"columns_read": count, "files_read": count}]
+        assert h.check_query(session=session, sql=sql)["status"] == "pass"
+    finally:
+        session.execute(sql="RESET hardcharger.ndv_background; RESET hardcharger.ndv_estimates; "
+                            "SET hardcharger.distribution='auto'")
+
+
 def test_parquet_columns_share_metadata_but_keep_their_own_estimates(tpch, tmp_path):
     _, session = tpch
     sql = f"""SELECT region, status, count(*) FROM read_parquet('{tmp_path}/*.parquet')
