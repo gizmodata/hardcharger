@@ -1212,7 +1212,6 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
     std::vector<plan::ScanFile> files;
   };
   std::vector<RowGroupsRequest> row_groups_wanted;
-  std::map<std::string, std::string> row_notes;  // for EXPLAIN, by a text the stages of such a split have
   // For EXPLAIN: the Iceberg tables the statement reads that only the asking node reads.
   std::set<std::string> asked_node_tables;
   const int tasks = static_cast<int>(context.nodes.size());
@@ -1317,7 +1316,6 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
     iceberg_notes.clear();
     named_units.clear();
     row_groups_wanted.clear();
-    row_notes.clear();
     asked_node_tables.clear();
     ndv_wanted.clear();
     filtered_wanted.clear();
@@ -1562,13 +1560,15 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
         info.shared = true;
         auto listed = plan::BoundFiles(get);
         if (!listed) return info;
+        const auto scan_name = get.GetTable() ? lake + "." + get.GetTable()->ParentSchema().name.GetIdentifierName() + "." +
+                                                   get.GetTable()->name.GetIdentifierName()
+                                             : get.function.GetName().GetIdentifierName() + "(...)";
         int64_t total = 0;
         for (const auto& file : *listed) total += file.bytes;
         if (static_cast<int64_t>(listed->size()) > files) {
           files = static_cast<int64_t>(listed->size());
           bytes = total;
-          source = get.GetTable() ? lake + "." + get.GetTable()->ParentSchema().name.GetIdentifierName() + "." + get.GetTable()->name.GetIdentifierName()
-                                  : get.function.GetName().GetIdentifierName() + "(...)";
+          source = scan_name;
         }
         plan::FileBalance balance;
         info.split = plan::FileShares(*listed, tasks, &balance);
@@ -1625,19 +1625,21 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
             }
           } else if (found->second) {
             double heaviest = 0;
-            const auto cuts = plan::RowCuts(found->second->groups, tasks, &heaviest);
+            std::vector<size_t> touched;
+            const auto cuts = plan::RowCuts(found->second->groups, tasks, &heaviest, &touched);
             if (cuts && (!info.split || balance.idle > 0 || heaviest < 0.9 * balance.heaviest)) {
               info.split = plan::RowShares(*numbers, *cuts);
               std::string at;
               for (int64_t cut : *cuts) at += (at.empty() ? "" : ", ") + std::to_string(cut);
-              row_notes[dd::StringUtil::Replace(*numbers, "\"", "") + " < " + std::to_string(cuts->front()) + ")"] =
-                  (get.GetTable() ? lake + "." + get.GetTable()->ParentSchema().name.GetIdentifierName() + "." + get.GetTable()->name.GetIdentifierName()
-                                  : get.function.GetName().GetIdentifierName() + "(...)") + ": " + std::to_string(request.files.size()) +
+              info.split->share.counts = std::move(touched);
+              info.split->share.row_note =
+                  scan_name + ": " + std::to_string(request.files.size()) +
                   (request.files.size() == 1 ? " file" : " files") + " shared out by row numbers cut at " + at + " (footers read to plan it: " +
                   std::to_string(found->second->read) + ", kept from earlier plans: " + std::to_string(found->second->kept) + ")\n";
             }
           }
         }
+        if (info.split) info.split->share.source = scan_name;
         if (auto found = ranged.find(get.table_index.index); found != ranged.end() && info.split) {
           for (const auto& by : found->second) info.more.push_back(plan::RangeShares(plan::ScanColumn(get, by.key), by.key, by.cuts, by.family));
         }
@@ -1957,10 +1959,9 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
         double scan_rows;
         int64_t files, bytes;
         std::string source, range_notes;
-        std::map<std::string, std::string> row_notes;
         std::string ndv_notes;
         std::set<std::string> asked_node_tables;
-      } once_planned{stages, names, scan_rows, files, bytes, source, range_notes, row_notes, ndv_notes, asked_node_tables};
+      } once_planned{stages, names, scan_rows, files, bytes, source, range_notes, ndv_notes, asked_node_tables};
       std::vector<plan::CopiedCte> copied;
       double copies = 0;
       cte_copies = true;
@@ -1986,7 +1987,6 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
         bytes = once_planned.bytes;
         source = std::move(once_planned.source);
         range_notes = std::move(once_planned.range_notes);
-        row_notes = std::move(once_planned.row_notes);
         ndv_notes = std::move(once_planned.ndv_notes);
         asked_node_tables = std::move(once_planned.asked_node_tables);
       }
@@ -2045,13 +2045,19 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
   out.source_bytes = bytes;
   out.nodes = context.nodes;
   out.placement = stages.Explain();
-  for (const auto& [text, note] : row_notes) {
-    // Said of the splits the placement chosen uses.
-    if (std::any_of(stages.stages.begin(), stages.stages.end(), [&](const plan::Stage& stage) {
-          return std::any_of(stage.task_sql.begin(), stage.task_sql.end(), [&](const std::string& sql) { return sql.find(text) != std::string::npos; });
-        })) {
-      out.placement += note;
-      out.by_rows = true;
+  // A stage can read several scans with identical cuts, or choose key ranges over
+  // whole files. Report its actual boundaries rather than matching text in its SQL.
+  for (const auto& stage : stages.stages) {
+    for (const auto& share : stage.shares) {
+      const bool rows = !share.row_note.empty();
+      out.by_rows |= rows;
+      out.placement += share.row_note;
+      out.placement += "scan " + share.source + " (stage " + std::to_string(stage.id) + ")" +
+                       (rows ? " row groups: " : " files: ");
+      for (size_t i = 0; i < share.counts.size(); ++i) {
+        out.placement += (i ? ", " : "") + context.nodes.at(i) + "=" + std::to_string(share.counts[i]);
+      }
+      out.placement += "\n";
     }
   }
   for (const auto& table : asked_node_tables)

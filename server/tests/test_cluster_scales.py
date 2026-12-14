@@ -1,6 +1,7 @@
 """The race against one node, joins with runtime filters, grouping and ranking on keys of any
 type, outer joins across the nodes and row-range splits of big Parquet files."""
 
+import json
 import re
 import time
 import uuid
@@ -204,11 +205,19 @@ def test_one_big_file_is_split_by_row_groups(three, tmp_path):
     write_parquet(path=path, rows=3000000)
     sql = f"SELECT g, count(*) AS n, sum(i) AS s, min(i) AS lo, max(i) AS hi FROM read_parquet('{path}') GROUP BY g ORDER BY g"
     client.execute(sql=BY_ROWS)
-    plan = explain(client, sql)
+    plan = explain(client=client, sql=sql)
     assert plan["would_distribute"] == "true", plan
     assert "read_parquet(...): 1 file shared out by row numbers cut at " in plan["placement"], plan
+    # A single worker statement can use the node's engine pool. The coordinator's
+    # two extra reservations are for lost shares, not extra parallel scans.
+    capacity = json.loads(s=plan["worker_capacity"])
+    assert capacity == {
+        "n0": {"base_slots": 1, "replacement_slots": 2, "engine_threads": 2},
+        "n1": {"base_slots": 1, "replacement_slots": 0, "engine_threads": 2},
+        "n2": {"base_slots": 1, "replacement_slots": 0, "engine_threads": 2},
+    }
     # Every node reads a run of the file's row groups, and the answer is one node's.
-    document = same_as_one_node(client, sql, BY_ROWS)
+    document = same_as_one_node(client=client, sql=sql, settings=BY_ROWS)
     assert len({f["node"] for f in document["distribution"]["fragments"]}) == 3, document
     # A run, not the file: each node's reader skips the row groups of the other nodes' ranges.
     scanned = []
@@ -224,15 +233,36 @@ def test_one_big_file_is_split_by_row_groups(three, tmp_path):
     assert groups > 30 and all(of == groups for _, of in scanned), scanned
     assert all(groups / 4 < one < groups / 2 for one, _ in scanned), scanned
     assert sum(one for one, _ in scanned) <= groups + 3, scanned
+    # No secondary predicate here, so the ranges predict the actual groups read.
+    expected = ", ".join(f"n{i}={one}" for i, (one, _) in enumerate(iterable=scanned))
+    assert f"scan read_parquet(...) (stage 0) row groups: {expected}\n" in plan["placement"]
+    client.execute(sql="SET GLOBAL threads = 4")
+    changed = json.loads(s=explain(client=client, sql=sql)["worker_capacity"])
+    capacity["n0"]["engine_threads"] = 4
+    assert changed == capacity
     # Rows, not aggregates of them: each is read by exactly one node.
     rows = f"SELECT i, g FROM read_parquet('{path}') WHERE i % 1000 = 7 ORDER BY i"
-    assert same_as_one_node(client, rows, BY_ROWS).get("distribution")
+    assert same_as_one_node(client=client, sql=rows, settings=BY_ROWS).get("distribution")
     # A statement that asks the reader for the row numbers itself is shared out by them too.
     numbered = (f"SELECT g, count(*) AS n, sum(file_row_number) AS s, max(file_row_number) AS hi "
                 f"FROM read_parquet('{path}', file_row_number = true) GROUP BY g ORDER BY g")
     client.execute(sql=BY_ROWS)
-    assert "shared out by row numbers" in explain(client, numbered)["placement"]
-    assert same_as_one_node(client, numbered, BY_ROWS).get("distribution")
+    assert "shared out by row numbers" in explain(client=client, sql=numbered)["placement"]
+    assert same_as_one_node(client=client, sql=numbered, settings=BY_ROWS).get("distribution")
+
+
+def test_equal_row_cuts_are_reported_for_each_scan(three, tmp_path):
+    _, client = three
+    path = tmp_path / "same.parquet"
+    write_parquet(path=path, rows=600000)
+    client.execute(sql=BY_ROWS)
+    sql = (f"SELECT sum(i) FROM (SELECT i FROM read_parquet('{path}') UNION ALL "
+           f"SELECT i + 1 FROM read_parquet('{path}')) u")
+    plan = explain(client=client, sql=sql)
+    # Both scans use the same file and cuts. A map keyed by the first cut loses one.
+    assert plan["placement"].count("1 file shared out by row numbers cut at ") == 2
+    assert plan["placement"].count("row groups: n0=") == 2
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
 
 
 def test_a_files_footer_is_read_once_for_its_plans(three, tmp_path):
@@ -329,26 +359,28 @@ def test_files_that_row_numbers_cannot_share_out_are_read_whole(three, tmp_path)
     for path in (whole, own):
         sql = select.format(path)
         client.execute(sql=BY_ROWS)
-        plan = explain(client, sql)
+        plan = explain(client=client, sql=sql)
         assert plan["would_distribute"] == "false" and plan["reason"] == "nothing in it can be shared out over the nodes", plan
-        assert same_as_one_node(client, sql, one_node).get("distribution") is None
+        assert plan["worker_capacity"] is None
+        assert same_as_one_node(client=client, sql=sql, settings=one_node).get("distribution") is None
     # Six files alike over three nodes are shared out whole, two to a node: no footer is read to plan it.
     for f in range(6):
         write_parquet(path=tmp_path / f"even-{f}.parquet", rows=200000, columns=f"range + {f * 200000} AS i, range % 7 AS g")
     sql = select.format(tmp_path / "even-*.parquet")
     client.execute(sql=BY_ROWS)
-    plan = explain(client, sql)
+    plan = explain(client=client, sql=sql)
     assert plan["would_distribute"] == "true" and "row numbers" not in plan["placement"], plan
+    assert "scan read_parquet(...) (stage 0) files: n0=2, n1=2, n2=2\n" in plan["placement"]
     assert "filename" in plan["fragment_sql"] and "file_row_number" not in plan["fragment_sql"], plan
-    assert same_as_one_node(client, sql, BY_ROWS).get("distribution")
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
     # Three of them and one with twice their rows together, which would be most of one node's work: by row numbers.
     write_parquet(path=tmp_path / "most.parquet", rows=1200000, columns="range + 1200000 AS i, range % 7 AS g")
     listed = ", ".join(f"'{tmp_path / name}'" for name in ("even-0.parquet", "even-1.parquet", "even-2.parquet", "most.parquet"))
     sql = select.replace("'{}'", "[" + listed + "]")
     client.execute(sql=BY_ROWS)
-    plan = explain(client, sql)
+    plan = explain(client=client, sql=sql)
     assert "read_parquet(...): 4 files shared out by row numbers cut at " in plan["placement"], plan
-    assert same_as_one_node(client, sql, BY_ROWS).get("distribution")
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
     # A footer is a read at plan time: 16 files' are read (or two for each node), not 17's.
     for f in range(16):
         write_parquet(path=tmp_path / f"many-{f:02d}.parquet", rows=20000, columns=f"range + {2400000 + f * 20000} AS i, range % 7 AS g")
@@ -356,10 +388,10 @@ def test_files_that_row_numbers_cannot_share_out_are_read_whole(three, tmp_path)
     for count, by_rows in ((17, False), (16, True)):
         sql = select.replace("'{}'", "[" + ", ".join(f"'{tmp_path / name}'" for name in names[:count]) + "]")
         client.execute(sql=BY_ROWS)
-        plan = explain(client, sql)
+        plan = explain(client=client, sql=sql)
         assert plan["would_distribute"] == "true", plan
         assert (f"read_parquet(...): {count} files shared out by row numbers cut at " in plan["placement"]) == by_rows, (count, plan)
-        assert same_as_one_node(client, sql, BY_ROWS).get("distribution")
+        assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
 
 
 def test_default_race_avoids_a_large_residual_anti_join_build(launcher, tmp_path):

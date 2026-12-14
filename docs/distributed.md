@@ -268,6 +268,7 @@ statement. It returns `item` and `value` rows. The ones to read first:
 | `race` | Whether a race runs, or why not. |
 | `estimates` | `provisional` while key columns are still being sketched in the background: a later run may be planned differently. |
 | `nodes`, `files`, `source` | The nodes taking part and what is shared out over them. |
+| `worker_capacity` | Planned statement slots per node, with replacement slots separate. Unrestricted administrators also see each node's shared DuckDB thread count. |
 | `written_by` | For a write: whether the nodes write the rows or the coordinating node does. |
 | `fragment_sql`, `merge_sql`, `stage_N_sql` | The SQL every part runs. |
 
@@ -282,7 +283,23 @@ placement         stage 0: partial AGGREGATE, on every node -> gather, about 12 
 nodes             node-1, node-2
 ```
 
-The same statement in `auto` stays on one node and says why:
+For a whole-file split, each `scan` line in `placement` counts distinct files assigned
+to each node. For a row-number split, it counts the nonempty row groups intersecting
+each node's range. A group crossing a cut counts on both nodes. Other filters can
+reduce what the scan reads. These counts use the planner's existing metadata.
+
+For example, a three-node aggregate over one file might show
+`scan read_parquet(...) (stage 0) row groups: n0=98, n1=98, n2=97`.
+The coordinator's entry in the `worker_capacity` JSON might be
+`"n0":{"base_slots":1,"replacement_slots":2,"engine_threads":8}`.
+One worker statement can use the node's shared pool of eight DuckDB threads.
+The two additional slots allow local recovery if peers fail. A retryable aggregate
+may give them up at admission. The plan predicts slot demand before admission.
+It cannot predict CPU utilization or how many threads will be free at execution.
+Peer thread counts come from the latest membership report and may be stale or
+`null`. The entire `worker_capacity` value is `NULL` without an eligible cluster plan.
+
+The same sample query in `auto` stays on one node and says why:
 
 ```text
 would_distribute  false

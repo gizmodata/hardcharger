@@ -50,7 +50,9 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
 // rows, and no task much more than its share (twice; one and a half with two tasks).
 // Nothing when it fails (a file of one big row group), or when there are fewer rows than tasks.
 // `heaviest`: the part of all the rows the task that reads most reads (as FileBalance's).
-std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks, double* heaviest = nullptr);
+// `touched`: how many row groups each task's range intersects, when cuts are returned.
+std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks,
+                                            double* heaviest = nullptr, std::vector<size_t>* touched = nullptr);
 
 // Files' row groups' row counts as their footers gave them, kept by each file's identity (the
 // caller's text for it: the path with what tells a rewritten file from the one read), so that

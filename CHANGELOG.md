@@ -14,6 +14,11 @@ own changelog in `python/CHANGELOG.md`.
   without a system tray, and an optional system trust prompt for local TLS.
   See the [Linux installation guide](docs/desktop-app.md#install-on-linux).
   [#82](https://github.com/gizmodata/hardcharger/issues/82)
+- [`EXPLAIN DISTRIBUTED`](docs/distributed.md#reading-explain-distributed)
+  shows files or row groups per node for each split scan and reports worker
+  statement slots separately from recovery slots. Unrestricted administrators
+  also see each node's shared DuckDB thread count.
+  [#137](https://github.com/gizmodata/hardcharger/issues/137)
 - The [local cluster diagnostic](bench/cluster-progress.md) records worker CPU,
   memory, fragment progress and admission waits during paired queries.
 - Distributed statements waiting for worker slots, memory or an earlier request

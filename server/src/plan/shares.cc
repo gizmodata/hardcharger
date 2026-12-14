@@ -85,6 +85,7 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
     return out;
   };
   ScanSplit split;
+  for (const auto& share : shares) split.share.counts.push_back(share.size());
   std::vector<const ScanFile*> others;
   for (int task = 1; task < tasks; ++task) others.insert(others.end(), shares[task].begin(), shares[task].end());
   // Everything that is not another task's: this task's files, and rows of no listed file.
@@ -97,7 +98,8 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
   return split;
 }
 
-std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks, double* heaviest) {
+std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks,
+                                            double* heaviest, std::vector<size_t>* touched) {
   if (tasks < 2 || files.empty()) return std::nullopt;
   const size_t count = static_cast<size_t>(tasks);
   std::vector<int64_t> rows;    // each file's
@@ -152,14 +154,21 @@ std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_
     if (cut <= (cuts.empty() ? 0 : cuts.back()) || cut >= longest) return std::nullopt;
     cuts.push_back(cut);
   }
-  // What each task reads: every row group its range touches, whole.
+  // What each task reads: every row group its range touches, whole. Within each file
+  // both the groups and ranges are ordered. Advance past each range just once.
   std::vector<double> work(count, 0);
+  std::vector<size_t> groups_per_task(count, 0);
   for (const auto& groups : files) {
     int64_t at = 0;
+    size_t first = 0;
     for (int64_t group : groups) {
+      if (!group) continue;
       const int64_t end = at + group;
-      for (size_t i = 0; group > 0 && i < count; ++i) {
-        if ((i == cuts.size() || at < cuts[i]) && (i == 0 || end > cuts[i - 1])) work[i] += static_cast<double>(group);
+      while (first < cuts.size() && cuts[first] <= at) ++first;
+      for (size_t i = first; i < count; ++i) {
+        work[i] += static_cast<double>(group);
+        ++groups_per_task[i];
+        if (i == cuts.size() || end <= cuts[i]) break;
       }
       at = end;
     }
@@ -170,6 +179,7 @@ std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_
   const double most = *std::max_element(work.begin(), work.end());
   if (2 * read > 3 * static_cast<double>(total) || most > shares * share) return std::nullopt;
   if (heaviest) *heaviest = most / static_cast<double>(total);
+  if (touched) *touched = std::move(groups_per_task);
   return cuts;
 }
 

@@ -3454,6 +3454,14 @@ std::optional<chargewire::StatementOutcome> Session::RunPassThrough(const Distri
   return outcome;
 }
 
+static std::map<std::string, int> PlacedSlots(const DistributedPlan& plan, const std::string& self, bool replacements) {
+  auto parts = StagePartsPerNode(plan, self, replacements);
+  // Even a placement that sends all parts elsewhere has a local execution or result.
+  auto& local = parts[self];
+  local = std::max(1, local);
+  return parts;
+}
+
 void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, bool can_retry) {
   if (!runtime_.cluster) throw Error(ErrorCode::kInternalError, "placed statement requires a cluster");
   if (const auto* grant = principal_.claims.if_contains(kAdmissionClaim); grant && grant->is_object()) {
@@ -3461,10 +3469,9 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   }
   const auto owner = current_execution_.lock();
   if (!owner) throw Error(ErrorCode::kInternalError, "placed statement requires an active execution");
-  auto parts = StagePartsPerNode(plan, runtime_.cluster->options().node_name);
-  // Even a placement that sends all parts elsewhere has a local execution or result.
-  auto& local = parts[runtime_.cluster->options().node_name];
-  local = std::max(1, local);
+  const auto& self = runtime_.cluster->options().node_name;
+  auto parts = PlacedSlots(plan, self, true);
+  const auto local = parts.at(self);
   for (const auto& [node, count] : parts) {
     if (count > kMaxStagePartsPerNode) throw Error(ErrorCode::kExecutionError, "placed statement exceeds the part limit on node " + node);
   }
@@ -3473,8 +3480,7 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   // A final aggregate consumes the gather before returning any rows. A streaming
   // result may already have reached the client when a peer fails, so keep its slots.
   if (replace_missing && can_retry && plan.merges_partial_aggregate && !plan.replacement_slots.empty()) {
-    const auto& self = runtime_.cluster->options().node_name;
-    recovery.required_slots = std::max(1, StagePartsPerNode(plan, self, false)[self]);
+    recovery.required_slots = PlacedSlots(plan, self, false).at(self);
   }
   std::shared_ptr<void> grants;
   AdmissionWait wait;
@@ -5116,6 +5122,27 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
                 (ranges && files.size() <= 4 ? named : std::to_string(files.size()) + " file" + (files.size() == 1 ? "" : "s"));
     }
     row("shares", shares);
+  }
+  {
+    // A slot admits a statement on a node. Its DuckDB scheduler can run many threads
+    // on one statement and shares those threads with every other statement there.
+    json::object workers;
+    if (plan.eligible && runtime_.cluster) {
+      const auto& self = runtime_.cluster->options().node_name;
+      auto base = PlacedSlots(plan, self, false);
+      for (const auto& [node, total] : PlacedSlots(plan, self, true)) {
+        workers[node] = json::object{{"base_slots", base[node]}, {"replacement_slots", total - base[node]}};
+      }
+      // Per-node engine settings have the same visibility as hardcharger_cluster_members().
+      if (full_admin()) {
+        for (auto& worker : workers) worker.value().as_object()["engine_threads"] = nullptr;
+        for (const auto& member : runtime_.cluster->Members()) {
+          if (!member.threads || (member.source != "self" && !runtime_.cluster->Alive(member))) continue;
+          if (auto* worker = workers.if_contains(member.node_name)) worker->as_object()["engine_threads"] = *member.threads;
+        }
+      }
+    }
+    row("worker_capacity", workers.empty() ? "" : json::serialize(workers));
   }
   {
     const int64_t race = settings().race_delay_ms.value_or(1000);

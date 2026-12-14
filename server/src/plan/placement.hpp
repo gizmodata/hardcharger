@@ -61,6 +61,14 @@ struct Distribution {
   bool Partitioned() const { return kind == Kind::kArbitrary || kind == Kind::kHash || kind == Kind::kRange; }
 };
 
+// Work assigned to each task, before pruning. A row-number split counts the row groups
+// intersecting each range and describes the cuts. A whole-file split counts distinct files.
+struct ScanShare {
+  std::string source;
+  std::vector<size_t> counts;
+  std::string row_note;
+};
+
 // How a scan is shared out: one predicate per task, over ScanColumn() names; every row
 // satisfies exactly one.
 struct ScanSplit {
@@ -68,6 +76,7 @@ struct ScanSplit {
   std::string key;  // kRange: the table column the ranges are of
   int family = 0;
   std::vector<std::string> predicates;
+  ScanShare share;
 };
 
 struct ScanInfo {
@@ -98,6 +107,7 @@ struct Stage {
   Output output = Output::kResult;
   int key_columns = 0;  // kHash: the last columns (k0, k1, ...) are the hash keys, not passed on
   std::vector<int> inputs;
+  std::vector<ScanShare> shares;  // only the splits actually chosen for this stage
   std::string what;
   // With PlacementOptions::bind_exchange_stages, for a stage that feeds an exchange (kHash,
   // kBroadcast): its columns as its SQL binds (the rows' own, then a hash exchange's k0, k1,

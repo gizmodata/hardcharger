@@ -2091,6 +2091,9 @@ int Placer::Write(const PendingPtr& pending) {
   Stage stage;
   for (const auto& boundary : pending->fragment.boundaries) {
     if (boundary.stage) stage.inputs.push_back(Write(boundary.stage));
+    if (boundary.what == Boundary::What::kScan && !boundary.split.share.counts.empty()) {
+      stage.shares.push_back(boundary.split.share);
+    }
   }
   for (const auto& probe : pending->probes) stage.filters.push_back(Write(probe.filter));
   pending->id = stage.id = static_cast<int>(out_.stages.size());

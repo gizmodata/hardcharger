@@ -306,6 +306,18 @@ TEST(RowRanges, CutsFallWhereTheRowsOfAllTheFilesReachEachTasksShare) {
                                                         "\"file_row_number\" >= 2000"}));
 }
 
+TEST(RowRanges, CountOnlyNonemptyGroupsIntersectingEachTasksRange) {
+  // A cut at 200 is between groups in the first file and through a group
+  // of the second. Only that group contributes to both tasks.
+  std::vector<size_t> touched;
+  double heaviest = 0;
+  const auto cuts = RowCuts({{100, 100, 100, 100}, {50, 0, 100, 100, 100, 50}}, 2, &heaviest, &touched);
+  ASSERT_TRUE(cuts.has_value());
+  EXPECT_EQ(*cuts, (std::vector<int64_t>{200}));
+  EXPECT_EQ(touched, (std::vector<size_t>{5, 5}));
+  EXPECT_DOUBLE_EQ(heaviest, 450.0 / 800);
+}
+
 TEST(RowRanges, NoCutsWhereRowRangesWouldNotPay) {
   // One big row group: every task would read all of it.
   EXPECT_FALSE(RowCuts({{3000000}}, 3).has_value());
@@ -365,7 +377,9 @@ TEST(RowRanges, WholeFilesSayHowEvenTheirSharesAre) {
   EXPECT_DOUBLE_EQ(balance.heaviest, 0.5);
   EXPECT_EQ(balance.idle, 0);
   // Two files over four tasks: two tasks have nothing.
-  ASSERT_TRUE(FileShares({{a, 10}, {b, 10}}, 4, &balance).has_value());
+  const auto split = FileShares({{a, 10}, {a, 10}, {b, 10}}, 4, &balance);
+  ASSERT_TRUE(split.has_value());
+  EXPECT_EQ(split->share.counts, (std::vector<size_t>{1, 1, 0, 0}));
   EXPECT_EQ(balance.idle, 2);
   // One file with nearly everything.
   ASSERT_TRUE(FileShares({{a, 970}, {b, 10}, {c, 10}, {d, 10}}, 3, &balance).has_value());
