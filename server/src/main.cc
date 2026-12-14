@@ -12,6 +12,9 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <unistd.h>
 #endif
 
 #include <arrow/scalar.h>
@@ -529,8 +532,19 @@ int main(int argc, char** argv) {
     // (a ThreadSanitizer report in 2.7.0's gate).
     if (config.stop_on_stdin_close) {
       std::thread([&stop_signals] {
+#ifdef __linux__
+        // A blocking fgetc holds stdin's FILE lock. On glibc versions that
+        // acquire it during exit, SIGTERM then hangs while the parent keeps
+        // the pipe open. This thread is the pipe's sole reader.
+        char buffer[256];
+        ssize_t n;
+        do {
+          n = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+        } while (n > 0 || (n < 0 && errno == EINTR));
+#else
         while (std::fgetc(stdin) != EOF) {
         }
+#endif
         hc::Log(hc::LogLevel::kInfo, "standard input closed; stopping (stop_on_stdin_close)");
         stop_signals.Wake();
       }).detach();

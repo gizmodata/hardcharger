@@ -90,6 +90,12 @@ own changelog in `python/CHANGELOG.md`.
   arrives before DuckDB starts executing. Worker capacity remains charged
   until the session releases it. [#134](https://github.com/gizmodata/hardcharger/issues/134)
 
+### Fixed
+
+- A Linux server with `--stop-on-stdin-close` can now exit on SIGTERM while
+  its parent still holds the pipe open. On Fedora 43, closing the desktop
+  app could previously hang after the server reported it had stopped.
+
 ## [2.15.0] - 2026-12-11
 
 ### Added
