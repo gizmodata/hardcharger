@@ -7,21 +7,7 @@
 // month-day-nano interval as an Int32Array, binary as Uint8Array, lists as Vectors,
 // structs as StructRows, maps as MapRows, and dictionary values decoded.
 
-import {
-  DataType,
-  type Decimal,
-  type Dictionary,
-  type Field,
-  type FixedSizeList,
-  type Float,
-  type Int,
-  Precision,
-  type Schema,
-  type Time,
-  TimeUnit,
-  type Timestamp,
-  Type,
-} from "apache-arrow";
+import { DataType, type Field, Precision, type Schema, TimeUnit, Type } from "apache-arrow";
 
 import { geometryCrs, isGeometry, parseWkb, toWkt } from "./geometry";
 import { isVariant, variantValue } from "./variant";
@@ -250,29 +236,27 @@ export function textFor(source: DataType | Field): (value: unknown) => string | 
   if (!(source instanceof DataType) && isGeometry(source))
     return (v) => (isNull(v) ? null : v instanceof Uint8Array ? geometryText(v) : text(v));
   const type = source instanceof DataType ? source : typeOf(source);
+  if (DataType.isDictionary(type)) return textFor(type.dictionary as DataType);
+  if (DataType.isDecimal(type)) {
+    const scale = type.scale;
+    return (v) => (isNull(v) ? null : scaleDecimal(bigNumText(v), scale));
+  }
+  if (DataType.isTimestamp(type)) {
+    return (v) => {
+      if (isNull(v)) return null;
+      const { ms, sub } = splitEpoch(v as number | bigint, type.unit);
+      return wallClock(ms, sub, type.timezone);
+    };
+  }
+  if (DataType.isTime(type)) {
+    const unit = type.unit;
+    return (v) => (isNull(v) ? null : formatTime(v as number | bigint, unit));
+  }
   switch (type.typeId) {
     case Type.Null:
       return () => null;
-    case Type.Dictionary:
-      return textFor((type as Dictionary).dictionary as DataType);
-    case Type.Decimal: {
-      const scale = (type as Decimal).scale;
-      return (v) => (isNull(v) ? null : scaleDecimal(bigNumText(v), scale));
-    }
     case Type.Date:
       return (v) => (isNull(v) ? null : formatDate(Number(v)));
-    case Type.Timestamp: {
-      const t = type as Timestamp;
-      return (v) => {
-        if (isNull(v)) return null;
-        const { ms, sub } = splitEpoch(v as number | bigint, t.unit);
-        return wallClock(ms, sub, t.timezone);
-      };
-    }
-    case Type.Time: {
-      const unit = (type as Time).unit;
-      return (v) => (isNull(v) ? null : formatTime(v as number | bigint, unit));
-    }
     case Type.Interval:
       return (v) => {
         if (isNull(v)) return null;
@@ -350,9 +334,8 @@ export function jsonFor(source: DataType | Field): (value: unknown) => string {
     };
   }
   const type = source instanceof DataType ? source : typeOf(source);
+  if (DataType.isDictionary(type)) return jsonFor(type.dictionary as DataType);
   switch (type.typeId) {
-    case Type.Dictionary:
-      return jsonFor((type as Dictionary).dictionary as DataType);
     case Type.Int:
     case Type.Decimal: {
       const text = textFor(type);
@@ -419,18 +402,20 @@ export function typeLabel(field: Field): string {
 }
 
 export function arrowTypeLabel(type: DataType): string {
+  if (DataType.isInt(type)) {
+    const names: Record<number, string> = { 8: "TINYINT", 16: "SMALLINT", 32: "INTEGER", 64: "BIGINT" };
+    return `${type.isSigned ? "" : "U"}${names[type.bitWidth] ?? "INTEGER"}`;
+  }
+  if (DataType.isFloat(type)) return type.precision === Precision.DOUBLE ? "DOUBLE" : "FLOAT";
+  if (DataType.isDecimal(type)) {
+    return `DECIMAL(${type.precision},${type.scale})`;
+  }
+  if (DataType.isTimestamp(type)) return type.timezone ? "TIMESTAMP WITH TIME ZONE" : "TIMESTAMP";
+  if (DataType.isDictionary(type)) return arrowTypeLabel(type.dictionary as DataType);
+  if (DataType.isFixedSizeList(type)) {
+    return `${typeLabel(type.children[0]!)}[${type.listSize}]`;
+  }
   switch (type.typeId) {
-    case Type.Int: {
-      const t = type as Int;
-      const names: Record<number, string> = { 8: "TINYINT", 16: "SMALLINT", 32: "INTEGER", 64: "BIGINT" };
-      return `${t.isSigned ? "" : "U"}${names[t.bitWidth] ?? "INTEGER"}`;
-    }
-    case Type.Float:
-      return (type as Float).precision === Precision.DOUBLE ? "DOUBLE" : "FLOAT";
-    case Type.Decimal: {
-      const t = type as Decimal;
-      return `DECIMAL(${t.precision},${t.scale})`;
-    }
     case Type.Utf8:
     case Type.LargeUtf8:
       return "VARCHAR";
@@ -440,23 +425,15 @@ export function arrowTypeLabel(type: DataType): string {
       return "DATE";
     case Type.Time:
       return "TIME";
-    case Type.Timestamp:
-      return (type as Timestamp).timezone ? "TIMESTAMP WITH TIME ZONE" : "TIMESTAMP";
     case Type.Interval:
       return "INTERVAL";
     case Type.Binary:
     case Type.LargeBinary:
     case Type.FixedSizeBinary:
       return "BLOB";
-    case Type.Dictionary:
-      return arrowTypeLabel((type as Dictionary).dictionary as DataType);
     case Type.List:
     case Type.LargeList:
       return `${typeLabel((type as DataType<Type.List>).children[0]!)}[]`;
-    case Type.FixedSizeList: {
-      const t = type as FixedSizeList;
-      return `${typeLabel(t.children[0]!)}[${t.listSize}]`;
-    }
     case Type.Struct:
       return `STRUCT(${(type as DataType<Type.Struct>).children.map((f) => `${f.name} ${typeLabel(f)}`).join(", ")})`;
     case Type.Map:

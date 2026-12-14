@@ -1,8 +1,10 @@
 #include "authz/model.hpp"
 
 #include "authz/password.hpp"
+#include "authz/ranger/evaluator.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <deque>
 #include <string_view>
 
@@ -196,6 +198,12 @@ std::shared_ptr<const Snapshot> Snapshot::WithOwner(int64_t version, const Objec
 std::shared_ptr<Snapshot> Snapshot::WithVersion(int64_t version) const {
   auto next = std::make_shared<Snapshot>(*this);
   next->version_ = version;
+  return next;
+}
+
+std::shared_ptr<const Snapshot> Snapshot::WithRanger(std::shared_ptr<const RangerMode> mode) const {
+  auto next = std::make_shared<Snapshot>(*this);
+  next->ranger_ = std::move(mode);
   return next;
 }
 
@@ -762,6 +770,100 @@ bool Snapshot::HoldsOnCatalog(const Principal& principal, Privilege privilege, c
   return Check(principal, request).allowed;
 }
 
+namespace {
+
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// Who the principal is in Ranger's terms: a store user by its name, its identity provider's
+// groups and Ranger's own groups for it; a role principal (a view its role owns) as that role.
+ranger::Subject RangerSubjectOf(const Snapshot& snap, const RangerMode& mode, const Principal& principal) {
+  std::set<std::string> native;
+  if (mode.native_roles_as_ranger_roles || principal.is_role()) {
+    for (const auto& id : snap.RolesOf(principal)) {
+      if (const RoleRecord* role = snap.FindRoleById(id)) native.insert(role->name);
+    }
+  }
+  if (principal.is_role()) return mode.evaluator->SubjectFor("", {}, native);
+  return mode.evaluator->SubjectFor(principal.user_name, principal.idp_groups, native);
+}
+
+// The user owning what `mapped` is checked on, for {OWNER}: the table's owner, else the
+// schema's. "" when no user owns it (a role, the system, nothing recorded).
+std::string RangerOwnerOf(const Snapshot& snap, const ObjectPath& object, const ranger::MappedRequest& mapped) {
+  ObjectPath path = object;
+  bool table = false;
+  for (const auto& [name, value] : mapped.resource.parts) table = table || name == "table";
+  if (!table) path.object_name.clear();
+  const OwnerRecord* owner = snap.FindOwner(path);
+  if (owner == nullptr || owner->owner_kind != OwnerKind::kUser) return "";
+  // A shared store can record the owner of another server's object of the same name.
+  if (snap.ConflictHere(owner->type, owner->object)) return "";
+  const UserRecord* user = snap.FindUserById(owner->owner_id);
+  return user ? user->name : "";
+}
+
+std::string RangerFingerprint(const Snapshot& snap, const Principal& principal) {
+  const RangerMode& mode = *snap.ranger();
+  return mode.evaluator->Fingerprint(RangerSubjectOf(snap, mode, principal));
+}
+
+}  // namespace
+
+Snapshot::RangerIdentity Snapshot::RangerIdentityOf(const Principal& principal) const {
+  if (!ranger_) return {};
+  auto subject = RangerSubjectOf(*this, *ranger_, principal);
+  return {std::move(subject.user), std::move(subject.groups), std::move(subject.roles)};
+}
+
+AccessDecision Snapshot::RangerCheck(const Principal& principal, const AccessRequest& request) const {
+  const ranger::MappedRequest mapped = ranger::MapRequest(request.object, request.type, request.privilege);
+  const ranger::Subject subject = RangerSubjectOf(*this, *ranger_, principal);
+  const std::string owner = RangerOwnerOf(*this, request.object, mapped);
+  const int64_t now = NowMs();
+  const ranger::Evaluator& evaluator = *ranger_->evaluator;
+  const bool on_table = !mapped.resource.parts.empty() && mapped.resource.parts.back().first == "table";
+
+  // SELECT of named columns: each column is a request of its own, as in Ranger's Hive plugin.
+  if (request.privilege == Privilege::kSelect && on_table && !request.columns.empty()) {
+    std::vector<std::string> missing;
+    ranger::Decision first_allow, first_deny;
+    for (const auto& column : request.columns) {
+      ranger::Resource resource = mapped.resource;
+      resource.parts.emplace_back("column", column);
+      const ranger::Decision decision = evaluator.Access(resource, mapped.access_type, subject, owner, now);
+      if (decision.allowed) {
+        if (first_allow.policy_id < 0) first_allow = decision;
+      } else {
+        missing.push_back(column);
+        if (first_deny.reason.empty()) first_deny = decision;
+      }
+    }
+    if (missing.empty()) {
+      return {true, first_allow.reason, "ranger", first_allow.policy_id, first_allow.policy_version};
+    }
+    std::string list;
+    for (size_t i = 0; i < missing.size(); ++i) list += (i ? ", " : "") + missing[i];
+    return {false, "no SELECT on column(s) " + list + ": " + first_deny.reason, "", first_deny.policy_id,
+            first_deny.policy_version};
+  }
+  const ranger::Decision decision = evaluator.Access(mapped.resource, mapped.access_type, subject, owner, now);
+  return {decision.allowed, decision.reason, decision.allowed ? "ranger" : "", decision.policy_id,
+          decision.policy_version};
+}
+
+bool Snapshot::RangerListed(const Principal& principal, const AccessRequest& request) const {
+  if (RolesOf(principal).empty()) return false;  // an unknown or disabled user, an unknown role
+  ranger::MappedRequest mapped = ranger::MapRequest(request.object, request.type, request.privilege);
+  for (const auto& column : request.columns) mapped.resource.parts.emplace_back("column", column);
+  const ranger::Subject subject = RangerSubjectOf(*this, *ranger_, principal);
+  return ranger_->evaluator
+      ->Access(mapped.resource, ranger::kAnyAccess, subject, RangerOwnerOf(*this, request.object, mapped), NowMs())
+      .allowed;
+}
+
 AccessDecision Snapshot::Check(const Principal& principal, const AccessRequest& request) const {
   if (principal.superuser) return {true, "superuser", "superuser"};
   // The server's system catalog holds only read-only views, which read with the
@@ -800,6 +902,8 @@ AccessDecision Snapshot::Check(const Principal& principal, const AccessRequest& 
   if (roles.empty()) {
     return {false, principal.is_role() ? "unknown role" : "unknown or disabled user", ""};
   }
+  // Ranger mode: its policies decide, in place of owners and grants.
+  if (ranger_) return RangerCheck(principal, request);
 
   // The owner holds every privilege on the object (for a schema: on the schema
   // itself, which covers DROP SCHEMA).
@@ -898,6 +1002,9 @@ bool Snapshot::ObjectListed(const Principal& principal, const ObjectPath& object
   if (principal.superuser) return true;
   if (!CatalogVisible(principal, object.catalog)) return false;
   if (EngineCatalog(object.catalog)) return true;
+  if (ranger_ && !principal.catalog_rules && !principal.scope) {
+    return RangerListed(principal, AccessRequest{object, ObjectType::kTable, Privilege::kSelect, {}});
+  }
   // SELECT with no columns named: any column grant is enough, as for count(*).
   for (const Privilege privilege : TableLevelPrivileges()) {
     if (Check(principal, AccessRequest{object, ObjectType::kTable, privilege, {}}).allowed) return true;
@@ -911,7 +1018,23 @@ std::optional<std::vector<PathArgument>> Snapshot::TableFunctionPathArguments(co
   if (principal.catalog_rules || principal.scope) return std::nullopt;
   bool granted = false;
   std::vector<PathArgument> arguments;
-  for (const auto& role_id : RolesOf(principal)) {
+  // Ranger mode: Ranger decides who may call it; the path arguments it reads files through are
+  // the ones GRANT EXECUTE ON TABLE FUNCTION declared here (to any role), so they still go
+  // through the storage privileges.
+  std::set<std::string> roles;
+  if (ranger_) {
+    if (RolesOf(principal).empty()) return std::nullopt;
+    ObjectPath function;
+    function.object_name = name;
+    if (!RangerCheck(principal, AccessRequest{function, ObjectType::kTableFunction, Privilege::kExecute, {}}).allowed) {
+      return std::nullopt;
+    }
+    granted = true;
+    for (const auto& [role_id, unused] : records_->grants_by_role) roles.insert(role_id);
+  } else {
+    roles = RolesOf(principal);
+  }
+  for (const auto& role_id : roles) {
     auto it = records_->grants_by_role.find(role_id);
     if (it == records_->grants_by_role.end()) continue;
     for (const ObjectGrantRecord* grant : it->second) {
@@ -948,6 +1071,9 @@ bool Snapshot::ColumnListed(const Principal& principal, const ObjectPath& table,
   if (principal.superuser) return true;
   if (!CatalogVisible(principal, table.catalog)) return false;
   if (EngineCatalog(table.catalog)) return true;
+  if (ranger_ && !principal.catalog_rules && !principal.scope) {
+    return RangerListed(principal, AccessRequest{table, ObjectType::kTable, Privilege::kSelect, {column}});
+  }
   for (const Privilege privilege : TableLevelPrivileges()) {
     std::vector<std::string> columns;
     if (privilege == Privilege::kSelect) columns.push_back(column);
@@ -965,6 +1091,12 @@ bool Snapshot::SchemaListed(const Principal& principal, const ObjectPath& schema
     bool reachable = false;
     for (const auto& c : principal.scope->catalogs) reachable = reachable || IdentifiersEqual(c, schema.catalog);
     if (!reachable) return false;
+  }
+  if (ranger_) {
+    // A scoped token's catalogs narrowed it above; Ranger's policies decide the rest.
+    ObjectPath path = schema;
+    path.object_name.clear();
+    return RangerListed(principal, AccessRequest{path, ObjectType::kSchema, Privilege::kDropSchema, {}});
   }
   const auto roles = RolesOf(principal);
   if (roles.empty()) return false;
@@ -1079,6 +1211,12 @@ std::string PolicyFingerprint(const Snapshot& snap, const Principal& principal) 
 
 bool Snapshot::LostRightsSince(const Snapshot& before, const Principal& principal) const {
   if (PolicyFingerprint(before, principal) != PolicyFingerprint(*this, principal)) return true;
+  if (ranger_ || before.ranger_) {
+    // Ranger decides: a change to a policy that names the principal (or to its groups and
+    // roles) may have taken something away, and its grants here count for nothing.
+    if (!ranger_ || !before.ranger_) return true;
+    return RangerFingerprint(before, principal) != RangerFingerprint(*this, principal);
+  }
   const auto after = RightsOf(principal);
   static const std::string kOwnerPrefix = "owner\x1f";
   for (const auto& right : before.RightsOf(principal)) {
@@ -1145,6 +1283,9 @@ bool Snapshot::ExemptFromPolicies(const Principal& principal, SystemPrivilege ex
   if (!IsPolicyExemption(exemption)) return false;
   // Policies never apply to the administrator (nor to a session acting as System Admin).
   if (principal.superuser) return true;
+  // Ranger mode: who sees what unfiltered or unmasked is Ranger's to say (MASK_NONE, an
+  // empty filter); an exemption granted here gives nothing.
+  if (ranger_) return false;
   // A session that holds an exemption asks the store before each statement; when it did
   // not answer, the policies apply.
   if (principal.policy_exemptions_unverified) return false;
@@ -1230,8 +1371,48 @@ std::vector<const RowPolicyRecord*> Snapshot::RowPoliciesOn(const ObjectPath& ta
   return found;
 }
 
+// ---- Ranger's row filters and masks, as records ----
+
+const RowPolicyRecord* RangerRecords::RowPolicy(const std::string& key, const RowPolicyRecord& record) const {
+  MutexLock lock(mutex_);
+  auto& slot = row_policies_[key];
+  if (!slot) slot = std::make_unique<RowPolicyRecord>(record);
+  return slot.get();
+}
+
+const MaskingPolicyRecord* RangerRecords::Mask(const std::string& key, const MaskingPolicyRecord& record) const {
+  MutexLock lock(mutex_);
+  auto& slot = masks_[key];
+  if (!slot) slot = std::make_unique<MaskingPolicyRecord>(record);
+  return slot.get();
+}
+
+namespace {}  // namespace
+
+std::vector<const RowPolicyRecord*> Snapshot::GoverningRowPolicies(const Principal& principal,
+                                                                   const ObjectPath& table) const {
+  return ranger_ ? ApplicableRowPolicies(principal, table) : RowPoliciesOn(table);
+}
+
 std::vector<const RowPolicyRecord*> Snapshot::ApplicableRowPolicies(const Principal& principal,
                                                                     const ObjectPath& table) const {
+  if (ranger_) {
+    // The one row filter Ranger gives the principal on the table: none, or a permissive
+    // record of it (FALSE while its policy cannot be enforced).
+    if (principal.superuser || RolesOf(principal).empty()) return {};
+    const auto mapped = ranger::MapRequest(table, ObjectType::kTable, Privilege::kSelect);
+    const auto shown = ranger_->evaluator->RowFilter(mapped.resource, RangerSubjectOf(*this, *ranger_, principal),
+                                                     RangerOwnerOf(*this, table, mapped), NowMs());
+    if (!shown || shown->none) return {};
+    const std::string item = shown->unusable ? "unusable" : std::to_string(shown->item);
+    RowPolicyRecord record{"ranger:" + std::to_string(shown->policy->id) + ":" + item,
+                           ranger::PolicyLabel(*shown->policy),
+                           table,
+                           true,
+                           {},
+                           shown->unusable ? std::string("false") : shown->expression};
+    return {ranger_->records->RowPolicy(record.id + "\x1f" + ObjectKey(table), record)};
+  }
   std::vector<const RowPolicyRecord*> found;
   const auto roles = RolesOf(principal);
   for (const auto* p : RowPoliciesOn(table)) {
@@ -1243,7 +1424,44 @@ std::vector<const RowPolicyRecord*> Snapshot::ApplicableRowPolicies(const Princi
 }
 
 std::vector<std::pair<std::string, const MaskingPolicyRecord*>> Snapshot::ApplicableMasks(
+    const Principal& principal, const ObjectPath& table, const std::vector<std::string>& columns) const {
+  if (!ranger_) return ApplicableMasks(principal, table);
+  std::vector<std::pair<std::string, const MaskingPolicyRecord*>> found;
+  if (principal.superuser || RolesOf(principal).empty()) return found;
+  const auto mapped = ranger::MapRequest(table, ObjectType::kTable, Privilege::kSelect);
+  const auto subject = RangerSubjectOf(*this, *ranger_, principal);
+  const std::string owner = RangerOwnerOf(*this, table, mapped);
+  const int64_t now = NowMs();
+  for (const auto& column : columns) {
+    ranger::Resource resource = mapped.resource;
+    resource.parts.emplace_back("column", column);
+    const auto shown = ranger_->evaluator->Mask(resource, subject, owner, now);
+    if (!shown || shown->none) continue;
+    if (shown->unusable) {
+      found.emplace_back(column, nullptr);  // read it nowhere (the rewrite refuses)
+      continue;
+    }
+    const ranger::PolicyItem& item = shown->policy->masks[shown->item];
+    MaskingPolicyRecord record{"ranger:" + std::to_string(shown->policy->id) + ":" + std::to_string(shown->item),
+                               ranger::PolicyLabel(*shown->policy) + " (" + item.mask_type + ")",
+                               ranger::kMaskParameter,
+                               "ANY",
+                               "the column's type",
+                               shown->expression};
+    found.emplace_back(column, ranger_->records->Mask(record.id, record));
+  }
+  return found;
+}
+
+std::vector<std::pair<std::string, const MaskingPolicyRecord*>> Snapshot::ApplicableMasks(
     const Principal& principal, const ObjectPath& table) const {
+  if (ranger_) {
+    // Without the table's columns: those its mask policies name by value.
+    const auto mapped = ranger::MapRequest(table, ObjectType::kTable, Privilege::kSelect);
+    return ApplicableMasks(
+        principal, table,
+        ranger_->evaluator->NamedMaskColumns(mapped.resource, RangerSubjectOf(*this, *ranger_, principal).user));
+  }
   std::vector<std::pair<std::string, const MaskingPolicyRecord*>> found;
   const std::string key = ObjectKey(table);
   const auto roles = RolesOf(principal);
