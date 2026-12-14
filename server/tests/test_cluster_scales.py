@@ -252,7 +252,8 @@ def test_one_big_file_is_split_by_row_groups(three, tmp_path):
     assert same_as_one_node(client=client, sql=numbered, settings=BY_ROWS).get("distribution")
 
 
-def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path):
+@pytest.mark.parametrize(argnames="ducklake", argvalues=[False, True])
+def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path, launcher, ducklake):
     nodes, client = three
     source = tmp_path / "source.parquet"
     write_parquet(path=source, rows=100)
@@ -261,12 +262,25 @@ def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path):
     for i in range(1056):
         prefix = "Z" if i % 2 else "a"
         shutil.copyfile(src=source, dst=files / f"{prefix}'{i:04d}.parquet")
-    sql = f"SELECT g, sum(i) AS s, count(*) AS n FROM read_parquet('{files}/*.parquet') GROUP BY g ORDER BY g"
+    table = f"read_parquet('{files}/*.parquet')"
+    if ducklake:
+        attach = f"ATTACH 'ducklake:{tmp_path / 'many.ducklake'}' AS lake"
+        writer = launcher.start(args=["--init-sql-commands", "SET threads=2"])
+        setup = writer.admin()
+        setup.execute(sql=attach)
+        setup.execute(sql="CREATE TABLE lake.main.weather(i BIGINT, g BIGINT)")
+        setup.execute(sql=f"CALL ducklake_add_data_files('lake','weather','{files}/*.parquet', schema => 'main')")
+        setup.execute(sql="DETACH lake")
+        writer.stop()
+        table = "lake.main.weather"
+    sql = f"SELECT g, sum(i) AS s, count(*) AS n FROM {table} GROUP BY g ORDER BY g"
     sessions = [node.running.admin() for node in nodes]
     try:
         for session in sessions:
+            if ducklake:
+                session.execute(sql=attach + " (READ_ONLY)")
             session.execute(sql="SET GLOBAL default_collation='nocase'; SET hardcharger.distribution='off'")
-        client.execute(sql=BY_ROWS)
+        client.execute(sql=BY_ROWS + "; SET hardcharger.ndv_estimates=false")
         plan = explain(client=client, sql=sql)
         fragment = plan["fragment_sql"]
         assert plan["would_distribute"] == "true"
@@ -276,8 +290,12 @@ def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path):
             profile = session.rows(sql="EXPLAIN ANALYZE " + fragment)
             text = "\n".join(str(v) for row in profile for v in row.values())
             read = re.findall(pattern=r"Total Files Read:\s*(\d+)", string=text)
-            # A reader can open the first file for its schema as well as its 352 assigned files.
-            assert len(read) == 1 and 352 <= int(read[0]) <= 353, read
+            if ducklake:
+                assert read == ["352"]
+                assert re.findall(pattern=r"Total Files Skipped:\s*(\d+)", string=text) == ["704"]
+            else:
+                # A reader can open the first file for its schema as well as its 352 assigned files.
+                assert len(read) == 1 and 352 <= int(read[0]) <= 353, read
     finally:
         for session in sessions:
             session.close()

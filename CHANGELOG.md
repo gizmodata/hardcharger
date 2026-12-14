@@ -97,7 +97,7 @@ own changelog in `python/CHANGELOG.md`.
 - Multi-node Helm installations route clients to pod 0 so sessions survive
   source IP changes behind a proxy. Reconnect after upgrading. The headless
   Service still includes all nodes. [#132](https://github.com/gizmodata/hardcharger/issues/132)
-- Distributed scans with more than 1,024 distinct files use compact filename
+- Distributed DuckLake and Parquet scans with more than 1,024 distinct files use compact filename
   ranges when their byte balance is close to the greedy file assignment.
   This avoids evaluating long lists of filenames before opening each file.
   [#137](https://github.com/gizmodata/hardcharger/issues/137)

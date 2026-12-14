@@ -211,6 +211,13 @@ and decides operator by operator where each part runs:
   groups when there are too few files or they are too uneven (one big Parquet file, for
   example). Two DuckLake tables joined on a key their files are clustered on are split by
   ranges of that key, so matching ranges join on the same node.
+  For a whole-file scan with more than 1,024 distinct paths and more than two paths
+  per node on average, the planner also tries one range of filenames per node. It
+  orders the paths by their bytes, independently of the default text collation.
+  Each node can then skip other nodes' files with one or two comparisons. The
+  planner keeps the original assignment if the busiest range would weigh over
+  10% more than the busiest original share, by bytes or by file count when
+  sizes are unknown.
 - **Small sides of a join** are read whole by every node, or sent to every node.
 - **Aggregates** are computed as partial states on the nodes and finished once.
 - **Large joins and aggregates** are repartitioned between the nodes by a hash of their
