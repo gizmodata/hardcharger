@@ -30,6 +30,10 @@ PACKAGES = {
     "darwin-aarch64": "Hardcharger-desktop-macos-arm64.app.tar.gz",
     "windows-x86_64": "Hardcharger-desktop-windows-amd64.msi",
     "windows-aarch64": "Hardcharger-desktop-windows-arm64.msi",
+    "linux-x86_64-appimage": "Hardcharger-desktop-linux-amd64.AppImage",
+    "linux-x86_64-deb": "Hardcharger-desktop-linux-amd64.deb",
+    "linux-aarch64-appimage": "Hardcharger-desktop-linux-arm64.AppImage",
+    "linux-aarch64-deb": "Hardcharger-desktop-linux-arm64.deb",
 }
 VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-rc\.[1-9]\d*)?$")
 

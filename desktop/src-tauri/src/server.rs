@@ -983,6 +983,19 @@ impl Server {
     pub fn stop(&mut self) -> Result<Status, String> {
         if let Some(mut child) = self.child.take() {
             if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                // On recent glibc a blocked fgetc(stdin) in the sidecar's parent
+                // watcher can hold the stdio lock through process exit. Close
+                // the pipe for the first graceful request, keeping SIGTERM as
+                // the escalation. Sending both would skip the query drain.
+                #[cfg(target_os = "linux")]
+                let requested = match child.stdin.take() {
+                    Some(pipe) => {
+                        drop(pipe);
+                        Ok(())
+                    }
+                    None => request_stop(child.id()),
+                };
+                #[cfg(not(target_os = "linux"))]
                 let requested = request_stop(child.id());
                 if requested.is_err() {
                     self.child = Some(child);

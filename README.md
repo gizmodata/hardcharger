@@ -135,9 +135,10 @@ deploys the cluster on Kubernetes.
 
 ## 🖥️ Desktop app (v2.1.0+)
 
-Run Hardcharger from a native app for macOS 15+ on Apple silicon or Windows: start and
-stop the server, open its SQL workspace, manage settings, and follow the logs. Closing
-the window leaves the server running in the macOS menu bar or Windows system tray;
+Run Hardcharger from a native app for macOS 15+ on Apple silicon, Windows or Linux
+(Preview in v2.15.1). Start and stop the server, open its SQL workspace, manage settings,
+and follow the logs. Closing the dashboard leaves the server running. On Linux the
+dashboard minimizes so you can return to it without a system tray.
 **Quit Hardcharger** stops it.
 
 <p align="center">
@@ -163,8 +164,8 @@ See [connecting to and joining a cluster](docs/desktop-app.md#connect-to-an-exis
 
 For v2.1.0+, desktop release artifacts use the **`Hardcharger-desktop-…`** prefix:
 the macOS `.dmg` is signed and notarized, and the Windows `.msi` is signed. The existing
-Windows `Hardcharger-windows-…msi` installs the command-line tools. Linux users continue
-to use the command-line packages or Docker; a Linux desktop package is follow-up work.
+Windows `Hardcharger-windows-…msi` installs the command-line tools. Linux desktop users can
+download a `.deb` or `.AppImage` for x86-64 or Arm64.
 See the [desktop guide](docs/desktop-app.md) for installation, network sharing, certificates,
 settings import/export, and the difference between closing and quitting.
 
@@ -432,7 +433,7 @@ a short, successful one.
 ### Install
 
 The **[install page](https://gizmodata.com/hardcharger/install)** picks the right download for
-your computer: the desktop app for macOS and Windows, the server and CLI, Docker, Python, and the
+your computer: the desktop app for macOS, Windows and Linux, the server and CLI, Docker, Python, and the
 iPhone, iPad and Android apps.
 
 For the server and CLI on macOS (Apple silicon) or Linux (x86-64, arm64), the one-line installer

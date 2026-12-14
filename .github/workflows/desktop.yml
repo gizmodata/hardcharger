@@ -102,6 +102,14 @@ jobs:
             runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             extension: zip
+          - name: linux-amd64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            extension: tar.gz
+          - name: linux-arm64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            extension: tar.gz
     runs-on: ${{ matrix.runner }}
     environment: ${{ needs.plan.outputs.sign == 'true' && 'production' || '' }}
     permissions:
@@ -149,6 +157,13 @@ jobs:
           version=$(.github/scripts/release.sh version)
           source server/scripts/download.sh  # hardcharger_retry: 5 attempts, backoff 2-16 s
           hardcharger_retry gh release download "v$version" --repo "$GITHUB_REPOSITORY" --pattern "hardcharger-$PLATFORM.$EXTENSION" --pattern SHA256SUMS --dir native --clobber
+      - name: Install Linux build and smoke-test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+            libdbus-1-dev libxdo-dev file patchelf libfuse2 xvfb xauth xdotool openbox dbus-x11
       - name: Install desktop dependencies
         working-directory: desktop
         run: npm ci
@@ -167,6 +182,47 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --locked --target "$TARGET" --all-targets -- -D warnings
           cargo test --locked --target "$TARGET" -- --nocapture
+      - name: Package Linux desktop and check both distributions
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        env:
+          PLATFORM: ${{ matrix.name }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          npm run desktop:build -- --target "$TARGET" --bundles deb,appimage
+          bundle="src-tauri/target/$TARGET/release/bundle"
+          mkdir -p artifacts
+          base="artifacts/Hardcharger-desktop-$PLATFORM"
+          cp "$bundle"/deb/*.deb "$base.deb"
+          cp "$bundle"/appimage/*.AppImage "$base.AppImage"
+          sudo apt-get install -y "./$base.deb"
+          for bin in /usr/bin/{hardcharger-desktop,hardcharger-server,hardcharger}; do
+            test -x "$bin"
+            glibc=$(readelf --version-info --wide "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+            echo "$bin uses $glibc"
+            dpkg --compare-versions "${glibc#GLIBC_}" le 2.35
+          done
+          timeout 150 dbus-run-session -- xvfb-run -a bash scripts/smoke-linux.sh /usr/bin/hardcharger-desktop
+          sudo apt-get remove -y hardcharger
+          timeout 150 dbus-run-session -- xvfb-run -a bash scripts/smoke-linux.sh "$PWD/$base.AppImage"
+      - name: Check the portable Linux app on Fedora without a tray
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        env:
+          PLATFORM: ${{ matrix.name }}
+        run: |
+          docker run --rm \
+            -v "$PWD/scripts/smoke-linux.sh:/smoke-linux.sh:ro" \
+            -v "$PWD/artifacts/Hardcharger-desktop-$PLATFORM.AppImage:/Hardcharger.AppImage:ro" \
+            fedora:43 bash -ec '
+              dnf install -y --setopt=install_weak_deps=False xorg-x11-server-Xvfb \
+                xorg-x11-xauth xdotool openbox dbus-daemon webkit2gtk4.1 libappindicator-gtk3 \
+                openssl ca-certificates shadow-utils xkeyboard-config which util-linux
+              useradd -m smoke
+              cd /tmp
+              runuser -u smoke -- timeout 150 dbus-run-session -- xvfb-run -a \
+                bash /smoke-linux.sh /Hardcharger.AppImage
+            '
       - name: Azure sign-in
         if: runner.os == 'Windows' && needs.plan.outputs.sign == 'true'
         uses: azure/login@v3.1.0
@@ -265,7 +321,8 @@ jobs:
           & .github/scripts/verify-windows-signature.ps1 @files
           if ($LASTEXITCODE -ne 0) { throw "desktop signature verification failed" }
       # The in-app updater's packages (gizmodata/hardcharger#7): on macOS the notarized and
-      # stapled app as a .app.tar.gz, on Windows the signed MSI exactly as shipped, each signed
+      # stapled app as a .app.tar.gz, on Windows the signed MSI, on Linux the AppImage and
+      # DEB exactly as shipped, each signed
       # with the updater key for this version (the app requires version-bound signatures). The
       # release job builds latest.json from them and verifies every signature again.
       - name: Sign the update packages
@@ -282,6 +339,13 @@ jobs:
             package=artifacts/Hardcharger-desktop-macos-arm64.app.tar.gz
             # create-dmg.py stapled the app in place; the updater wants it at the archive's root.
             COPYFILE_DISABLE=1 tar -C "src-tauri/target/$TARGET/release/bundle/macos" -czf "$package" Hardcharger.app
+          elif [ "$RUNNER_OS" = Linux ]; then
+            for ext in AppImage deb; do
+              package="artifacts/Hardcharger-desktop-$PLATFORM.$ext"
+              npx tauri signer sign --app-version "$version" "$package"
+              test -s "$package.sig"
+            done
+            exit 0
           else
             package="artifacts/Hardcharger-desktop-$PLATFORM.msi"
           fi

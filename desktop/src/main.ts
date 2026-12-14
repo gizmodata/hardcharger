@@ -29,6 +29,7 @@ interface Status {
 }
 
 const native = isTauri();
+const linux = native && navigator.platform.startsWith("Linux");
 const designPreview = !native && new URLSearchParams(location.search).get("preview") === "1";
 const app = document.querySelector<HTMLDivElement>("#app")!;
 let tab = "server";
@@ -608,7 +609,7 @@ function serverView(s: Status | null) {
     ${localAdminCard(s, busy || !native)}
     ${connectionPanel(s)}
     <section class="card detail-card"><div class="section-heading"><div><h3>Server controls</h3><p>Manage the server running on this computer.</p></div><span class="pill">${running ? `PID ${s?.pid}` : "Offline"}</span></div><div class="control-actions">${button("start", "Start", "play", false, running || !s)}${button("stop", "Stop", "stop", false, !running)}${button("restart", "Restart", "restart", false, !running)}<span class="control-note">Stopping closes the SQL workspace.</span></div><div class="database-row">${icon("folder")}<div><strong>Hardcharger.duckdb</strong><span title="${esc(s?.database ?? "")}">${esc(s?.database ?? "Loading database location…")}</span></div>${button("folder", "Show folder", "folder")}</div></section>
-    <div class="resident-note">${icon("info")}<p><strong>Close the window. Keep the engine running.</strong> Hardcharger stays in your menu bar or system tray. Choose <strong>Quit Hardcharger</strong> there to stop the server and exit.</p></div>`;
+    <div class="resident-note">${icon("info")}<p>${linux ? "<strong>Closing minimizes the dashboard.</strong> Use the window switcher to return. Choose <strong>Hardcharger → Quit Hardcharger</strong> to stop the server and exit." : "<strong>Close the window. Keep the engine running.</strong> Hardcharger stays in your menu bar or system tray. Choose <strong>Quit Hardcharger</strong> there to stop the server and exit."}</p></div>`;
 }
 
 function settingsView(s: Status | null) {
@@ -628,7 +629,7 @@ function settingsView(s: Status | null) {
       </div>
     </form>
     ${remoteServersView(s)}
-    <section class="card detail-card"><div class="section-heading"><div><h3>Application</h3><p>Keep Hardcharger close at hand.</p></div></div><label class="check-row"><input id="launch-login" type="checkbox" ${login ? "checked" : ""} ${!native ? "disabled" : ""}><span><strong>Launch at login</strong><small>Open quietly in the menu bar or system tray when you sign in.</small></span></label>${textSizeField()}<p class="muted">The window can close while the server keeps running. Quit Hardcharger to stop it cleanly.</p></section>`;
+    <section class="card detail-card"><div class="section-heading"><div><h3>Application</h3><p>Keep Hardcharger close at hand.</p></div></div><label class="check-row"><input id="launch-login" type="checkbox" ${login ? "checked" : ""} ${!native ? "disabled" : ""}><span><strong>Launch at login</strong><small>${linux ? "Start with the dashboard minimized when you sign in." : "Open quietly in the menu bar or system tray when you sign in."}</small></span></label>${textSizeField()}<p class="muted">The window can close while the server keeps running. Quit Hardcharger to stop it cleanly.</p></section>`;
 }
 
 function textSizeField() {
@@ -762,12 +763,13 @@ function showError(e: unknown) {
 function trustDialog() {
   if (!workspaceTrust) return "";
   const t = workspaceTrust;
-  const supported = ["macos", "windows"].includes(t.platform);
+  const supported = ["macos", "windows", "linux"].includes(t.platform);
   const scope = t.platform === "macos"
     ? `Adds this CA to your user account's trust settings for TLS connections to ${esc(t.serverName)}. macOS may ask you to approve the change.`
     : t.platform === "windows" ? "Opens Windows' certificate import wizard for your current user's Trusted Root certificate store. Complete the wizard and approve its certificate warning."
+    : t.platform === "linux" ? "This installs the CA system-wide for every user and all hostnames. Linux will ask for administrator approval. You can also have an administrator install the certificate and retry."
     : "Import the public CA certificate with your operating system's certificate manager, then try opening the workspace again.";
-  return `<dialog id="workspace-trust" class="trust-dialog" aria-labelledby="workspace-trust-title" aria-describedby="workspace-trust-description"><h2 id="workspace-trust-title">Trust Hardcharger certificate</h2><p id="workspace-trust-description">The server is running with TLS. The SQL workspace needs your permission to trust the local certificate authority Hardcharger generated for this server.</p><p><strong>Server:</strong> <code>${esc(t.serverName)}</code><br><strong>Certificate expires:</strong> ${esc(t.certificate.expires)}</p><p><strong>CA SHA-256 fingerprint</strong><code class="certificate-fingerprint">${esc(t.certificate.fingerprint)}</code></p><p>${scope}</p><p class="muted">This changes trust on this computer for your account. Other computers need their own approval. TLS hostname and expiry checks remain enabled.</p>${error ? `<p class="network-warning" role="alert">${esc(error)}</p>` : ""}${busy ? '<p role="status">Waiting for system approval…</p>' : ""}<div class="trust-actions"><button id="cancel-workspace-trust" class="button" autofocus ${busy ? "disabled" : ""}>Cancel</button><button id="show-workspace-certificate" class="button" ${busy ? "disabled" : ""}>Show certificate</button><button id="retry-workspace-trust" class="button" ${busy ? "disabled" : ""}>I already trusted it — retry</button>${supported ? `<button id="approve-workspace-trust" class="button primary" ${busy ? "disabled" : ""}>Trust CA and open workspace</button>` : ""}</div></dialog>`;
+  return `<dialog id="workspace-trust" class="trust-dialog" aria-labelledby="workspace-trust-title" aria-describedby="workspace-trust-description"><h2 id="workspace-trust-title">Trust Hardcharger certificate</h2><p id="workspace-trust-description">The server is running with TLS. The SQL workspace needs your permission to trust the local certificate authority Hardcharger generated for this server.</p><p><strong>Server:</strong> <code>${esc(t.serverName)}</code><br><strong>Certificate expires:</strong> ${esc(t.certificate.expires)}</p><p><strong>CA SHA-256 fingerprint</strong><code class="certificate-fingerprint">${esc(t.certificate.fingerprint)}</code></p><p>${scope}</p><p class="muted">${t.platform === "linux" ? "" : "This changes trust on this computer for your account. "}Other computers need their own approval. TLS hostname and expiry checks remain enabled.</p>${error ? `<p class="network-warning" role="alert">${esc(error)}</p>` : ""}${busy ? '<p role="status">Waiting for system approval…</p>' : ""}<div class="trust-actions"><button id="cancel-workspace-trust" class="button" autofocus ${busy ? "disabled" : ""}>Cancel</button><button id="show-workspace-certificate" class="button" ${busy ? "disabled" : ""}>Show certificate</button><button id="retry-workspace-trust" class="button" ${busy ? "disabled" : ""}>I already trusted it — retry</button>${supported ? `<button id="approve-workspace-trust" class="button primary" ${busy ? "disabled" : ""}>Trust CA and open workspace</button>` : ""}</div></dialog>`;
 }
 
 async function promptWorkspaceTrust() {

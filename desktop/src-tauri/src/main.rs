@@ -807,12 +807,20 @@ fn main() {
             };
             // Drawn by tray::show with the status dot: never a template image, which macOS
             // would tint in one colour, dot included.
-            TrayIconBuilder::with_id(tray::TRAY)
+            let tray_icon = TrayIconBuilder::with_id(tray::TRAY)
                 .icon(tray::status_icon(&icon, false, None))
                 .icon_as_template(false)
                 .tooltip("Hardcharger — local DuckDB server")
                 .menu(&menu)
-                .build(app)?;
+                .build(app);
+            // Some Linux desktops have no AppIndicator host, even when
+            // creation succeeds. Always keep the dashboard in the task switcher.
+            #[cfg(target_os = "linux")]
+            if tray_icon.is_err() {
+                eprintln!("Hardcharger tray unavailable. Use the dashboard menu.");
+            }
+            #[cfg(not(target_os = "linux"))]
+            tray_icon?;
 
             let menu_workspace = stateful("workspace", "Open SQL Workspace", Some("CmdOrCtrl+1"))?;
             let menu_start = stateful("start", "Start Server", None)?;
@@ -901,6 +909,11 @@ fn main() {
             app.on_menu_event(|app, event| menu_action(app, event.id.as_ref()));
             if !std::env::args().any(|a| a == "--background") {
                 reveal(app.handle());
+            } else if cfg!(target_os = "linux") {
+                if let Some(main) = app.get_webview_window("main") {
+                    main.show()?;
+                    let _ = main.minimize();
+                }
             }
             updates::schedule(app.handle().clone());
             if start {
@@ -931,6 +944,9 @@ fn main() {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    #[cfg(target_os = "linux")]
+                    let _ = window.minimize();
+                    #[cfg(not(target_os = "linux"))]
                     let _ = window.hide();
                 }
                 // The menu bar follows the system appearance: redraw the bull for it.

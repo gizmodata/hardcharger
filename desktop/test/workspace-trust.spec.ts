@@ -19,7 +19,7 @@ test.beforeEach(async ({ page }) => {
           if (!state.trusted) throw "WORKSPACE_CA_TRUST_REQUIRED: Certificate trust is required";
           ++state.opened; return;
         }
-        if (command === "workspace_trust") return { certificate, serverName: "192.168.1.20", platform: "macos" };
+        if (command === "workspace_trust") return { certificate, serverName: "192.168.1.20", platform: new URLSearchParams(location.search).get("platform") ?? "macos" };
         if (command === "trust_workspace_ca") {
           state.imports.push(args);
           if (state.cancelled) throw "macOS did not approve certificate trust";
@@ -65,6 +65,19 @@ test("OS refusal stays actionable and never opens an unverified workspace", asyn
   await dialog.getByRole("button", { name: "I already trusted it — retry", exact: true }).click();
   await expect(dialog.getByRole("alert")).toContainText("CA is not trusted yet");
   expect(await page.evaluate(() => (window as unknown as { workspaceTest: { opened: number } }).workspaceTest.opened)).toBe(0);
+});
+
+test("Linux explains system trust and lets users retry without installing a CA", async ({ page }) => {
+  await page.goto("/?platform=linux");
+  await page.getByRole("button", { name: "Open SQL workspace", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("system-wide for every user");
+  await expect(dialog).not.toContainText("for your account");
+  await expect(dialog.getByRole("button", { name: "Trust CA and open workspace" })).toBeVisible();
+  await page.evaluate(() => { (window as unknown as { workspaceTest: { trusted: boolean } }).workspaceTest.trusted = true; });
+  await dialog.getByRole("button", { name: "I already trusted it — retry" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { workspaceTest: { imports: unknown[] } }).workspaceTest.imports)).toEqual([]);
 });
 
 test("ordinary connection failures do not offer to change system trust", async ({ page }) => {

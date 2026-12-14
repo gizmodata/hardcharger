@@ -1602,6 +1602,7 @@ dependencies = [
  "base64 0.23.1",
  "block2",
  "getrandom 0.4.4",
+ "gtk",
  "hostname",
  "if-addrs",
  "junction",
