@@ -74,6 +74,8 @@ SERVER_INFO_ADMIN = [
     ("web_ui_enabled", "BOOLEAN"), ("rbac_store_type", "VARCHAR"), ("session_count", "INTEGER"),
     ("default_catalog", "VARCHAR"), ("default_schema", "VARCHAR"),
     ("instrumentation_queued", "BIGINT"), ("instrumentation_dropped", "BIGINT"), ("instrumentation_failed", "BIGINT"),
+    ("rbac_store_schema_version", "VARCHAR"), ("rbac_store_data_version", "BIGINT"),
+    ("rbac_loaded_data_version", "BIGINT"), ("instrumentation_store_schema_version", "VARCHAR"),
 ]
 
 
@@ -530,7 +532,9 @@ def test_cancel_through_a_query_over_the_connections(server):
 @pytest.mark.parametrize("stop", list(STOPS))
 def test_a_cpu_bound_statement_stops_within_bounds(server, stop):
     admin, victim = server.admin(), server.admin()
-    thread, outcome = in_background(target=lambda: victim.error(sql=CPU_BOUND))
+    # The client waits for the answer through the stop (not the server's default 5 s, after
+    # which it would poll a statement of a session that a KILL ended: 401 session_ended).
+    thread, outcome = in_background(target=lambda: victim.error(sql=CPU_BOUND, headers={"Prefer": "wait=120"}))
     wait_state(viewer=admin, session_id=victim.id, state="running")
     pid = server.process.pid
     # The positive control: the statement keeps the server's CPU busy. Counted since it began
@@ -701,6 +705,12 @@ def test_server_info_for_the_administrator_matches_the_instances_row(server):
     assert info["session_count"] == sessions, (info, sessions)
     # The instrumentation writer's backlog and losses (this server records instrumentation).
     assert info["instrumentation_queued"] >= 0 and (info["instrumentation_dropped"], info["instrumentation_failed"]) == (0, 0)
+    # The stores' versions: no access-control store here; the instrumentation store's format
+    # is the one it records.
+    assert (info["rbac_store_schema_version"], info["rbac_store_data_version"], info["rbac_loaded_data_version"]) == (
+        None, None, None), info
+    recorded = admin.scalar(sql="SELECT value FROM _hardcharger_instr.store_metadata WHERE key = 'schema_version'")
+    assert info["instrumentation_store_schema_version"] == recorded == "1.1", (info, recorded)
     # One collection at startup feeds both: no drift.
     shared = ["instance_id", "hardcharger_version", "duckdb_version", "arrow_version", "hostname", "os_platform",
               "os_name", "os_version", "cpu_arch", "cpu_model", "cpu_count", "memory_total_bytes", "start_time"]

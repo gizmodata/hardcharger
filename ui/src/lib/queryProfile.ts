@@ -12,6 +12,8 @@ export interface ProfileOperator {
   name: string;
   depth: number;
   timing?: number;
+  firstStartMs?: number;
+  lastEndMs?: number;
   rows?: number;
   estimatedRows?: string;
   scanned?: number;
@@ -64,6 +66,8 @@ export function parseProfile(raw: string, units: ReadonlyMap<string, string>): P
       name: typeof node["type"] === "string" ? node["type"] : "Operator",
       depth,
       ...(timing !== undefined ? { timing } : {}),
+      ...(typeof node["first_start_us"] === "number" ? { firstStartMs: node["first_start_us"] / 1000 } : {}),
+      ...(typeof node["last_end_us"] === "number" ? { lastEndMs: node["last_end_us"] / 1000 } : {}),
       ...(rows !== undefined ? { rows } : {}),
       ...(scanned !== undefined ? { scanned } : {}),
       ...(rowGroups !== undefined ? { rowGroups } : {}),
@@ -97,9 +101,23 @@ export function profileMetricText(value: unknown, unit?: string): string {
   return `${value.toLocaleString(undefined, { maximumFractionDigits: 6 })}${unit && unit !== "absolute" ? ` ${unit.replaceAll("_", " ")}` : ""}`;
 }
 
-export function profileSql(catalog: string, schema: string, executionId: string): string {
+export function onProfileWorker(node: string, sql: string): string {
+  return `SELECT * FROM hardcharger_cluster_fragments(${quoteLiteral(sql)}, ${quoteLiteral(node)})`;
+}
+
+export function profileSql(catalog: string, schema: string, executionId: string, worker?: string): string {
+  const source = `${quoteIdentifier(catalog)}.${quoteIdentifier(schema)}.execution_details`;
+  if (worker) {
+    // Worker calls are single submitted statements. Match the dispatched ID and the internal tag.
+    return onProfileWorker(
+      worker,
+      `SELECT CAST(query_profile AS VARCHAR) AS profile, cursor_close_time IS NOT NULL AS finished
+      FROM ${source} WHERE statement_id = ${quoteLiteral(executionId)}
+      AND hardcharger_cluster_node() = ${quoteLiteral(worker)} AND json_extract_string(query_tag, '$.internal') = 'true' LIMIT 1`,
+    );
+  }
   return `SELECT CAST(query_profile AS VARCHAR) AS profile, cursor_close_time IS NOT NULL AS finished
-    FROM ${quoteIdentifier(catalog)}.${quoteIdentifier(schema)}.execution_details
+    FROM ${source}
     WHERE instance_id = HARDCHARGER_CURRENT_INSTANCE()::UUID AND execution_id = ${quoteLiteral(executionId)} LIMIT 1`;
 }
 

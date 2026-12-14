@@ -3,6 +3,26 @@ import { connect } from "@gizmodata/chargewire";
 import { activeTab, editorFocused, expect, pasted, runDone, signIn, test, watchPage, openRowMenu } from "./fixtures.ts";
 import { startOwnServer } from "./harness.ts";
 
+test("query details show loading while restoring a sign-in and prompt when signed out", async ({ page, harness }) => {
+  await signIn(page, harness.admin);
+  const pending = Promise.withResolvers<boolean>();
+  await page.route(/\/chargewire\/v1\/sessions$/, async (route) => {
+    if (route.request().method() === "POST") await pending.promise;
+    await route.continue();
+  });
+  try {
+    await page.goto("/ui/monitor/query?execution=loading-probe");
+    await expect(page.getByRole("status").filter({ hasText: "Loading query details…" })).toBeVisible();
+    await expect(page.getByRole("form", { name: "Sign in" })).toHaveCount(0);
+  } finally {
+    pending.resolve(true);
+  }
+  await expect(page.getByRole("heading", { name: "Query details", exact: true })).toBeVisible();
+  await page.evaluate(() => sessionStorage.removeItem("hardcharger-ui:sign-in"));
+  await page.reload();
+  await expect(page.getByLabel("User name")).toBeVisible();
+});
+
 test("query windows retain profiles and refresh independently of the monitor", async ({ page }, testInfo) => {
   const server = await startOwnServer(["--enable-instrumentation"]);
   const connection = await connect({ url: `${server.url}/chargewire`, ...server.admin, resultPartitions: 1 });
@@ -25,6 +45,8 @@ test("query windows retain profiles and refresh independently of the monitor", a
     const check = await watchPage(details);
     await expect(details.getByRole("heading", { name: "Query details", exact: true })).toBeVisible();
     await expect(details.getByRole("region", { name: "Statement details" })).toContainText(sql);
+    await expect(details.getByRole("region", { name: "Statement details" })).toBeVisible();
+    await expect(details.getByTestId("execution-indicator")).toHaveCount(0); // a server on its own: as before clustering
     await expect(details.getByRole("table", { name: "Query step timings", exact: true })).toBeVisible();
     await expect(details.getByTestId("query-timing-total")).not.toContainText("so far");
     const sqlBlock = details.getByLabel("SQL text", { exact: true });

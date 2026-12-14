@@ -91,6 +91,9 @@ struct ClientConfig {
   // Large results read in up to this many partitions at once, one connection each
   // (Chargewire §6.10); 0: not set (HARDCHARGER_RESULT_PARTITIONS, else 8). 1: one stream.
   int result_partitions = 0;
+  // Read a partition another server holds at that server (Chargewire §6.2): a cluster's
+  // nodes then send a scan's shares straight to the client (HARDCHARGER_FOLLOW_LOCATIONS).
+  bool follow_locations = false;
 
   // How long to keep sending a request again while the server answers that it is resuming
   // (Chargewire §11.2: a stopped server starting again, such as a GizmoData Cloud cluster with

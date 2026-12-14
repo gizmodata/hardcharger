@@ -345,6 +345,11 @@
   color: var(--muted);
   font-size: 12px;
 }
+.cluster-availability {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
 .toolbar-field select {
   height: 26px;
   max-width: 200px;

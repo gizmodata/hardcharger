@@ -6,6 +6,7 @@ session, run SQL, read rows, prepare, ingest, read metadata)."""
 import datetime
 import io
 import json
+import os
 import time
 
 import httpx
@@ -15,6 +16,9 @@ import pyarrow.ipc as ipc
 
 ARROW_STREAM = "application/vnd.apache.arrow.stream"
 TERMINAL = ("succeeded", "failed", "cancelled")
+# How long a request may wait for an answer: a hand-set wait, so a sanitizer build stretches it
+# (conftest's TIMEOUT_SCALE, read here by name).
+HTTP_TIMEOUT = 120 * float(os.environ.get("HARDCHARGER_TEST_TIMEOUT_SCALE", "1"))
 
 
 def _arrow_body(content: bytes) -> io.BytesIO:
@@ -60,7 +64,7 @@ class Client:
 
     def __init__(self, base_url: str, token: str):
         self.base_url = base_url
-        self.http = httpx.Client(base_url=base_url, timeout=120)
+        self.http = httpx.Client(base_url=base_url, timeout=HTTP_TIMEOUT)
         self.token = token
 
     def close(self) -> None:
@@ -97,7 +101,7 @@ class Session:
     # ---- Statements ----
 
     def submit(self, sql: str, parameters=None, arrow: bool = False,
-               headers: dict[str, str] | None = None, timeout: float = 120) -> httpx.Response:
+               headers: dict[str, str] | None = None, timeout: float | None = None) -> httpx.Response:
         body: dict = {"sql": sql}
         if parameters is not None:
             body["parameters"] = parameters
@@ -105,7 +109,7 @@ class Session:
         if arrow:
             all_headers["Accept"] = ARROW_STREAM
         return self.http.post(url=f"{self.url}/statements", headers=all_headers, json=body,
-                              timeout=timeout)
+                              timeout=HTTP_TIMEOUT if timeout is None else timeout)
 
     def status(self, statement_id: str, wait: int | None = None) -> dict:
         headers = self.headers()
@@ -115,7 +119,11 @@ class Session:
         assert response.status_code == 200, response.text
         return response.json()
 
-    def wait_done(self, statement_id: str, timeout: float = 120) -> dict:
+    def wait_done(self, statement_id: str, timeout: float | None = None) -> dict:
+        # The default is a hand-set wait, so a sanitizer build stretches it (conftest's
+        # TIMEOUT_SCALE); a caller's own timeout is its own, scaled where it is chosen.
+        if timeout is None:
+            timeout = HTTP_TIMEOUT
         deadline = time.monotonic() + timeout
         while True:
             doc = self.status(statement_id=statement_id, wait=5)
@@ -139,7 +147,7 @@ class Session:
         request_headers = self.headers(**(headers or {}))
         request_headers["Accept"] = ARROW_STREAM
         with self.http.stream(method="POST", url=f"{self.url}/statements", headers=request_headers, json=body,
-                              timeout=120) as response:
+                              timeout=HTTP_TIMEOUT) as response:
             try:
                 response.read()
             except httpx.RemoteProtocolError:
@@ -194,9 +202,9 @@ class Session:
             raise ChargewireError(f"statement {doc['state']}: {doc}")
         return doc
 
-    def error(self, sql: str, parameters=None) -> dict:
+    def error(self, sql: str, parameters=None, headers: dict[str, str] | None = None) -> dict:
         """Runs SQL that must fail; returns the problem (code, detail, status)."""
-        response = self.submit(sql=sql, parameters=parameters)
+        response = self.submit(sql=sql, parameters=parameters, headers=headers)
         if response.status_code in (200, 201):
             doc = response.json()
             if doc["state"] not in TERMINAL:

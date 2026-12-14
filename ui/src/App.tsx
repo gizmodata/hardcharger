@@ -424,6 +424,16 @@ export function App() {
       </>
     );
   }
+  if (page === "query-detail" && !serverError && (phase.kind === "connecting" || phase.kind === "ready")) {
+    return (
+      <>
+        <p className="loading-line" role="status">
+          Loading query details…
+        </p>
+        {closeDialog}
+      </>
+    );
+  }
   // Until the contract says what serves the UI, the sign-in page waits with "Connecting…".
   const known = contract?.local_server !== false;
   return (

@@ -8,6 +8,7 @@ import unittest
 
 SCRIPT = Path(__file__).with_name("already-tested.sh")
 RELEASE_JOBS = [
+    "test hooks on four CPUs (linux-arm64)",
     "web UI (build)", "web UI (lint, typecheck, unit tests, client provenance)",
     "build and test (linux-amd64)", "build and test (linux-amd64-baseline)", "build and test (linux-arm64)",
     "build and test (macos-arm64)", "install on glibc 2.28 (linux-amd64)",
@@ -15,7 +16,8 @@ RELEASE_JOBS = [
     "web UI e2e (chromium)", "web UI e2e (webkit)",
     "windows / build and test (windows-amd64)", "windows / build and test (windows-arm64)",
     "windows / msi (windows-amd64)", "windows / msi (windows-arm64)", "checksums", "image",
-    "address and undefined-behavior sanitizers (linux-arm64)", "thread sanitizer (linux-arm64)", "release", "downstream",
+    "address and undefined-behavior sanitizers (linux-arm64)", "thread sanitizer (linux-arm64, 1/2)",
+    "thread sanitizer (linux-arm64, 2/2)", "release", "downstream",
 ]
 CACHE = "warm sanitizer dependency caches (${{ matrix.name }})"
 
@@ -66,7 +68,10 @@ else:
         self.assertEqual(self.check_run(cache="failure")["tested"], "false")
 
     def test_failed_sanitizer_still_blocks_reuse(self):
-        self.assertEqual(self.check_run(failed="thread sanitizer (linux-arm64)")["tested"], "false")
+        self.assertEqual(self.check_run(failed="thread sanitizer (linux-arm64, 2/2)")["tested"], "false")
+
+    def test_skipped_sanitizer_shards_may_skip(self):
+        self.assertEqual(self.check_run(extra=("skipped", "thread sanitizer (linux-arm64, ${{ matrix.shard }}/2)"))["tested"], "true")
 
     def test_unknown_skipped_job_still_blocks_reuse(self):
         self.assertEqual(self.check_run(extra=("skipped", "new release gate"))["tested"], "false")

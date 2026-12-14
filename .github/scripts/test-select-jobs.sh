@@ -21,7 +21,7 @@ all_names='["linux-amd64","linux-amd64-baseline","linux-arm64","macos-arm64"]'
 out=$(ONLY="" LEGS="$LEGS" ./select-jobs.sh)
 [ "$(sed -n 's/^build_legs=//p' <<<"$out" | names)" = "$all_names" ] || { echo "FAIL empty only: not every leg"; failed=1; }
 check "" 'windows_platforms=["windows-amd64","windows-arm64"]' run_ui=true run_asan=true run_tsan=true run_ios=true run_android=true run_rest=true
-check all 'windows_platforms=["windows-amd64","windows-arm64"]' run_rest=true
+check all 'windows_platforms=["windows-amd64","windows-arm64"]' 'tsan_shards=[1,2]' run_rest=true
 check linux-amd64-baseline 'portable_legs=[{"name":"linux-amd64-baseline","runner":"r1","cpu_target":"baseline","qemu_cpu":"kvm64"}]' run_rest=false
 check linux-arm64 'build_legs=[{"name":"linux-arm64","runner":"r2","manylinux":"m2"}]' \
   'portable_legs=[{"name":"linux-arm64","runner":"r2","manylinux":"m2"}]' 'windows_platforms=[]' run_ui=false run_rest=false
@@ -29,7 +29,9 @@ check macos-arm64 'build_legs=[{"name":"macos-arm64","runner":"r3"}]' 'portable_
 check windows-arm64 'build_legs=[]' 'windows_platforms=["windows-arm64"]' run_rest=false
 check web-ui 'build_legs=[{"name":"linux-arm64","runner":"r2","manylinux":"m2"}]' run_ui=true run_rest=false
 check asan 'build_legs=[]' 'windows_platforms=[]' run_asan=true run_tsan=false run_rest=false
-check tsan run_tsan=true run_asan=false
+check tsan run_tsan=true run_asan=false 'tsan_shards=[1,2]'
+check tsan-1 run_tsan=true run_asan=false 'tsan_shards=[1]' 'build_legs=[]' run_rest=false
+check tsan-2 run_tsan=true run_asan=false 'tsan_shards=[2]' 'build_legs=[]' run_rest=false
 check ios run_ios=true run_android=false
 check android run_android=true run_ios=false
 check all 'legs={"linux-amd64":[{"name":"linux-amd64","runner":"r1","manylinux":"m1"}],"linux-amd64-baseline":[{"name":"linux-amd64-baseline","runner":"r1","cpu_target":"baseline","qemu_cpu":"kvm64"}],"linux-arm64":[{"name":"linux-arm64","runner":"r2","manylinux":"m2"}],"macos-arm64":[{"name":"macos-arm64","runner":"r3"}]}'

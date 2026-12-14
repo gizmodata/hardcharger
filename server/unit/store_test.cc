@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <future>
+#include <map>
 #include <mutex>
 #include <filesystem>
 #include <set>
@@ -23,6 +24,7 @@
 
 using hardcharger::RedactCredentials;
 using hardcharger::authz::ObjectKey;
+using hardcharger::authz::OwnerKey;
 using hardcharger::authz::ObjectPath;
 using hardcharger::authz::OwnerKind;
 using hardcharger::authz::OwnerRecord;
@@ -266,6 +268,161 @@ TEST(StoreWrite, AnOwnerChangeAppliedInMemoryMatchesAReload) {
     EXPECT_NE(mine->FindRoleByName("PUBLIC"), nullptr);
   }
   EXPECT_EQ(Owners(*mine).size(), 1u);  // only "kept"
+}
+
+// A first start's names go in as lists (one statement per table, AdoptNames) and are read
+// back as one (ReadNameState). Every name arrives exactly as the single-row statements
+// (UpsertOwner, AddHolder) record it, quotes, braces, backslashes and multi-byte text
+// included, for one name, a few, and a chunk's worth.
+std::vector<ObjectPath> AwkwardNames(std::size_t filler) {
+  std::vector<ObjectPath> out;
+  const std::vector<std::string> names = {"'", "\"", ",", "{", "}", "\\", "a b", ";)\"'@:/%", "x", "NULL",
+                                          "{a,b}", "a\"b'c\\d", "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E", "{}", "[]"};
+  for (const auto& name : names) out.push_back(ObjectPath{"pg'c", {"sch\"e,ma {x}"}, name});
+  out.push_back(ObjectPath{"pgc", {}, "sch\\ema"});
+  for (std::size_t i = 0; i < filler; ++i) out.push_back(ObjectPath{"pgc", {"app"}, "t" + std::to_string(i)});
+  return out;
+}
+
+std::set<std::string> HoldersAndOwners(const Snapshot& snapshot, const std::vector<ObjectPath>& objects) {
+  std::set<std::string> out;
+  for (const auto& object : objects) {
+    const auto type = object.schema_path.empty() ? hardcharger::authz::ObjectType::kSchema
+                                                 : hardcharger::authz::ObjectType::kTable;
+    const auto* owner = snapshot.FindOwner(object);
+    const auto* holders = snapshot.HoldersOf(type, object);
+    std::string line = ObjectKey(object) + "|owner=" +
+                       (owner ? std::to_string(static_cast<int>(owner->owner_kind)) + "/" + owner->owner_id : "none") +
+                       "|holders=";
+    if (holders) {
+      for (const auto& h : *holders) line += h + ",";
+    }
+    out.insert(line);
+  }
+  // Every holder row's columns as the store gives them back.
+  for (const auto& [key, entry] : snapshot.holders()) {
+    std::string line = "holder|" + key + "|" + entry.object.catalog + "|";
+    for (const auto& part : entry.object.schema_path) line += part + "/";
+    line += "|" + entry.object.object_name + "|" + std::to_string(static_cast<int>(entry.type)) + "|";
+    for (const auto& h : entry.servers) line += h + ",";
+    out.insert(line);
+  }
+  for (const auto& o : snapshot.owners()) {
+    std::string line = "owner|" + o.object.catalog + "|";
+    for (const auto& part : o.object.schema_path) line += part + "/";
+    out.insert(line + "|" + o.object.object_name + "|" + std::to_string(static_cast<int>(o.type)));
+  }
+  return out;
+}
+
+TEST(StoreNames, ListsRecordWhatSingleRowsRecord) {
+  for (const std::size_t filler : {std::size_t{0}, std::size_t{1}, std::size_t{2037}}) {
+    auto objects = AwkwardNames(filler);
+    if (filler == 1) objects = {ObjectPath{"pgc", {"app"}, "y"}};  // a list of one
+    std::vector<std::pair<ObjectPath, hardcharger::authz::ObjectType>> typed;
+    for (const auto& o : objects) {
+      typed.emplace_back(o, o.schema_path.empty() ? hardcharger::authz::ObjectType::kSchema
+                                                  : hardcharger::authz::ObjectType::kTable);
+    }
+    auto lists = RbacStore::Open("memory");
+    auto rows = RbacStore::Open("memory");
+    ASSERT_TRUE(lists.ok() && rows.ok());
+    ASSERT_TRUE((*lists)->Write([&](StoreTransaction& txn) { return txn.AdoptNames(typed, typed, "srv'a"); }).ok());
+    ASSERT_TRUE((*rows)->Write([&](StoreTransaction& txn) -> arrow::Status {
+                        for (const auto& [object, type] : typed) {
+                          OwnerRecord owner;
+                          owner.object = object;
+                          owner.type = type;
+                          owner.owner_kind = OwnerKind::kSystem;
+                          ARROW_RETURN_NOT_OK(txn.UpsertOwner(owner));
+                          ARROW_RETURN_NOT_OK(txn.AddHolder(object, type, "srv'a"));
+                        }
+                        return arrow::Status::OK();
+                      }).ok());
+    auto from_lists = (*lists)->Load();
+    auto from_rows = (*rows)->Load();
+    ASSERT_TRUE(from_lists.ok() && from_rows.ok());
+    const auto expected = HoldersAndOwners(**from_rows, objects);
+    EXPECT_EQ(HoldersAndOwners(**from_lists, objects), expected) << "filler " << filler;
+    EXPECT_EQ(Owners(**from_lists), Owners(**from_rows)) << "filler " << filler;
+    for (const auto& line : expected) EXPECT_FALSE(Has(line, "owner=none")) << line;
+
+    // Read back as one list: every name, owned and held; a name never recorded, absent.
+    std::vector<std::string> keys;
+    for (const auto& [object, type] : typed) keys.push_back(OwnerKey(type, object));
+    keys.push_back(OwnerKey(hardcharger::authz::ObjectType::kTable, ObjectPath{"pgc", {"app"}, "never"}));
+    std::map<std::string, StoreTransaction::NameState> state;
+    ASSERT_TRUE((*lists)->Write([&](StoreTransaction& txn) -> arrow::Status {
+                        ARROW_ASSIGN_OR_RAISE(state, txn.ReadNameState(keys));
+                        return arrow::Status::OK();
+                      }).ok());
+    EXPECT_EQ(state.size(), typed.size()) << "filler " << filler;
+    for (std::size_t i = 0; i < typed.size(); ++i) {
+      const auto it = state.find(keys[i]);
+      ASSERT_NE(it, state.end()) << keys[i];
+      EXPECT_TRUE(it->second.owned) << keys[i];
+      EXPECT_EQ(it->second.holders, std::set<std::string>{"srv'a"}) << keys[i];
+    }
+  }
+}
+
+TEST(StoreNames, PendingAttachmentsKeepIndependentHolderIdentitiesUntilTheyEnd) {
+  using hardcharger::authz::ObjectType;
+  auto pending = std::make_shared<hardcharger::authz::PendingAttachments>();
+  auto servers = std::make_shared<hardcharger::authz::ServerState>();
+  servers->shared_store = servers->cluster_mode = true;
+  auto owner = Owner("sample", "owner");
+  Snapshot snap(1, {}, {}, {}, {}, {owner});
+  snap.SetServerState(servers);
+  snap.SetLocalHolder("this-server");
+  snap.SetPendingAttachments(pending);
+  const auto key = hardcharger::authz::OwnerKey(ObjectType::kTable, owner.object);
+  snap.SetHolders({{key, {owner.object, ObjectType::kTable, {"shared-source"}}}});
+  auto conflict = [&] { return snap.ConflictHere(ObjectType::kTable, owner.object); };
+
+  EXPECT_FALSE(conflict());
+  const auto first = pending->Begin("DB");
+  EXPECT_TRUE(conflict());  // catalog is visible before its identity has been established
+  pending->Classified(first, "db", "shared-source");
+  EXPECT_FALSE(conflict());  // the original owner's data
+  const auto sibling = pending->Begin("unrelated");
+  EXPECT_FALSE(conflict());
+  const auto replacement = pending->Begin("db");
+  pending->Classified(replacement, "db", "");
+  EXPECT_TRUE(conflict());  // independently attached, local data
+  pending->End(sibling);
+  pending->End(first);
+  EXPECT_TRUE(conflict());
+  pending->End(replacement);
+  EXPECT_FALSE(conflict());
+}
+
+TEST(StoreNames, LakeCatalogsAndTheirNamedMetadataShareAnInspectionScope) {
+  hardcharger::authz::PendingAttachments pending;
+  pending.NoteMetadata("lake_a", "custom_meta");
+  const auto changing = pending.Begin("lake_b", "custom_meta");
+  EXPECT_FALSE(pending.MayList("lake_a", 0));
+  EXPECT_TRUE(pending.MayList("lake_a", changing));
+  EXPECT_FALSE(pending.MayList("custom_meta", 0));
+  EXPECT_TRUE(pending.MayList("lake_b", changing));
+  EXPECT_TRUE(pending.MayList("unrelated", 0));
+  const auto direct = pending.Begin("custom_meta");
+  EXPECT_FALSE(pending.MayList("lake_a", 0));
+  EXPECT_FALSE(pending.MayList("lake_b", changing));
+  // The public lake commits while another transaction still changes the
+  // metadata. Its OID can be checked and its relationship retained without
+  // expanding schemas through that transaction's catalog.
+  {
+    auto identity = pending.Inspect("lake_b", changing, hardcharger::authz::PendingAttachments::InspectionKind::kIdentity);
+    ASSERT_TRUE(identity);
+    EXPECT_FALSE(pending.Inspect("lake_b", changing));
+    pending.NoteMetadata("lake_b", "custom_meta");
+  }
+  pending.End(changing);
+  EXPECT_FALSE(pending.MayList("lake_b", 0));
+  pending.End(direct);
+  EXPECT_TRUE(pending.MayList("lake_a", 0));
+  EXPECT_TRUE(pending.MayList("lake_b", 0));
 }
 
 // Callers take turns at the store in the order they asked. A line far longer than the

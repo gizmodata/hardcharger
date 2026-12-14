@@ -1,6 +1,5 @@
-// Small helpers over DuckDB's C++ API for the access-control module, the one part of
-// Hardcharger that uses DuckDB's internal headers. Everything else talks to DuckDB
-// through its v2 C API (duckdb_v2.h).
+// Small helpers over DuckDB's C++ API for the access-control module. The distributed
+// planner also uses internal headers to preserve bound aggregate-state metadata.
 #pragma once
 
 #include <duckdb.hpp>

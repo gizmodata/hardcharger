@@ -12,6 +12,8 @@ export const maxResultBytes = 64 * 1024 * 1024;
 /** What running one statement gives back: the parts of the client's ResultStream used here. */
 export interface StatementStream extends AsyncIterable<RecordBatch> {
   readonly statementId?: string;
+  /** null: confirmed local; undefined: unsupported or unavailable. */
+  distribution?(): Promise<string | null | undefined>;
   rowsAffected(): Promise<number | null | undefined>;
   schema(): Promise<Schema>;
   close(): Promise<void>;
@@ -26,6 +28,7 @@ export type Execute = (
 export interface StatementRun {
   /** Ad-hoc Chargewire statement ID: also this execution's instrumentation ID. */
   executionId?: string;
+  distribution?: string | null;
   index: number;
   sql: string;
   status: "rows" | "update" | "error" | "cancelled" | "not-run";
@@ -179,6 +182,13 @@ export async function runScript(options: {
     const executionId = stream?.statementId ?? (ChargewireError.is(run.error) ? run.error.statementId : undefined);
     if (executionId) run.executionId = executionId;
     run.elapsedMs = now() - at;
+    if (run.status === "rows" || run.status === "update") {
+      try {
+        run.distribution = await stream?.distribution?.();
+      } catch {
+        /* Metadata cannot fail a successful query. */
+      }
+    }
     await options.afterStatement?.(run);
     if (stoppedAt !== undefined) break;
   }

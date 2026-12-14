@@ -4,15 +4,12 @@
 // auth, If-None-Match/304, JSON POST, millisecond timeouts, TLS files), against a loopback
 // server.
 #include <gtest/gtest.h>
+#include <boost/asio.hpp>
+#include <boost/beast/http/error.hpp>
 #include <openssl/ssl.h>
 
+#include <array>
 #include <atomic>
-#include <boost/asio/buffers_iterator.hpp>
-#include <boost/asio/ip/tcp.hpp>
-#include <boost/asio/read.hpp>
-#include <boost/asio/read_until.hpp>
-#include <boost/asio/streambuf.hpp>
-#include <boost/asio/write.hpp>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -128,6 +125,52 @@ bool HasHeader(const std::string& request, const std::string& line) {
 }
 
 }  // namespace
+
+// A posted spec may be larger than the usual JSON control reply. Only the
+// request carrying its size may read the larger document.
+TEST(PeerHttp, ReadsALargeStageSpecWithinItsDeclaredSize) {
+  namespace asio = boost::asio;
+  using tcp = asio::ip::tcp;
+  const std::string payload = R"({"names":")" + std::string(8 * 1024 * 1024, 'x') + R"("})";
+  const std::string header = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(payload.size()) + "\r\n\r\n";
+
+  auto fetch = [&](uint64_t limit) {
+    asio::io_context io;
+    tcp::acceptor listener(io, {asio::ip::address_v4::loopback(), 0});
+    tcp::socket connection(io);
+    asio::streambuf request;
+    listener.async_accept(connection, [&](boost::system::error_code error) {
+      if (error) return;
+      asio::async_read_until(connection, request, "\r\n\r\n", [&](boost::system::error_code read_error, size_t) {
+        if (read_error) return;
+        asio::async_write(connection, std::array{asio::buffer(header), asio::buffer(payload)},
+                          [](boost::system::error_code, size_t) {});
+      });
+    });
+    const auto port = listener.local_endpoint().port();
+    std::jthread serve([&](std::stop_token stop) {
+      std::stop_callback shutdown(stop, [&] { io.stop(); });
+      io.run();
+    });
+    hardcharger::PeerHttpOptions options;
+    options.allow_plaintext = true;
+    options.mint_token = [](const std::string&) { return "fixture"; };
+    options.max_response_bytes = limit;
+    return hardcharger::PeerHttpPost("http://127.0.0.1:" + std::to_string(port) + "/posted-spec", options);
+  };
+
+  auto result = fetch(payload.size());
+  ASSERT_EQ(result.status, 200);
+  ASSERT_EQ(result.body.size(), payload.size());
+  EXPECT_TRUE(result.body == payload);
+  try {
+    fetch(0);  // Ordinary responses retain the default limit.
+    FAIL() << "an ordinary control reply exceeded its body limit";
+  } catch (const std::runtime_error& error) {
+    const boost::system::error_code expected = boost::beast::http::error::body_limit;
+    EXPECT_NE(std::string(error.what()).find(expected.message()), std::string::npos);
+  }
+}
 
 TEST(SystemCaCerts, RespectsSslCertFileEnv) {
   const auto bundle = std::filesystem::temp_directory_path() / ("hc_ca_" + std::to_string(hardcharger::ProcessId()) + ".pem");
@@ -297,4 +340,19 @@ TEST(HttpRequestOptions, RefusesUnusableTlsFiles) {
   options.tls.client_cert_file = "/nonexistent/client.pem";
   options.tls.client_key_file = "/nonexistent/client.key";
   EXPECT_THROW(hardcharger::HttpGet("https://127.0.0.1:1/", options), std::invalid_argument);
+}
+
+// The Host header names the port unless it is the scheme's default, and brackets an IPv6
+// literal (RFC 9110 section 7.2); a provider that builds URLs from Host relies on both.
+TEST(HostHeader, NamesANonDefaultPortAndBracketsIpv6) {
+  using hardcharger::HostHeader;
+  EXPECT_EQ(HostHeader("idp.example.test", "80", false), "idp.example.test");
+  EXPECT_EQ(HostHeader("idp.example.test", "443", true), "idp.example.test");
+  EXPECT_EQ(HostHeader("idp.example.test", "443", false), "idp.example.test:443");
+  EXPECT_EQ(HostHeader("idp.example.test", "80", true), "idp.example.test:80");
+  EXPECT_EQ(HostHeader("127.0.0.1", "55348", false), "127.0.0.1:55348");
+  EXPECT_EQ(HostHeader("127.0.0.1", "8443", true), "127.0.0.1:8443");
+  EXPECT_EQ(HostHeader("::1", "8080", false), "[::1]:8080");
+  EXPECT_EQ(HostHeader("2001:db8::7", "443", true), "[2001:db8::7]");
+  EXPECT_EQ(HostHeader("idp.example.test", "", true), "idp.example.test");
 }

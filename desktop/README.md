@@ -149,6 +149,10 @@ x64/Arm64. Linux packaging and testing are follow-up work.
 - Settings groups, option names, defaults, and descriptions come from the bundled server's
   `--print-options-json`. Custom values are type-checked before saving; the server performs
   semantic validation at its next start. Settings can change while the server is stopped.
+- Standalone / Join changes `cluster_enabled`, preserving the saved cluster fields and
+  credential-store key. Disabled cluster settings survive YAML import/export and app
+  reloads; re-enabling validates membership/transport before joining on the next start.
+  Older configs without the boolean still join when `cluster_port` is nonzero.
 - Import YAML shows a review before replacing custom values. Unknown keys, duplicate keys,
   wrong types, oversized documents, and desktop-managed options are rejected. Exports
   include the port and custom public server options, and omit secrets. Importing an export

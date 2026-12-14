@@ -13,6 +13,9 @@
 // on the thread that runs it, and the engine marks that thread with its session.
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include <duckdb_v2.h>
 
 namespace hardcharger {
@@ -20,5 +23,13 @@ namespace hardcharger {
 struct Runtime;
 
 void RegisterSqlFunctions(duckdb_v2_connection_handle connection, Runtime& runtime);
+
+// Whether an error says a node of the cluster could not be reached at all (killed, frozen past
+// cluster_node_timeout_seconds, cut off, draining), as against an error the statement raised.
+bool ClusterNodeUnreachable(const std::string& error);
+// The node an error that ClusterNodeUnreachable accepts says was lost (the one it names last,
+// where the error began), among `nodes` and other than `self`; none when it names none.
+std::vector<std::string> ClusterLostNodeNamedIn(const std::string& error, const std::vector<std::string>& nodes,
+                                                const std::string& self);
 
 }  // namespace hardcharger

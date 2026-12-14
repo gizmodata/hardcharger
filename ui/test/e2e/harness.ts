@@ -6,7 +6,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import type { Server } from "node:http";
 import net from "node:net";
@@ -365,6 +365,15 @@ async function startServer(o: {
         const t = setTimeout(() => child.kill("SIGKILL"), 5000);
         await new Promise((r) => child.once("exit", r));
         clearTimeout(t);
+      }
+      // Kept with the run's results (CI uploads test-results/), so a test that failed on the
+      // server's side, or hung on a request, can be read against what the server logged.
+      try {
+        const results = path.resolve(import.meta.dirname, "../../test-results");
+        mkdirSync(results, { recursive: true });
+        writeFileSync(path.join(results, `hardcharger-server-${port}.log`), log);
+      } catch {
+        // a log that can't be kept must not fail the run
       }
       rmSync(work, { recursive: true, force: true });
     },

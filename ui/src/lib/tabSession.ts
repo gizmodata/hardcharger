@@ -16,10 +16,41 @@ import {
   ChargewireError,
 } from "@gizmodata/chargewire";
 
+import { internalQueryTag } from "./queryTags";
 import { setRoleSql } from "./roles";
 import { firstKeyword } from "./sql";
 import { actsAsSystemAdmin, isSystemAdminRefusal, mayChangeRole } from "./systemAdmin";
 import type { StatementStream } from "./script";
+
+export type DistributionMode = "off" | "auto" | "force";
+
+export function distributionMode(value: unknown): DistributionMode | undefined {
+  return value === "off" || value === "auto" || value === "force" ? value : undefined;
+}
+
+export type ProfileMode = "off" | "standard" | "detailed";
+
+export function profileMode(value: unknown): ProfileMode | undefined {
+  return value === "off" || value === "standard" || value === "detailed" ? value : undefined;
+}
+
+/** The session's effective query-profile mode (its own SET, else the server's). */
+export const profileSettingSql =
+  "SELECT value FROM hardcharger_settings() WHERE name = 'hardcharger.capture_query_profile'";
+
+/**
+ * What a session answers for its profile mode: the mode, or null when the server has no such
+ * setting (older servers, or a setting the server doesn't list).
+ */
+async function readProfile(conn: Connection): Promise<ProfileMode | null> {
+  const table = await conn.query(profileSettingSql, undefined, { queryTag: internalQueryTag });
+  return profileMode(table.get(0)?.toJSON()["value"]) ?? null;
+}
+
+/** The server refused to change the session's profile mode because the session is read-only. */
+export function isProfileRefusal(err: unknown): boolean {
+  return ChargewireError.is(err) && err.code === ErrorCode.readOnly;
+}
 
 export interface SessionInfo {
   /** The Chargewire session id. */
@@ -30,6 +61,8 @@ export interface SessionInfo {
   catalog: string;
   schema: string;
   idleTimeoutS: number | undefined;
+  /** Effective distribution mode; absent on standalone/older servers. */
+  distribution?: DistributionMode;
   /** The role it acts with ("": all of the user's roles), as this tab set it. */
   role: string;
   readOnly: boolean;
@@ -182,6 +215,10 @@ export class ReadOnlyRefusedError extends Error {
   }
 }
 
+function profileSetSql(mode: ProfileMode): string {
+  return `SET SESSION hardcharger.capture_query_profile = '${mode}'`;
+}
+
 export class TabSession {
   readonly #open: Opener;
   readonly #identify: Identify | undefined;
@@ -205,6 +242,18 @@ export class TabSession {
   #systemAdmin = false;
   /** What the session acts as may have changed since it was last asked: ask at the next read. */
   #askSystemAdmin = false;
+  /**
+   * The profile mode chosen in this tab's Profile control: set on every session the tab opens
+   * (a replacement too), so it outlives a lost session.
+   */
+  #profileChoice: ProfileMode | undefined;
+  /**
+   * The open session's profile mode, as it last answered: undefined when not read yet (or no
+   * session), null when the server has no such setting or refused to change it (a read-only session).
+   */
+  #profile: ProfileMode | null | undefined;
+  /** A statement may have changed the profile mode: read it at the next read. */
+  #askProfile = false;
 
   constructor(open: Opener, identify?: Identify) {
     this.#open = open;
@@ -316,6 +365,7 @@ export class TabSession {
           await conn.execute(setRoleSql(where.role));
           this.#role = where.role;
         }
+        await this.#startProfile(conn);
         return conn;
       });
       opening.catch(() => {
@@ -366,6 +416,7 @@ export class TabSession {
    */
   noteStatement(sql: string): void {
     const word = firstKeyword(sql);
+    if ((word === "SET" || word === "RESET") && /capture_query_profile/i.test(sql)) this.#askProfile = true;
     // Where and how statements run: a new session starts without it, so a run that finds the
     // session gone doesn't go again there (it could write to another schema's table).
     if (word === "USE" || word === "SET" || word === "RESET" || word === "PRAGMA") this.#settingsChanged = true;
@@ -397,16 +448,21 @@ export class TabSession {
     onProgress?: (doc: StatementDocument) => void,
   ): StatementStream {
     let submitted: { readonly statementId: string | undefined } | undefined;
+    let statement: StatementDocument | undefined;
     const opening = this.run(where, async (conn) => {
       const stream = conn.stream(sql, undefined, {
         signal,
         onProgress: (doc) => {
+          statement = doc;
           onProgress?.(doc);
         },
       });
       submitted = stream;
       try {
         await stream.rowsAffected();
+        // Read the protocol document while the stream still owns its server statement.
+        // Observability failures must not turn a successful query into a failure.
+        statement = await stream.statement().catch(() => statement);
       } catch (err) {
         await stream.close().catch(() => {});
         // Refused, perhaps because the session no longer acts as System Admin (or a SET
@@ -421,6 +477,11 @@ export class TabSession {
     return {
       get statementId() {
         return submitted?.statementId;
+      },
+      distribution: async () => {
+        await opening;
+        if (!statement) return undefined;
+        return statement.distribution ? JSON.stringify(statement.distribution) : null;
       },
       rowsAffected: async () => (await opening).rowsAffected(),
       schema: async () => (await opening).schema(),
@@ -457,6 +518,20 @@ export class TabSession {
         this.#askSystemAdmin = was || isSystemAdminRefusal(err);
       }
     }
+    if (this.#askProfile) {
+      this.#askProfile = false;
+      try {
+        this.#profile = await readProfile(conn);
+        // The tab's SQL set another mode: that is the session's now, and the choice is dropped.
+        if (this.#profile !== this.#profileChoice) this.#profileChoice = undefined;
+      } catch (err) {
+        if (isSessionGone(err)) throw err;
+        // A server without hardcharger_settings() has no such setting; an aborted transaction
+        // answers nothing: ask again at the next read.
+        if (doc.transaction === "none") this.#profile = null;
+        else this.#askProfile = true;
+      }
+    }
     this.#info = {
       id: doc.session_id,
       serverId: this.#serverId,
@@ -467,8 +542,98 @@ export class TabSession {
       catalog: typeof options["catalog"] === "string" ? options["catalog"] : "",
       schema: typeof options["schema"] === "string" ? options["schema"] : "",
       idleTimeoutS: doc.idle_timeout_s,
+      distribution: distributionMode(options["hardcharger_distribution"]),
     };
     return this.#info;
+  }
+
+  /**
+   * The mode this tab set on its session through setDistribution (with the session's id), so
+   * the control can tell "Auto, chosen here" from "the server's default, which is Auto".
+   */
+  #distributionChoice: { sessionId: string; mode: DistributionMode } | undefined;
+
+  /** The mode this tab chose for its current session; undefined: none (the server's default). */
+  get chosenDistribution(): DistributionMode | undefined {
+    const choice = this.#distributionChoice;
+    return choice && this.#info?.id === choice.sessionId ? choice.mode : undefined;
+  }
+
+  /**
+   * Changes only this tab's session, preserving its SQL and result sets. Undefined: back to
+   * the server's default (RESET SESSION).
+   */
+  async setDistribution(where: Where, mode: DistributionMode | undefined): Promise<void> {
+    if (mode !== undefined && !distributionMode(mode)) throw new Error("Invalid distribution mode");
+    const sql =
+      mode === undefined
+        ? "RESET SESSION hardcharger.distribution"
+        : `SET SESSION hardcharger.distribution = '${mode}'`;
+    await this.run(where, async (conn) => {
+      await conn.execute(sql);
+      this.noteStatement(sql);
+      const info = await this.#read(conn);
+      this.#distributionChoice = mode === undefined ? undefined : { sessionId: info.id, mode };
+    });
+  }
+
+  /** The tab's own profile choice; undefined: none (the session runs the server's mode). */
+  get profileChoice(): ProfileMode | undefined {
+    return this.#profileChoice;
+  }
+
+  /**
+   * The open session's own profile mode, when known: set here, or read after a SET or RESET of it
+   * in the tab's SQL. Undefined: the session runs the server's mode (or none is open). Null: the
+   * server has no such setting or refused to change it (a read-only session).
+   */
+  get profile(): ProfileMode | null | undefined {
+    return this.#conn ? this.#profile : undefined;
+  }
+
+  /**
+   * Sets the tab's profile mode: on the open session now, else on the session when it opens; and
+   * again on every session that replaces it. Not a setting the tab can lose (it is set again), so
+   * a lost session's run still goes again on a new one. A refusal because the session is
+   * read-only leaves the session as it was and the control hidden (profile null).
+   */
+  async setProfile(where: Where, mode: ProfileMode): Promise<void> {
+    if (!profileMode(mode)) throw new Error("Invalid profile mode");
+    if (!this.#conn) {
+      this.#profileChoice = mode;
+      return;
+    }
+    await this.run(where, async (conn) => {
+      try {
+        await conn.execute(profileSetSql(mode));
+      } catch (err) {
+        if (isProfileRefusal(err)) {
+          this.#profile = null;
+          this.#profileChoice = undefined;
+        }
+        throw err;
+      }
+      this.#profileChoice = mode;
+      this.#profile = mode;
+    });
+  }
+
+  /**
+   * A new session: set the tab's profile choice on it (if any). Without one it runs the server's
+   * mode, which the control reads on its own connection: reading a session runs no statement in it.
+   */
+  async #startProfile(conn: Connection): Promise<void> {
+    this.#profile = undefined;
+    this.#askProfile = false;
+    const choice = this.#profileChoice;
+    if (!choice) return;
+    try {
+      await conn.execute(profileSetSql(choice));
+      this.#profile = choice;
+    } catch (err) {
+      if (isSessionGone(err)) throw err;
+      if (isProfileRefusal(err)) this.#profile = null;
+    }
   }
 
   /**

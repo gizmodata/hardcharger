@@ -57,8 +57,29 @@ export interface UploadResult {
 /** The catalog and schema a session is on. */
 export async function sessionWhere(conn: Connection): Promise<{ catalog: string; schema: string }> {
   const row = (await conn.query("SELECT current_database() AS c, current_schema() AS s")).get(0)?.toJSON() as
-    { c?: string; s?: string } | undefined;
-  return { catalog: row?.c ?? "", schema: row?.s ?? "main" };
+    { c?: unknown; s?: unknown } | undefined;
+  // The server's answer, never an assumed "main".
+  if (typeof row?.c !== "string" || !row.c || typeof row.s !== "string" || !row.s) {
+    throw new Error("The server did not say which catalog and schema the session is on.");
+  }
+  return { catalog: row.c, schema: row.s };
+}
+
+/**
+ * Where a table lands on an upload's session when the dialog leaves names to the session:
+ * `session` is the session's own catalog and schema; `target` is where a table goes in
+ * `catalog` ("": the session's) when no schema is named, as the server resolves it (USE of that
+ * catalog, then current_schema()). The upload runs the same steps, so the dialog's label and
+ * the upload agree.
+ */
+export async function resolveDefaults(
+  conn: Connection,
+  catalog: string,
+): Promise<{ session: { catalog: string; schema: string }; target: { catalog: string; schema: string } }> {
+  const session = await sessionWhere(conn);
+  if (!catalog || catalog === session.catalog) return { session, target: session };
+  await conn.execute(`USE ${quoteIdentifier(catalog)}`);
+  return { session, target: await sessionWhere(conn) };
 }
 
 /** Whether a table (or view) by that name is listed there, as the user may see it. */
@@ -130,9 +151,9 @@ export async function runUpload(options: {
 }): Promise<UploadResult> {
   const { conn, target, signal, onProgress } = options;
   const started = performance.now();
-  const here = await sessionWhere(conn);
+  const here = target.schema ? await sessionWhere(conn) : (await resolveDefaults(conn, target.catalog)).target;
   const catalog = target.catalog || here.catalog;
-  const schema = target.schema || here.schema || "main";
+  const schema = target.schema || here.schema;
   const table = target.table.trim();
   const shown = `${catalog}.${schema}.${table}`;
   const exists = await tableExists(conn, catalog, schema, table);

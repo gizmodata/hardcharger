@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <cstdio>
 #include <string_view>
 #include <vector>
 
@@ -23,9 +24,18 @@ namespace hardcharger {
 // page on Windows, and DuckDB's (and the config's) paths are UTF-8.
 std::filesystem::path PathFromUtf8(const std::string& text);
 std::string Utf8Path(const std::filesystem::path& path);  // generic form ('/' separators)
+std::string Utf8NativePath(const std::filesystem::path& path);  // native separators
+// std::fopen of a UTF-8 path (on Windows, _wfopen: fopen reads the ANSI code page).
+std::FILE* OpenFileUtf8(const std::string& path, const char* mode);
 
 // An environment variable as UTF-8; nullopt when unset.
 std::optional<std::string> EnvUtf8(const char* name);
+// The process's command-line arguments as UTF-8. On Windows `argv` is in the ANSI code page
+// (a path with "é" is no UTF-8 there, and one with a character the code page lacks is lost),
+// so they are read again from the wide command line; elsewhere they are `argv`. Arguments
+// that are not the process's own (an embedding application's, hardcharger_server_start) are
+// taken as given, in UTF-8, on every platform.
+std::vector<std::string> Utf8Arguments(int argc, char** argv);
 // For tests: sets (or, with nullopt, removes) an environment variable.
 void SetEnv(const char* name, const std::optional<std::string>& value);
 
@@ -39,8 +49,8 @@ bool HomeFromEnvironment();
 bool IsWritableDirectory(const std::string& path);
 
 // A new directory only this user can use, named `prefix` plus a random suffix, in the
-// system's temporary directory (mkdtemp). Throws when it can't be made.
-std::string MakePrivateTempDirectory(const std::string& prefix);
+// supplied parent, or the system temporary directory when empty. Throws on failure.
+std::string MakePrivateTempDirectory(const std::string& prefix, const std::string& parent = {});
 
 std::tm UtcTime(std::time_t seconds);
 int64_t ProcessId();

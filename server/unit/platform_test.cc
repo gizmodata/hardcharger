@@ -1,3 +1,8 @@
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#endif
+
 // The CPU model hardcharger_server_info() and the instances row report on Linux, from
 // /proc/cpuinfo's text: x86's "model name", a board's "Model", and ARM's implementer and
 // part ids, which is all most ARM kernels give (AWS Graviton, Azure Cobalt).
@@ -201,6 +206,42 @@ TEST(RaiseOpenFileLimit, RaisesALowSoftLimitToTheHardLimit) {
   setrlimit(RLIMIT_NOFILE, &original);
 }
 #endif
+
+TEST(PrivateDirectory, CustomParentIsPreservedAndChildrenAreIsolated) {
+  const auto parent = hardcharger::MakePrivateTempDirectory("hc-private-test-");
+  const auto first = hardcharger::MakePrivateTempDirectory("child-", parent);
+  const auto second = hardcharger::MakePrivateTempDirectory("child-", parent);
+  EXPECT_NE(first, second);
+  EXPECT_EQ(hardcharger::PathFromUtf8(first).parent_path(), hardcharger::PathFromUtf8(parent));
+  EXPECT_TRUE(hardcharger::IsWritableDirectory(first));
+#ifndef _WIN32
+  EXPECT_EQ(std::filesystem::status(hardcharger::PathFromUtf8(first)).permissions() & std::filesystem::perms::all,
+            std::filesystem::perms::owner_all);
+#else
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  PACL dacl = nullptr;
+  ASSERT_EQ(GetNamedSecurityInfoW(hardcharger::PathFromUtf8(first).c_str(), SE_FILE_OBJECT,
+                                 DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &descriptor), ERROR_SUCCESS);
+  SECURITY_DESCRIPTOR_CONTROL control = 0;
+  DWORD revision = 0;
+  EXPECT_TRUE(GetSecurityDescriptorControl(descriptor, &control, &revision));
+  EXPECT_TRUE(control & SE_DACL_PROTECTED);
+  ASSERT_NE(dacl, nullptr);
+  EXPECT_EQ(dacl->AceCount, 1);
+  void* ace = nullptr;
+  ASSERT_TRUE(GetAce(dacl, 0, &ace));
+  const auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(ace);
+  EXPECT_EQ(allowed->Header.AceType, ACCESS_ALLOWED_ACE_TYPE);
+  EXPECT_EQ(allowed->Header.AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE),
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE);
+  EXPECT_EQ(allowed->Mask, FILE_ALL_ACCESS);
+  LocalFree(descriptor);
+#endif
+  std::filesystem::remove_all(hardcharger::PathFromUtf8(first));
+  EXPECT_TRUE(std::filesystem::is_directory(hardcharger::PathFromUtf8(parent)));
+  EXPECT_TRUE(std::filesystem::is_directory(hardcharger::PathFromUtf8(second)));
+  std::filesystem::remove_all(hardcharger::PathFromUtf8(parent));
+}
 
 // The init SQL runs on a thread with the statement threads' stack (engine.cc): the main
 // thread has 1 MB on Windows, an embedding's thread 512 KB on macOS and iOS.

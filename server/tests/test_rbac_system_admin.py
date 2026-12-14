@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from conftest import CLIENT_BINARY, clean_environment, protected_system_file
+from conftest import CLIENT_BINARY, TIMEOUT_SCALE, clean_environment, protected_system_file
 from rbac import ChargewireError, Client, expect_allowed, expect_blocked, mint, start_rbac_server
 
 ELEVATE = "SET ROLE SYSTEM ADMIN"
@@ -775,6 +775,13 @@ def test_who_holds_it_and_which_sessions_act_as_one(world):
         other = world.server.user(name="alice")
         assert {r["session_id"] for r in rows(client=other, sql=listing)} == {other.session_id}, view
         other.close()
+        # A closed session leaves the listings once the server has torn it down, which can
+        # come a moment after the close answered: wait, or the next view's two listings
+        # (the administrator's, then alice's) can straddle that moment (issue #84).
+        deadline = time.monotonic() + 15 * TIMEOUT_SCALE
+        while other.session_id in {r["session_id"] for r in rows(client=admin, sql=listing)}:
+            assert time.monotonic() < deadline, f"a closed session stayed in {view}"
+            time.sleep(0.05)
     # The moment it stops, the views say so.
     expect_allowed(client=alice, sql="RESET ROLE")
     assert rows(client=admin, sql="SELECT count(*) AS n FROM hardcharger_sessions() WHERE system_admin") == [{"n": 0}]
@@ -1058,9 +1065,16 @@ def test_a_statement_waiting_in_the_queue_is_asked_when_it_runs(launcher, store)
         expect_allowed(client=admin, sql=sql)
     bob = server.user(name="bob")
 
-    def state_of(session) -> str:
-        return one(client=admin, sql=f"SELECT state FROM hardcharger_active_connections() "
+    def at_admission(session, statement_id: str, state: str) -> bool:
+        return one(client=admin, sql=f"SELECT state = '{state}' AND statement IS NOT NULL "
+                                     f"AND statement_id = '{statement_id}' FROM hardcharger_active_connections() "
                                      f"WHERE session_id = '{session.session_id}'")
+
+    def wait_at_admission(session, statement_id: str, state: str) -> None:
+        deadline = time.monotonic() + 30
+        while not at_admission(session=session, statement_id=statement_id, state=state):
+            assert time.monotonic() < deadline, (session.session_id, statement_id, state)
+            time.sleep(0.05)
 
     def queued_read(revoke: bool) -> dict:
         """alice's read of vault, queued behind bob's statement while she acts as System
@@ -1070,16 +1084,12 @@ def test_a_statement_waiting_in_the_queue_is_asked_when_it_runs(launcher, store)
         # (An administrator's statements skip the queue unless it says otherwise.)
         expect_allowed(client=alice, sql="SET hardcharger.bypass_queue = false")
         holder = bob.submit(sql="SELECT count(*) FROM range(10000000000) a, range(1000) b")
-        deadline = time.monotonic() + 30
-        while state_of(session=bob) != "running" and time.monotonic() < deadline:
-            time.sleep(0.05)
+        wait_at_admission(session=bob, statement_id=holder, state="running")
         waiting = alice.submit(sql="SELECT secret FROM vault")
-        while state_of(session=alice) != "queued" and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert state_of(session=alice) == "queued"
+        wait_at_admission(session=alice, statement_id=waiting, state="queued")
         if revoke:
             expect_allowed(client=admin, sql="REVOKE SYSTEM ADMIN FROM alice")
-        assert state_of(session=alice) == "queued"
+        assert at_admission(session=alice, statement_id=waiting, state="queued")
         expect_allowed(client=admin, sql=f"SELECT hardcharger_cancel('{bob.session_id}')")
         bob.wait(statement_id=holder)
         return alice.wait(statement_id=waiting)

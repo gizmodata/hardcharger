@@ -9,6 +9,9 @@
 
 #include "duckdb_v2.hpp"
 #include "sql_text.hpp"
+#include "internal_sql.hpp"
+#include "duckdb_session.hpp"
+#include <arrow/api.h>
 
 using hardcharger::ParseKillSession;
 using hardcharger::ParseSettingCommand;
@@ -43,6 +46,12 @@ class SqlText : public ::testing::Test {
     auto pieces = SplitStatements(connection_.get(), sql_);
     if (pieces.size() != 1) return std::nullopt;
     return ParseSettingCommand(pieces[0]);
+  }
+  std::optional<hardcharger::ClusterSettingCommand> ClusterSetting(const std::string& sql) {
+    sql_ = sql;
+    auto pieces = SplitStatements(connection_.get(), sql_);
+    if (pieces.size() != 1) return std::nullopt;
+    return hardcharger::ParseClusterSettingCommand(pieces[0]);
   }
   std::optional<std::string> Kill(const std::string& sql) {
     sql_ = sql;
@@ -146,4 +155,79 @@ TEST_F(SqlText, KillSessionCommands) {
   EXPECT_EQ(Kill("KILL SESSION '" + long_id + "'"), long_id);
   EXPECT_EQ(Kill("KILL SESSION " + long_id), long_id);
   EXPECT_EQ(Kill("KILL SESSION " + long_id + " ;x"), std::nullopt);  // (two statements: not one command)
+}
+
+TEST_F(SqlText, InternalFilenameBindsPreservePredicatesAndReuseValues) {
+  const std::string sql = "SELECT filename, COALESCE(filename NOT IN ('a''b.parquet', '雪.parquet'), TRUE) AS takes "
+                          "FROM (VALUES ('a''b.parquet'), ('雪.parquet'), ('other'), (NULL)) AS f(filename) "
+                          "WHERE filename IN ('a''b.parquet', '雪.parquet') OR filename IS NULL";
+  const auto bound = hardcharger::BindInternalSql(connection_.get(), sql);
+  ASSERT_TRUE(bound.parameters.is_object());
+  EXPECT_EQ(bound.parameters.as_object().size(), 2);
+  EXPECT_NE(bound.sql.find("NOT IN ($hc_file_1, $hc_file_2)"), std::string::npos);
+  chargewire_duckdb::DuckDBSession session(instance_.get(), 1024);
+  const auto original = session.Execute(sql, {}).rows->ToTable().ValueOrDie();
+  const auto actual = session.Execute(bound.sql, bound.parameters).rows->ToTable().ValueOrDie();
+  EXPECT_TRUE(original->Equals(*actual));
+}
+
+TEST_F(SqlText, InternalBindsRespectSqlBoundariesAndNestedSql) {
+  const std::string nested = "SELECT * FROM read_parquet('a.parquet') WHERE filename IN ('a.parquet')";
+  const auto bound = hardcharger::BindInternalSql(connection_.get(),
+      "SELECT * FROM hardcharger_cluster_fragments($body$" + nested + "$body$, 'a,b')");
+  EXPECT_EQ(bound.sql, "SELECT * FROM hardcharger_cluster_fragments($hc_sql_1, 'a,b')");
+  EXPECT_EQ(bound.parameters.as_object().at("hc_sql_1").as_string(), nested);
+  const auto copy = hardcharger::BindInternalSql(connection_.get(),
+      "COPY (SELECT * FROM read_parquet(['a.parquet', 'b.parquet'])) TO 'c.parquet' (FORMAT parquet)");
+  ASSERT_TRUE(copy.parameters.is_object());
+  EXPECT_EQ(copy.parameters.as_object().size(), 3);
+  const auto untouched = hardcharger::BindInternalSql(connection_.get(),
+      "SELECT '$hc_file_1', 'filename IN (''a'')' -- filename IN ('b')");
+  EXPECT_TRUE(untouched.parameters.is_null());
+  EXPECT_TRUE(hardcharger::BindInternalSql(connection_.get(), "SELECT * FROM read_parquet($path)").parameters.is_null());
+  EXPECT_TRUE(hardcharger::BindInternalSql(connection_.get(), "SELECT 1; SELECT * FROM read_parquet('a')").parameters.is_null());
+}
+
+TEST_F(SqlText, InternalParameterCaptureRedactsAndBoundsOnlyTheSnapshot) {
+  const auto bound = hardcharger::BindInternalSql(connection_.get(),
+      "SELECT * FROM read_parquet('https://u:secret@example.test/a.parquet?password=hidden')");
+  ASSERT_TRUE(bound.parameters.is_object());
+  EXPECT_NE(bound.parameters.as_object().begin()->value().as_string().find("secret"), std::string::npos);
+  const auto captured = boost::json::serialize(hardcharger::InternalParameters(bound));
+  EXPECT_EQ(captured.find("secret"), std::string::npos);
+  EXPECT_EQ(captured.find("hidden"), std::string::npos);
+  hardcharger::InternalStatement large{"SELECT $hc_file_1"};
+  large.parameters = boost::json::object{{"hc_file_1", std::string(5000, 'x')}};
+  const auto snapshot = hardcharger::InternalParameters(large);
+  EXPECT_TRUE(snapshot[0].as_object().at("truncated").as_bool());
+  EXPECT_EQ(large.parameters.as_object().at("hc_file_1").as_string().size(), 5000);
+  large.parameters = boost::json::object{{"hc_file_1", std::string(4095, 'x') + "湖.parquet"}};
+  const auto unicode = hardcharger::InternalParameters(large);
+  EXPECT_EQ(unicode[0].as_object().at("value").as_string(), std::string(4095, 'x') + "…");
+  EXPECT_NO_THROW(boost::json::parse(boost::json::serialize(unicode)));
+}
+
+TEST_F(SqlText, ClusterSettingSuffixUsesTokensAndRequiresExplicitGlobal) {
+  for (const auto* sql : {"SET GLOBAL threads = 4 ON CLUSTER", "reset global threads on cluster",
+                           "SET GLOBAL hardcharger.cluster_spill_directory TO '/nvme/ON CLUSTER' ON /*comment*/ CLUSTER;",
+                           "SET GLOBAL threads = 2 /* ON CLUSTER */ ON CLUSTER -- tail"}) {
+    auto command = ClusterSetting(sql);
+    ASSERT_TRUE(command) << sql;
+    EXPECT_TRUE(command->error.empty()) << command->error;
+    EXPECT_FALSE(command->sql.empty());
+  }
+  EXPECT_EQ(ClusterSetting("SET GLOBAL threads = 4 ON CLUSTER")->sql, "SET GLOBAL threads = 4 ");
+  for (const auto* sql : {"SET threads=4 ON CLUSTER", "SET SESSION threads=4 ON CLUSTER",
+                           "RESET threads ON CLUSTER", "SET GLOBAL threads ON CLUSTER",
+                           "SET GLOBAL threads= ON CLUSTER", "RESET GLOBAL threads=4 ON CLUSTER",
+                           "SET GLOBAL ON CLUSTER"}) {
+    auto command = ClusterSetting(sql);
+    ASSERT_TRUE(command) << sql;
+    EXPECT_FALSE(command->error.empty()) << sql;
+  }
+  for (const auto* sql : {"SET GLOBAL threads = 4", "SET GLOBAL search_path = 'ON CLUSTER'",
+                           "SET GLOBAL search_path = $$ON CLUSTER$$", "SELECT 1 AS cluster",
+                           "SET GLOBAL threads=4 /* ON CLUSTER */", "SET GLOBAL search_path = \"ON CLUSTER\""}) {
+    EXPECT_FALSE(ClusterSetting(sql)) << sql;
+  }
 }

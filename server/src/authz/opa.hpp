@@ -27,6 +27,7 @@ class PolicyService {
   bool tls_ = false;
   std::string host_;
   std::string port_;
+  std::string host_header_;  // what the request's Host header says: the port too unless it's the default
   std::string target_;
   std::chrono::milliseconds timeout_;
 };

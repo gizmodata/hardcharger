@@ -1,0 +1,42 @@
+# The client port, for clients. The cluster port and the exchange port are on the headless Service only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hardcharger.fullname" . }}
+  labels:
+    {{- include "hardcharger.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  # A Chargewire session lives on one node: keep a client on the node it started with.
+  sessionAffinity: ClientIP
+  selector:
+    {{- include "hardcharger.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: chargewire
+      port: {{ .Values.server.port }}
+      targetPort: chargewire
+---
+# Stable per-node names (<pod>.<this>.<namespace>.svc): what node certificates carry and
+# what the peer list names. Never exposed beyond the cluster network.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hardcharger.headless" . }}
+  labels:
+    {{- include "hardcharger.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "hardcharger.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: cluster
+      port: {{ .Values.cluster.port }}
+      targetPort: cluster
+    - name: exchange
+      port: {{ .Values.cluster.exchangePort }}
+      targetPort: exchange

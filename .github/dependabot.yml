@@ -47,6 +47,11 @@ updates:
     ignore:
       - dependency-name: "@gizmodata/chargewire"
       - dependency-name: xlsx
+      # TypeScript 7: typescript-eslint (ui's linter) accepts only TypeScript below 6.1 so far,
+      # so npm ci fails on 7. ui and desktop stay on one compiler. Drop this rule once
+      # typescript-eslint supports 7.
+      - dependency-name: typescript
+        versions: ["7.x"]
     groups:
       npm-minor-patch:
         update-types: [minor, patch]
@@ -125,6 +130,11 @@ updates:
     labels: [dependencies]
     commit-message:
       prefix: "Dependencies"
+    # OkHttp 5: okhttp-android 5.5 needs compileSdk 37 (the app compiles against 36, and CI
+    # installs only the android-36 platform). Drop this rule when the app moves to compileSdk 37.
+    ignore:
+      - dependency-name: com.squareup.okhttp3:okhttp
+        versions: ["5.x"]
     groups:
       gradle-minor-patch:
         update-types: [minor, patch]

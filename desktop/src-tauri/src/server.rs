@@ -241,6 +241,9 @@ fn network_password_short(network: &NetworkSettings) -> bool {
 // (paths, catalog names, roles, DuckDB memory/storage settings) as text fields.
 fn option_choices(name: &str) -> &'static [&'static str] {
     match name {
+        "cluster_role" => &["both", "coordinator", "worker"],
+        "cluster_distribution" => &["auto", "off", "force"],
+        "cluster_identity_source" => &["san_uri", "subject_cn"],
         "capture_query_profile" => &["off", "standard", "detailed"],
         "log_level" | "query_log_level" | "auth_log_level" | "session_log_level" => {
             &["debug", "info", "warning", "warn", "error"]
@@ -301,7 +304,6 @@ fn managed(name: &str) -> bool {
             | "metrics_bind_address"
             | "admin_username"
             | "admin_password"
-            | "secret_key"
             | "tls_cert"
             | "tls_key"
             | "log_file"
@@ -315,11 +317,27 @@ fn credential_store() -> Result<keyring::Entry, String> {
     // Tests never reach the app's own entry: a save test that got past its expected refusal
     // would otherwise overwrite (or ask the Keychain for) a real setup's stored secrets.
     let service = if cfg!(test) {
-        "com.gizmodata.hardcharger.desktop.test"
+        "com.gizmodata.hardcharger.desktop.test".to_string()
     } else {
-        "com.gizmodata.hardcharger.desktop.preview"
+        crate::remote_servers::keychain_service()
     };
-    keyring::Entry::new(service, "server-options").map_err(|e| e.to_string())
+    keyring::Entry::new(&service, "server-options").map_err(|e| e.to_string())
+}
+
+/// Keeps unusable saved settings beside the data (never deleted) and says where.
+fn set_aside_settings(directory: &Path, why: &str) -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let aside = directory.join(format!("settings.json.unusable-{seconds}"));
+    match fs::rename(directory.join("settings.json"), &aside) {
+        Ok(()) => format!(
+            "The saved settings {why}; they were kept as {} and the defaults are in use.",
+            aside.display()
+        ),
+        Err(_) => format!("The saved settings {why}; the defaults are in use."),
+    }
 }
 
 fn public_settings(settings: &Settings) -> Settings {
@@ -386,9 +404,20 @@ impl Server {
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
+        // Saved state that can't be read never keeps the app from opening: what can't be
+        // restored is left unset, and the dashboard says what and why (Status.error).
+        let mut notices: Vec<String> = Vec::new();
         let mut settings = match fs::read(directory.join("settings.json")) {
-            Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
-                .map_err(|e| format!("Invalid desktop settings: {e}"))?,
+            Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
+                Ok(settings) => settings,
+                Err(e) => {
+                    notices.push(set_aside_settings(
+                        &directory,
+                        &format!("could not be read ({e})"),
+                    ));
+                    Settings::default()
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e.to_string()),
         };
@@ -398,28 +427,60 @@ impl Server {
                 .values()
                 .any(|v| v.as_str() == Some(REDACTED))
         {
-            let stored = credential_store()?.get_password().map_err(|e| {
-                format!("Could not read server credentials from the OS credential store: {e}")
-            })?;
-            let secrets: BTreeMap<String, serde_json::Value> =
-                serde_json::from_str(&stored).map_err(|e| e.to_string())?;
-            for (name, value) in &mut settings.server_options {
-                if value.as_str() == Some(REDACTED) {
-                    *value = secrets
-                        .get(name)
-                        .ok_or_else(|| format!("Missing stored credential for {name}."))?
-                        .clone();
+            let secrets: BTreeMap<String, serde_json::Value> = match credential_store()
+                .and_then(|store| store.get_password().map_err(|e| e.to_string()))
+                .and_then(|stored| serde_json::from_str(&stored).map_err(|e| e.to_string()))
+            {
+                Ok(secrets) => secrets,
+                Err(e) => {
+                    notices.push(format!(
+                        "The stored server credentials could not be read from the OS credential store ({e})."
+                    ));
+                    BTreeMap::new()
+                }
+            };
+            let mut missing: Vec<String> = Vec::new();
+            settings.server_options.retain(|name, value| {
+                if value.as_str() != Some(REDACTED) {
+                    return true;
+                }
+                match secrets.get(name) {
+                    Some(stored) => {
+                        *value = stored.clone();
+                        true
+                    }
+                    None => {
+                        missing.push(name.clone());
+                        false
+                    }
+                }
+            });
+            if settings.network.password == REDACTED {
+                match secrets.get(NETWORK_PASSWORD).and_then(|v| v.as_str()) {
+                    Some(password) => settings.network.password = password.into(),
+                    None => {
+                        settings.network.password.clear();
+                        settings.network.enabled = false;
+                        missing.push(
+                            "the network administrator password (network access is off)".into(),
+                        );
+                    }
                 }
             }
-            if settings.network.password == REDACTED {
-                settings.network.password = secrets
-                    .get(NETWORK_PASSWORD)
-                    .and_then(|v| v.as_str())
-                    .ok_or("Missing stored network password.")?
-                    .into();
+            if !missing.is_empty() {
+                notices.push(format!(
+                    "No stored value was found for {}, so it is unset. Set it again in Settings.",
+                    missing.join(", ")
+                ));
             }
         }
-        settings.validate()?;
+        if let Err(e) = settings.validate() {
+            notices.push(set_aside_settings(
+                &directory,
+                &format!("are not valid ({e})"),
+            ));
+            settings = Settings::default();
+        }
         let output = Command::new(&binary)
             .arg("--version")
             .output()
@@ -447,7 +508,7 @@ impl Server {
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|value| value["network"].as_bool());
         let leftover = find_leftover(&directory);
-        let result = Self {
+        let mut result = Self {
             binary,
             directory,
             child: None,
@@ -455,7 +516,7 @@ impl Server {
             started: None,
             password: String::new(),
             settings,
-            error: None,
+            error: (!notices.is_empty()).then(|| notices.join(" ")),
             version,
             schema,
             settings_pending,
@@ -464,7 +525,15 @@ impl Server {
             local_admin: LocalAdmin::new(store),
             stop_deadlines: StopDeadlines::default(),
         };
-        result.validate_options(&result.settings)?;
+        if let Err(e) = result.validate_options(&result.settings) {
+            let notice =
+                set_aside_settings(&result.directory, &format!("do not suit this server ({e})"));
+            result.error = Some(match result.error.take() {
+                Some(earlier) => format!("{earlier} {notice}"),
+                None => notice,
+            });
+            result.settings = Settings::default();
+        }
         Ok(result)
     }
 
@@ -1417,6 +1486,55 @@ mod tests {
     }
 
     #[test]
+    fn saved_state_that_cannot_be_restored_never_keeps_the_app_from_opening() {
+        let Some(binary) = std::env::var_os("HARDCHARGER_DESKTOP_TEST_SERVER") else {
+            return;
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "hardcharger-unrestorable-test-{}",
+            random_secret().unwrap()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        // A stored secret the credential store no longer has (another app or a test replaced
+        // the entry): the rest loads, that one is unset, and the dashboard says so.
+        let saved = serde_json::json!({
+            "port": 31337,
+            "server_options": {"enable_instrumentation": true, "instrumentation_db_path": REDACTED}
+        });
+        fs::write(directory.join("settings.json"), saved.to_string()).unwrap();
+        let mut server = Server::new(binary.clone().into(), directory.clone()).unwrap();
+        assert!(!server
+            .settings
+            .server_options
+            .contains_key("instrumentation_db_path"));
+        assert_eq!(
+            server.settings.server_options.get("enable_instrumentation"),
+            Some(&serde_json::json!(true))
+        );
+        let error = server.status().unwrap().error.unwrap();
+        assert!(
+            error.contains("instrumentation_db_path") && error.contains("Set it again"),
+            "{error}"
+        );
+        drop(server);
+        // Settings that can't be read at all are kept aside, and the defaults are used.
+        fs::write(directory.join("settings.json"), b"{ not json").unwrap();
+        let mut server = Server::new(binary.into(), directory.clone()).unwrap();
+        assert!(server
+            .status()
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("could not be read"));
+        assert!(fs::read_dir(&directory).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("settings.json.unusable-")));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn unsaved_setup_blocks_start_across_relaunch_until_save_or_explicit_discard() {
         let Some(binary) = std::env::var_os("HARDCHARGER_DESKTOP_TEST_SERVER") else {
             return;
@@ -1868,6 +1986,212 @@ mod tests {
             .unwrap()
             .contains("private-test-value"));
         assert!(!is_secret("block_unredacted_secrets"));
+    }
+
+    #[test]
+    fn cluster_key_uses_the_credential_store_and_choices_are_validated() {
+        assert!(!managed("secret_key"));
+        assert!(is_secret("secret_key"));
+        let mut settings = Settings::default();
+        settings
+            .server_options
+            .insert("secret_key".into(), "synthetic-cluster-key".into());
+        assert_eq!(
+            public_settings(&settings).server_options["secret_key"],
+            REDACTED
+        );
+        assert_eq!(
+            settings_secrets(&settings)["secret_key"],
+            "synthetic-cluster-key"
+        );
+        for (name, value) in [
+            ("cluster_role", "both"),
+            ("cluster_distribution", "auto"),
+            ("cluster_identity_source", "san_uri"),
+        ] {
+            assert!(validate_option_choice(name, &value.into()).is_ok());
+            assert!(validate_option_choice(name, &"invalid".into()).is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_nodes_join_with_the_shared_key_without_writing_it_to_yaml() {
+        let Some(binary) = std::env::var_os("HARDCHARGER_DESKTOP_TEST_SERVER") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "hardcharger-cluster-desktop-{}",
+            random_secret().unwrap()
+        ));
+        let a_port = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b_port = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ports = [
+            a_port.local_addr().unwrap().port(),
+            b_port.local_addr().unwrap().port(),
+        ];
+        let key = random_secret().unwrap();
+        let mut nodes = Vec::new();
+        for i in 0..2 {
+            let mut server =
+                Server::new(binary.clone().into(), root.join(format!("node-{i}"))).unwrap();
+            server.settings.server_options = BTreeMap::from([
+                (
+                    "cluster_id".into(),
+                    "5f4a3a1e-7f0e-4c9f-9a7e-2f0c7a5a1d11".into(),
+                ),
+                ("cluster_node_name".into(), format!("desktop-{i}").into()),
+                ("cluster_port".into(), ports[i].into()),
+                (
+                    "cluster_advertise_url".into(),
+                    format!("http://127.0.0.1:{}", ports[i]).into(),
+                ),
+                (
+                    "cluster_peers".into(),
+                    serde_json::json!([format!("http://127.0.0.1:{}", ports[1 - i])]),
+                ),
+                ("cluster_insecure_peers".into(), true.into()),
+                ("secret_key".into(), key.clone().into()),
+            ]);
+            server.validate_options(&server.settings).unwrap();
+            nodes.push(server);
+        }
+        drop(a_port);
+        drop(b_port);
+        for node in &mut nodes {
+            start_on_a_free_port(node, "127.0.0.1");
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let node = &nodes[0];
+            let output = Command::new(node.client_binary())
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    &node.settings.port.to_string(),
+                    "--no-tls",
+                    "--username",
+                    node.username(),
+                    "--json",
+                    "-c",
+                    "SELECT count(*) AS alive_nodes FROM hardcharger_cluster_members() WHERE alive",
+                ])
+                .env("HARDCHARGER_PASSWORD", &node.password)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let text = String::from_utf8_lossy(&output.stdout);
+            if text.contains("\"alive_nodes\":2") || text.contains("\"alive_nodes\": 2") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cluster membership: {text}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        for node in &mut nodes {
+            assert!(!fs::read_to_string(node.directory.join("server.yaml"))
+                .unwrap()
+                .contains(&key));
+            node.stop().unwrap();
+        }
+        drop(nodes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_local_cluster_starts_its_workers_and_stops_them_with_the_server() {
+        let Some(binary) = std::env::var_os("HARDCHARGER_DESKTOP_TEST_SERVER") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "hardcharger-local-cluster-desktop-{}",
+            random_secret().unwrap()
+        ));
+        let mut server = Server::new(binary.into(), root.clone()).unwrap();
+        server.settings.server_options = BTreeMap::from([("local_cluster".into(), 3.into())]);
+        server.validate_options(&server.settings).unwrap();
+        start_on_a_free_port(&mut server, "127.0.0.1");
+        let query = |server: &Server, sql: &str| {
+            let output = Command::new(server.client_binary())
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    &server.settings.port.to_string(),
+                    "--no-tls",
+                    "--username",
+                    server.username(),
+                    "--json",
+                    "-c",
+                    sql,
+                ])
+                .env("HARDCHARGER_PASSWORD", &server.password)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).replace(' ', "")
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let text = query(
+                &server,
+                "SELECT count(*) AS alive_nodes FROM hardcharger_cluster_members() WHERE alive",
+            );
+            if text.contains("\"alive_nodes\":3") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "cluster membership: {text}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // The workers' client ports, from the server's own view of its local cluster.
+        let text = query(
+            &server,
+            "SELECT client_port FROM hardcharger_local_cluster() WHERE role = 'worker'",
+        );
+        let ports: Vec<u16> = text
+            .split("\"client_port\":")
+            .skip(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(ports.len(), 2, "{text}");
+        for port in &ports {
+            assert!(std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok());
+        }
+        // Every worker sits beside the app's database, and nothing of the cluster is in server.yaml.
+        assert!(
+            root.join("Hardcharger-local-cluster")
+                .join("node-2")
+                .is_dir()
+                || fs::read_dir(&root).unwrap().any(|e| e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with("-local-cluster"))
+        );
+        server.stop().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while ports
+            .iter()
+            .any(|port| std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok())
+        {
+            assert!(Instant::now() < deadline, "a worker outlived the server");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

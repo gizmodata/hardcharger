@@ -13,6 +13,21 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_PORT: u16 = 31337;
 const KEYCHAIN_SERVICE: &str = "com.gizmodata.hardcharger.desktop.preview";
 
+/// The app's keychain service. A run whose data folder is redirected (HARDCHARGER_DESKTOP_DATA_DIR:
+/// the end-to-end tests) keeps its secrets under a service of its own, named for that folder, so a
+/// test that saves settings never overwrites the user's stored credentials.
+pub fn keychain_service() -> String {
+    match std::env::var_os("HARDCHARGER_DESKTOP_DATA_DIR") {
+        Some(dir) => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            dir.hash(&mut hasher);
+            format!("{KEYCHAIN_SERVICE}.test-{:016x}", hasher.finish())
+        }
+        None => KEYCHAIN_SERVICE.into(),
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(from = "StoredRemoteServer")]
 pub struct RemoteServer {
@@ -243,13 +258,13 @@ pub struct Keychain;
 
 impl PasswordStore for Keychain {
     fn get(&self, account: &str) -> Result<Option<String>, String> {
-        ServiceKeychain(KEYCHAIN_SERVICE.into()).get(account)
+        ServiceKeychain(keychain_service()).get(account)
     }
     fn set(&self, account: &str, password: &str) -> Result<(), String> {
-        ServiceKeychain(KEYCHAIN_SERVICE.into()).set(account, password)
+        ServiceKeychain(keychain_service()).set(account, password)
     }
     fn delete(&self, account: &str) -> Result<(), String> {
-        ServiceKeychain(KEYCHAIN_SERVICE.into()).delete(account)
+        ServiceKeychain(keychain_service()).delete(account)
     }
 }
 

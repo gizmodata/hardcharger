@@ -13,6 +13,17 @@ test("server configuration YAML round-trips types and omits stored secrets", () 
   expect(parseConfiguration(exported, schema)).toEqual(publicOptions);
 });
 
+test("disabled cluster settings survive YAML export and import without the shared key", () => {
+  const clusterSchema = [...schema, option("cluster_enabled", "boolean"), option("cluster_port", "integer"),
+    option("cluster_peers", "list"), option("cluster_cert", "string"), option("secret_key", "string", false, true)];
+  const dormant = { cluster_enabled: false, cluster_port: 31338, cluster_peers: ["https://peer.example:31338"],
+    cluster_cert: "/cluster/node.pem", secret_key: "__HARDCHARGER_STORED_SECRET__" };
+  const exported = exportConfiguration(31337, dormant, clusterSchema);
+  expect(exported).not.toContain("secret_key");
+  const { secret_key: _, ...publicOptions } = dormant;
+  expect(parseConfiguration(exported, clusterSchema)).toEqual({ port: 31337, ...publicOptions });
+});
+
 test("invalid YAML and options cannot become a staged configuration", () => {
   for (const text of ['port: 31400\nport: 31401', 'host: 0.0.0.0', 'unknown_option: true', 'port: "31337"', 'print_queries: "false"', 'token_authorized_emails: [1]', 'port: 80', '- memory_limit: 2GB']) {
     expect(() => parseConfiguration(text, schema)).toThrow();

@@ -5,6 +5,7 @@ test("editor context menu formats SQL and supports Undo, selection and failure",
   harness,
 }, testInfo) => {
   await signIn(page, harness.admin);
+  await expect(activeTab(page).getByLabel("Distribution mode")).toHaveCount(0);
   const original = "select Foo, BAR from MyTable";
   await setSql(page, original);
   await activeTab(page).locator(".view-line").first().click({ button: "right" });

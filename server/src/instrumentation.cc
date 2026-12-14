@@ -53,9 +53,10 @@ CREATE TABLE IF NOT EXISTS {P}.sql_executions (
     enqueue_time TIMESTAMP WITH TIME ZONE, fetch_start_time TIMESTAMP WITH TIME ZONE,
     fetch_end_time TIMESTAMP WITH TIME ZONE, cursor_close_time TIMESTAMP WITH TIME ZONE, rows_fetched BIGINT,
     status VARCHAR NOT NULL, error_message VARCHAR, duration_ms BIGINT, total_duration_ms BIGINT,
-    query_profile JSON, cancel_reason VARCHAR);
--- Tables made before cancel_reason existed get it.
+    query_profile JSON, cancel_reason VARCHAR, distribution JSON);
+-- Tables made before cancel_reason (or distribution) existed get them.
 ALTER TABLE {P}.sql_executions ADD COLUMN IF NOT EXISTS cancel_reason VARCHAR;
+ALTER TABLE {P}.sql_executions ADD COLUMN IF NOT EXISTS distribution JSON;
 CREATE OR REPLACE VIEW {P}.session_activity AS
 SELECT i.instance_id, i.hardcharger_version, i.duckdb_version, i.arrow_version, i.hostname,
        i.hostname_arg, i.server_ip, i.port, i.database_path, i.start_time AS instance_start_time,
@@ -99,7 +100,7 @@ SELECT e.execution_id, e.statement_id, st.session_id, s.instance_id, st.sql_text
             THEN CAST(date_diff('millisecond', e.enqueue_time, e.execution_start_time) AS BIGINT) END AS queue_wait_ms,
        e.rows_fetched, e.status, e.error_message, e.duration_ms, e.query_profile, s.username, s.auth_method,
        s.peer, st.query_tag, s.session_tag, e.fetch_start_time, e.fetch_end_time, e.cursor_close_time,
-       e.total_duration_ms, e.cancel_reason
+       e.total_duration_ms, e.cancel_reason, e.distribution
 FROM {P}.sql_executions e
 JOIN {P}.sql_statements st ON e.statement_id = st.statement_id
 JOIN {P}.sessions s ON st.session_id = s.session_id;
@@ -134,7 +135,7 @@ CREATE TABLE IF NOT EXISTS {S}.sql_executions (
     execution_end_time TIMESTAMP WITH TIME ZONE, enqueue_time TIMESTAMP WITH TIME ZONE,
     fetch_start_time TIMESTAMP WITH TIME ZONE, fetch_end_time TIMESTAMP WITH TIME ZONE,
     cursor_close_time TIMESTAMP WITH TIME ZONE, rows_fetched BIGINT, status VARCHAR NOT NULL, error_message VARCHAR,
-    duration_ms BIGINT, total_duration_ms BIGINT, query_profile JSON, cancel_reason VARCHAR);
+    duration_ms BIGINT, total_duration_ms BIGINT, query_profile JSON, cancel_reason VARCHAR, distribution JSON);
 CREATE INDEX IF NOT EXISTS sessions_instance_id ON {S}.sessions(instance_id);
 CREATE INDEX IF NOT EXISTS sql_statements_session_id ON {S}.sql_statements(session_id);
 CREATE INDEX IF NOT EXISTS sql_statements_created_time ON {S}.sql_statements(created_time);
@@ -142,6 +143,7 @@ CREATE INDEX IF NOT EXISTS sql_executions_statement_id ON {S}.sql_executions(sta
 CREATE INDEX IF NOT EXISTS sql_executions_start_time ON {S}.sql_executions(execution_start_time);
 -- Tables made before cancel_reason existed get it.
 ALTER TABLE {S}.sql_executions ADD COLUMN IF NOT EXISTS cancel_reason VARCHAR;
+ALTER TABLE {S}.sql_executions ADD COLUMN IF NOT EXISTS distribution JSON;
 CREATE OR REPLACE VIEW {S}.session_activity AS
 SELECT i.instance_id, i.hardcharger_version, i.duckdb_version, i.arrow_version, i.hostname,
        i.hostname_arg, i.server_ip, i.port, i.database_path, i.start_time AS instance_start_time,
@@ -185,7 +187,7 @@ SELECT e.execution_id, e.statement_id, st.session_id, s.instance_id, st.sql_text
             THEN CAST(EXTRACT(EPOCH FROM (e.execution_start_time - e.enqueue_time)) * 1000 AS BIGINT) END AS queue_wait_ms,
        e.rows_fetched, e.status, e.error_message, e.duration_ms, e.query_profile, s.username, s.auth_method,
        s.peer, st.query_tag, s.session_tag, e.fetch_start_time, e.fetch_end_time, e.cursor_close_time,
-       e.total_duration_ms, e.cancel_reason
+       e.total_duration_ms, e.cancel_reason, e.distribution
 FROM {S}.sql_executions e
 JOIN {S}.sql_statements st ON e.statement_id = st.statement_id
 JOIN {S}.sessions s ON st.session_id = s.session_id;
@@ -547,17 +549,22 @@ void Instrumentation::Attach() {
     // Next to the database file; in the working directory for an in-memory database.
     const auto& database = runtime_.config.database;
     const bool file = !database.empty() && database != ":memory:";
-    path = (file ? std::filesystem::path(database).parent_path() / "hardcharger_instrumentation.db"
-                 : std::filesystem::path("hardcharger_instrumentation.db"))
-               .string();
+    path = Utf8NativePath(file ? PathFromUtf8(database).parent_path() / "hardcharger_instrumentation.db"
+                               : std::filesystem::path("hardcharger_instrumentation.db"));
   }
   file_ = path;
   // READ_WRITE: an instance opened read-only would otherwise open it read-only too.
   chargewire_duckdb::RunSql(connection_.get(), "ATTACH " + Literal(path) + " AS " + Quoted(catalog_) + " (READ_WRITE)");
 }
 
+namespace {
+constexpr StoreFormat kInstrumentationFormat{1, 1};
+}  // namespace
+
+std::string Instrumentation::FormatVersion() { return kInstrumentationFormat.Text(); }
+
 void Instrumentation::InitializeSchema() {
-  static constexpr StoreFormat format{1, 1};
+  static constexpr StoreFormat format = kInstrumentationFormat;
   auto native = [&](const std::string& sql) {
     chargewire_duckdb::RunSql(
         connection_.get(), postgres_ ? "CALL postgres_execute(" + Literal(catalog_) + ", " + Literal(sql) + ")" : sql);
@@ -982,7 +989,8 @@ std::vector<std::string> Instrumentation::Render(const Batch& b) const {
       {"execution_end_time", Kind::kTime}, {"enqueue_time", Kind::kTime},    {"fetch_start_time", Kind::kTime},
       {"fetch_end_time", Kind::kTime},   {"cursor_close_time", Kind::kTime}, {"rows_fetched", Kind::kInt},
       {"status", Kind::kText},           {"error_message", Kind::kText},     {"duration_ms", Kind::kInt},
-      {"total_duration_ms", Kind::kInt}, {"query_profile", Kind::kJson},     {"cancel_reason", Kind::kText}};
+      {"total_duration_ms", Kind::kInt}, {"query_profile", Kind::kJson},     {"cancel_reason", Kind::kText},
+      {"distribution", Kind::kJson}};
   auto execution_row = [](JsonRows& rows, const ExecutionEvent& e) {
     const ExecutionRecord& r = e.record;
     const bool finished = e.phase == Phase::kFinished;
@@ -1007,6 +1015,7 @@ std::vector<std::string> Instrumentation::Render(const Batch& b) const {
     rows.Int("total_duration_ms", total_ms);
     rows.StrOrNull("query_profile", finished ? r.query_profile : "");
     rows.StrOrNull("cancel_reason", finished ? r.cancel_reason : "");
+    rows.StrOrNull("distribution", r.distribution);
     rows.End();
   };
   if (!b.new_executions.empty()) {
@@ -1061,7 +1070,8 @@ std::vector<std::string> Instrumentation::Render(const Batch& b) const {
                   "fetch_end_time = v.fetch_end_time, cursor_close_time = v.cursor_close_time, rows_fetched = "
                   "v.rows_fetched, status = v.status, error_message = v.error_message, duration_ms = v.duration_ms, "
                   "total_duration_ms = v.total_duration_ms, query_profile = COALESCE(v.query_profile, "
-                  "e.query_profile), cancel_reason = v.cancel_reason FROM " +
+                  "e.query_profile), cancel_reason = v.cancel_reason, distribution = COALESCE(v.distribution, "
+                  "e.distribution) FROM " +
                   Relation(pg, execution_columns, rows) + " AS v WHERE e.execution_id = v.execution_id" +
                   (pg ? "" : " AND e.execution_start_time >= " + Time(oldest)));
   }
@@ -1181,7 +1191,8 @@ std::vector<ExecutionRecord> Instrumentation::MonitorRecords() {
 
 static std::size_t MonitorBytes(const ExecutionRecord& r) {
   return sizeof(r) + r.execution_id.capacity() + r.statement_id.capacity() + r.session_id.capacity() +
-         r.username.capacity() + r.sql.capacity() + r.query_tag.capacity() + r.error.capacity() + r.cancel_reason.capacity();
+         r.username.capacity() + r.sql.capacity() + r.query_tag.capacity() + r.error.capacity() + r.cancel_reason.capacity() +
+         r.distribution.capacity();
 }
 
 void Instrumentation::ExecutionFinished(const ExecutionRecord& r) {

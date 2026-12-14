@@ -188,7 +188,8 @@ def test_one_repetition_is_never_judged():
 @pytest.mark.parametrize(("version", "factor", "blocked"), [
     ("2.14.0", 1.24, False), ("2.14.0", 1.26, True), ("2.14.0-rc.1", 1.24, False),
     ("2.14.1", 1.24, False), ("2.14.1", 1.26, True), ("2.14.12-rc.2", 1.24, False),
-    ("2.15.0", 1.04, False), ("2.15.0", 1.06, True), ("2.1.4", 1.06, True),
+    ("2.15.0", 1.09, False), ("2.15.0", 1.11, True), ("2.15.1-rc.1", 1.09, False),
+    ("2.16.0", 1.06, True), ("2.1.4", 1.06, True),
 ])
 def test_release_gate_upstream_budget_and_replay(tmp_path, version, factor, blocked):
     import subprocess

@@ -130,3 +130,15 @@ TEST_F(DuckLakePlanCheck, ACallTheGateCheckedRuns) {
   ASSERT_TRUE(chunk);
   EXPECT_EQ(chunk->GetValue(0, 0).GetValue<int64_t>(), 7);
 }
+
+// Which catalogs servers sharing an access-control store each hold their own copy of: every
+// type unless its catalog is a service every server reaches as the same one.
+TEST(CatalogTypeHeldPerServer, FailsClosedForEveryTypeButRemoteCatalogServices) {
+  for (const char* type : {"duckdb", "DuckDB", "sqlite", "sqlite_scanner", "ducklake", "postgres", "postgres_scanner",
+                           "mysql", "delta", "", "an_extension_from_tomorrow"}) {
+    EXPECT_TRUE(hardcharger::authz::CatalogTypeHeldPerServer(type)) << type;
+  }
+  for (const char* type : {"iceberg", "Iceberg", "motherduck"}) {
+    EXPECT_FALSE(hardcharger::authz::CatalogTypeHeldPerServer(type)) << type;
+  }
+}

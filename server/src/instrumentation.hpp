@@ -69,6 +69,9 @@ struct ExecutionRecord {
   // Live SQL Monitor identity; not additional columns in the history tables.
   std::string session_id, username, sql, query_tag;
   std::string query_profile;  // DuckDB's JSON profile, when captured
+  // A distributed statement's fragments by node (JSON: nodes, each fragment's node, state,
+  // rows, duration, error), kept live while it runs; empty for a statement run here alone.
+  std::string distribution;
 };
 
 // A sessions row as it starts.
@@ -102,6 +105,9 @@ struct InstrumentationLimits {
 
 class Instrumentation {
  public:
+  // The store format this server keeps the instrumentation store in.
+  static std::string FormatVersion();
+
   Instrumentation(Runtime& runtime, duckdb_v2_instance_handle instance, std::string duckdb_version,
                   InstrumentationLimits limits = {});
   ~Instrumentation();

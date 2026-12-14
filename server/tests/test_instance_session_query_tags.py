@@ -7,11 +7,15 @@ sql_statements tables and the views, and a query tag sticks to every later state
 Writes are asynchronous, so the checks poll briefly. The 4 client cases run the `hardcharger`
 client with --session-tag and --query-tag and their variables, HARDCHARGER_SESSION_TAG and
 HARDCHARGER_QUERY_TAG (1.x: GIZMOSQL_*), then look the tag up with the client too. Added: a
-tag that isn't JSON is refused with a warning, and the client goes on (as 1.x).
+tag that isn't JSON is refused with a warning, and the client goes on (as 1.x). Also added
+(issue #111): the Chargewire session_tag option, at session creation or by a PATCH, is recorded
+too, merged with the setting (whose keys win).
 """
 
+import json
 import subprocess
 import time
+import uuid
 
 import pytest
 
@@ -126,6 +130,115 @@ def test_tags_visible_in_instrumentation_views(admin):
                       "AND sql_text NOT LIKE '%session_activity%'", lambda v: v == "query")
     eventually(admin, "SELECT session_tag->>'view' FROM _hardcharger_instr.execution_details WHERE sql_text LIKE '%view_tag_test%' "
                       "AND sql_text NOT LIKE '%execution_details%'", lambda v: v == "session")
+
+
+# ---- The Chargewire session_tag option (issue #111) ----
+# A session tagged only by the option, sent when the session opens or by a PATCH of its
+# options, is recorded as SET hardcharger.session_tag is: the option's keys, then the
+# setting's, which win (as hardcharger_active_connections().session_tags).
+
+
+def recorded_tag(viewer, session_id: str):
+    """The session's session_tag in _hardcharger_instr.sessions, as a dict (None: NULL or no row)."""
+    rows = viewer.rows(sql=f"SELECT session_tag::VARCHAR AS tag FROM _hardcharger_instr.sessions "
+                           f"WHERE session_id = '{session_id}'")
+    return json.loads(rows[0]["tag"]) if rows and rows[0]["tag"] is not None else None
+
+
+def eventually_tag(viewer, session_id: str, expected, timeout: float = 30):
+    deadline = time.monotonic() + timeout
+    value = None
+    while time.monotonic() < deadline:
+        value = recorded_tag(viewer=viewer, session_id=session_id)
+        if value == expected:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"session {session_id}: session_tag {value!r}, expected {expected!r}")
+
+
+def test_session_tag_option_alone_is_recorded(server, admin):
+    tagged = server.client().new_session(options={"session_tag": {"source": "mcp", "run": 7}})
+    probe = f"option_first_probe_{uuid.uuid4().hex[:8]}"
+    # The session's first statement: no SET anywhere.
+    assert tagged.scalar(sql=f"SELECT 1 AS {probe}") == 1
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"source": "mcp", "run": 7})
+    # Its statements carry the tag in the views, the first one included: the tag lands with
+    # or before the session's first statement row, never after it (no NULL window).
+    rows = []
+    deadline = time.monotonic() + 30
+    while not rows and time.monotonic() < deadline:
+        rows = admin.rows(sql=f"SELECT session_tag::VARCHAR AS tag FROM _hardcharger_instr.session_activity "
+                              f"WHERE session_id = '{tagged.id}' AND sql_text LIKE '%{probe}%'")
+        if not rows:
+            time.sleep(0.05)
+    assert len(rows) == 1, rows
+    assert rows[0]["tag"] is not None and json.loads(rows[0]["tag"]) == {"source": "mcp", "run": 7}, rows
+    # The execution's own row is written when it ends, after the statement's (a slow runner shows the gap):
+    # waited for, and then it carries the tag too.
+    assert eventually(admin, f"SELECT session_tag->>'source' FROM _hardcharger_instr.execution_details "
+                             f"WHERE session_id = '{tagged.id}' AND sql_text LIKE '%{probe}%'") == "mcp"
+
+
+def test_session_tag_option_is_recorded_before_the_first_statement(server, admin):
+    # Each time, the first statement's row already shows the option's tag when it appears.
+    for attempt in range(10):
+        tagged = server.client().new_session(options={"session_tag": {"attempt": attempt}})
+        probe = f"no_null_window_{uuid.uuid4().hex[:8]}"
+        tagged.scalar(sql=f"SELECT {attempt} AS {probe}")
+        rows = []
+        deadline = time.monotonic() + 30
+        while not rows and time.monotonic() < deadline:
+            rows = admin.rows(sql=f"SELECT session_tag->>'attempt' AS attempt FROM _hardcharger_instr.session_activity "
+                                  f"WHERE session_id = '{tagged.id}' AND sql_text LIKE '%{probe}%'")
+        assert rows == [{"attempt": str(attempt)}], rows
+
+
+def test_session_tag_option_merges_with_set_which_wins(server, admin):
+    tagged = server.client().new_session(options={"session_tag": {"app": "etl", "run": 7}})
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"app": "etl", "run": 7})
+    tagged.execute(sql="""SET hardcharger.session_tag = '{"run": "8", "owner": "ops"}'""")
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"app": "etl", "run": "8", "owner": "ops"})
+    # The same merge as hardcharger_active_connections().session_tags.
+    tags = admin.scalar(sql=f"SELECT session_tags FROM hardcharger_active_connections() WHERE session_id = '{tagged.id}'")
+    assert dict(tags) == {"app": "etl", "run": "8", "owner": "ops"}, tags
+
+
+def test_patching_the_session_tag_option_updates_the_row(server, admin):
+    tagged = server.client().new_session(options={"session_tag": {"phase": "one"}})
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"phase": "one"})
+    response = tagged.set_options(options={"session_tag": {"phase": "two", "extra": True}})
+    assert response.status_code == 200, response.text
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"phase": "two", "extra": True})
+    # A session opened without the option, tagged later by a PATCH.
+    later = server.client().new_session()
+    later.scalar(sql="SELECT 1")
+    response = later.set_options(options={"session_tag": {"patched": "later"}})
+    assert response.status_code == 200, response.text
+    eventually_tag(viewer=admin, session_id=later.id, expected={"patched": "later"})
+
+
+def test_clearing_either_side_recomputes_the_merge(server, admin):
+    tagged = server.client().new_session(options={"session_tag": {"a": "option", "shared": "option"}})
+    tagged.execute(sql="""SET hardcharger.session_tag = '{"b": "setting", "shared": "setting"}'""")
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"a": "option", "b": "setting", "shared": "setting"})
+    # SET to '' clears the setting: the option's tags stay.
+    tagged.execute(sql="SET hardcharger.session_tag = ''")
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"a": "option", "shared": "option"})
+    tagged.execute(sql="""SET hardcharger.session_tag = '{"b": "setting"}'""")
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"a": "option", "shared": "option", "b": "setting"})
+    # RESET clears it too.
+    tagged.execute(sql="RESET hardcharger.session_tag")
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"a": "option", "shared": "option"})
+    tagged.execute(sql="""SET hardcharger.session_tag = '{"b": "setting"}'""")
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"a": "option", "shared": "option", "b": "setting"})
+    # A PATCH removing the option leaves the setting's tags.
+    response = tagged.set_options(options={"session_tag": None})
+    assert response.status_code == 200, response.text
+    eventually_tag(viewer=admin, session_id=tagged.id, expected={"b": "setting"})
+    # Both cleared: NULL.
+    tagged.execute(sql="SET hardcharger.session_tag = ''")
+    eventually_tag(viewer=admin, session_id=tagged.id, expected=None)
+    assert tagged.scalar(sql="SELECT 1") == 1
 
 
 def test_instance_tag_needs_no_license(launcher):

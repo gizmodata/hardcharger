@@ -1,3 +1,4 @@
+import { clusterSetup, clusterOptions, clusterJoining, guidedClusterKeys, localClusterNodes, localClusterNote } from "./cluster";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { stringify } from "yaml";
@@ -169,7 +170,9 @@ function readSettings(): Settings {
   const port = Number(data.port);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("Choose a port between 1024 and 65535.");
   const options: Record<string, unknown> = {};
+  const clusterSupported = schema.some(o => o.name === "cluster_port");
   for (const option of schema.filter(o => !o.managed && o.name !== "port")) {
+    if (clusterSupported && guidedClusterKeys.has(option.name)) continue;
     if (data[`use:${option.name}`] !== "on") continue;
     const text = data[`option:${option.name}`] ?? "";
     const choices = optionChoices(option);
@@ -190,6 +193,9 @@ function readSettings(): Settings {
     tls_cert: data["network-cert"].trim(), tls_key: data["network-key"].trim(), username: data["network-user"].trim(),
     password: data["network-password"] || (previous.password === storedSecret ? previous.password : ""),
   };
+  if (clusterSupported) {
+    Object.assign(options, clusterOptions(data, { ...current?.settings.server_options, rbac_store_uri: options.rbac_store_uri }, port, network.enabled));
+  }
   const remote_servers = readRemoteServers(data);
   fieldErrors = networkErrors(network);
   const coverage = coverageProblem(data);
@@ -464,6 +470,15 @@ function render() {
   form?.addEventListener("input", markChange);
   form?.addEventListener("change", markChange);
   restoreDraft();
+  const updateCluster = () => {
+    const mode = document.querySelector<HTMLSelectElement>("#cluster-mode")?.value;
+    const fields = document.querySelector<HTMLElement>("#cluster-setup-fields");
+    if (fields) fields.hidden = mode !== "join";
+    const local = document.querySelector<HTMLElement>("#local-cluster-fields");
+    if (local) local.hidden = mode !== "local";
+  };
+  updateCluster();
+  document.querySelector("#cluster-mode")?.addEventListener("change", updateCluster);
   document.querySelector("[data-review-settings]")?.addEventListener("click", () => { tab = "settings"; render(); });
   document.querySelector("[data-change-password]")?.addEventListener("click", () => {
     tab = "settings"; render();
@@ -588,6 +603,8 @@ function serverView(s: Status | null) {
       </div>${picture("mascot", "Hardcharger charging bull mascot", "hero-mascot")}
     </section>
     <div class="stats"><section class="card stat"><span class="stat-label">SERVER ADDRESS</span><strong class="mono" title="${esc(s?.endpoint ?? "")}">${esc(s?.endpoint ?? "Loading…")}</strong><span>Chargewire endpoint${s?.settings.network?.enabled ? ` · listening on ${esc(s.settings.network.listen_address)}` : ""}</span></section><section class="card stat"><span class="stat-label">UPTIME</span><strong>${running ? uptime(s!.uptimeSeconds) : "—"}</strong><span>${running ? "Since the last start" : "Server is stopped"}</span></section><section class="card stat"><span class="stat-label">DATABASE SIZE</span><strong>${s ? bytes(s.databaseBytes) : "—"}</strong><span>Stored on this computer</span></section></div>
+    ${localClusterNodes(s?.settings.server_options ?? {}) ? `<section class="card detail-card" aria-label="Local cluster"><h3>Local cluster · ${localClusterNodes(s!.settings.server_options)} nodes</h3><p>${running ? "This server and its workers run on this computer. Open Cluster in the SQL workspace to see the nodes, stop or start a worker, and create a TPC-H sample." : "Start the server to start the local cluster's workers with it. They stop when the server stops."}</p><p class="muted">${esc(localClusterNote)}</p>${button("workspace", "Open SQL workspace", "workspace", false, !s)}</section>` : ""}
+    ${clusterJoining(s?.settings.server_options ?? {}) ? `<section class="card detail-card" aria-label="Configured cluster"><h3>Cluster node · ${esc(String(s?.settings.server_options.cluster_node_name ?? ""))}</h3><p>Cluster ${esc(String(s?.settings.server_options.cluster_id ?? ""))} · ${esc(String(s?.settings.server_options.cluster_role ?? "both"))}</p><p class="muted">${running ? "Open Cluster in the SQL workspace to check live membership and work across nodes." : "Membership is configured; start the server to join. Stopping this app disconnects its node."}</p>${button("workspace", "Open SQL workspace", "workspace", false, !s)}</section>` : ""}
     ${localAdminCard(s, busy || !native)}
     ${connectionPanel(s)}
     <section class="card detail-card"><div class="section-heading"><div><h3>Server controls</h3><p>Manage the server running on this computer.</p></div><span class="pill">${running ? `PID ${s?.pid}` : "Offline"}</span></div><div class="control-actions">${button("start", "Start", "play", false, running || !s)}${button("stop", "Stop", "stop", false, !running)}${button("restart", "Restart", "restart", false, !running)}<span class="control-note">Stopping closes the SQL workspace.</span></div><div class="database-row">${icon("folder")}<div><strong>Hardcharger.duckdb</strong><span title="${esc(s?.database ?? "")}">${esc(s?.database ?? "Loading database location…")}</span></div>${button("folder", "Show folder", "folder")}</div></section>
@@ -603,6 +620,7 @@ function settingsView(s: Status | null) {
       <label class="field"><span>Port</span><input name="port" type="number" min="1024" max="65535" required value="${s?.settings.port ?? 31337}" ${s?.running || !native || busy ? "disabled" : ""}><small>Used by the SQL workspace and Chargewire clients.</small></label>
       <label class="check-row"><input name="start" type="checkbox" ${s?.settings.start_on_open ? "checked" : ""} ${s?.running || !native || busy ? "disabled" : ""}><span><strong>Start server when Hardcharger opens</strong><small>Your database is ready when you need it.</small></span></label>
       ${networkView(s)}
+      ${schema.some(o => o.name === "cluster_port") ? clusterSetup(s?.settings.server_options ?? {}, !!s?.running || !native || busy) : ""}
       <h3 class="options-heading">Server options</h3><p class="muted">Defaults come from this server build. Enable an override to change a value.</p>
       <div class="settings-search"><label for="settings-search">Search setting names</label><div class="settings-search-input"><input id="settings-search" type="search" placeholder="e.g. memory_limit" value="${esc(settingsSearch)}" autocomplete="off" aria-controls="server-options" aria-describedby="settings-search-status"><button id="clear-settings-search" class="button" type="button" hidden>Clear</button></div><p id="settings-search-status" class="muted" role="status" aria-live="polite"></p></div>
       <div id="server-options">
@@ -661,7 +679,7 @@ function networkView(s: Status | null) {
 function optionGroups(s: Status | null) {
   const groups = [...new Set(schema.map(o => o.group))];
   return groups.map(group => `<details class="option-group"><summary>${esc(group)}<span></span></summary>${schema.filter(o => o.group === group).map(option => {
-    if (option.name === "port") return "";
+    if (option.name === "port" || (schema.some(o => o.name === "cluster_port") && guidedClusterKeys.has(option.name))) return "";
     const value = s?.settings.server_options[option.name];
     const custom = value !== undefined;
     const stored = value === "__HARDCHARGER_STORED_SECRET__";

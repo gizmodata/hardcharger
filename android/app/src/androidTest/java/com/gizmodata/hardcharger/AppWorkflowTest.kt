@@ -128,6 +128,11 @@ class AppWorkflowTest {
         compose.onNodeWithContentDescription("Previous command").performClick()
         compose.onNodeWithText("SQL or .help").assertTextContains("SELECT 4242 AS android_ui_answer;")
         compose.onNodeWithContentDescription("Next command").performClick()
+        // Past the newest command the input empties, and with it Clear input is disabled; on a
+        // slow emulator that recomposition can come after the click returns (issue #84).
+        compose.waitUntil(10_000) {
+            runCatching { compose.onNodeWithContentDescription("Clear input").assertIsNotEnabled() }.isSuccess
+        }
         compose.onNodeWithContentDescription("Clear input").assertIsNotEnabled()
         compose.onNodeWithContentDescription("Settings", useUnmergedTree = true).performClick()
         compose.onNodeWithText("Port").assertIsDisplayed()

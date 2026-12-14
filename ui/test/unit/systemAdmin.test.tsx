@@ -136,6 +136,7 @@ function fakeServer(server: FakeServer) {
         const once = () => (done ??= Promise.resolve().then(() => run(s, sql)));
         return {
           statementId: undefined,
+          statement: async () => undefined,
           rowsAffected: async () => {
             await once();
             return null;

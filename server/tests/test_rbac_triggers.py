@@ -10,7 +10,7 @@ succeeds."""
 
 import pytest
 
-from rbac import ChargewireError, expect_allowed, expect_blocked, start_rbac_server
+from rbac import STORE_KIND, ChargewireError, expect_allowed, expect_blocked, start_rbac_server
 
 NEEDS_CREATE = "it needs CREATE TRIGGER on schema"
 LOG_ORDERS = ("CREATE TRIGGER log_orders AFTER INSERT ON app.orders FOR EACH STATEMENT "
@@ -342,7 +342,15 @@ def test_an_administrator_replacing_a_users_trigger_makes_it_run_with_the_writer
         error = expect_blocked(client=joe, sql="INSERT INTO app.orders VALUES (10, 'tenth')", why="no INSERT privilege")
         assert "order_log" in error.detail
     finally:
-        expect_allowed(client=mia, sql=LOG_ORDERS.replace("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER"))
+        if STORE_KIND == "postgres":
+            # On a store servers may share, the trigger's name is the administrator's now: only
+            # its owner (or an administrator) may replace it, so the administrator gives it back.
+            expect_blocked(client=mia, sql=LOG_ORDERS.replace("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER"),
+                           why="sharing this access-control store")
+            expect_allowed(client=admin, sql="DROP TRIGGER log_orders ON app.orders")
+            expect_allowed(client=mia, sql=LOG_ORDERS)
+        else:
+            expect_allowed(client=mia, sql=LOG_ORDERS.replace("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER"))
     expect_allowed(client=joe, sql="INSERT INTO app.orders VALUES (10, 'tenth')")
     expect_allowed(client=mia, sql="DELETE FROM app.orders WHERE id = 10")
 
@@ -1003,7 +1011,19 @@ def test_only_a_trigger_an_administrator_made_vouches(admin, mia, wes, server):
             expect_blocked(client=mia, sql=f"CREATE OR REPLACE TRIGGER box_del {trigger}", why=ONLY_OWNER)
             # ... and what she makes on her own table is hers: it answers with her rights.
             expect_allowed(client=admin, sql="ALTER TABLE dr_tk.box OWNER TO mia")
-            make(client=mia, statements=takeover)
+            if STORE_KIND == "postgres":
+                # On a store servers may share, the trigger's name stays the administrator's:
+                # mia's replace, or her create after her own drop, is refused ...
+                for sql in takeover:
+                    if sql.startswith("DROP"):
+                        expect_allowed(client=mia, sql=sql)
+                    else:
+                        expect_blocked(client=mia, sql=sql, why="sharing this access-control store")
+                # ... until the administrator frees it; then what she makes is hers.
+                expect_allowed(client=admin, sql="DROP TRIGGER IF EXISTS box_del ON dr_tk.box")
+                make(client=mia, statements=[f"CREATE TRIGGER box_del {trigger}"])
+            else:
+                make(client=mia, statements=takeover)
             # (A table can't be renamed away from its trigger's owner record: DuckDB renames
             # no table that has a trigger, for its owner or for an administrator.)
             for client in [mia, admin]:

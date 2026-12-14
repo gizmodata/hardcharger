@@ -2,7 +2,15 @@ import { useMemo, useState } from "react";
 
 import { estimatedRowsText, operatorInsights, profileMetricText, type ParsedProfile } from "../lib/queryProfile";
 
-export function ProfilePlan({ profile }: { profile: ParsedProfile }) {
+export function ProfilePlan({
+  profile,
+  onInspectWorkers,
+  onCompareFinal,
+}: {
+  profile: ParsedProfile;
+  onInspectWorkers?: () => void;
+  onCompareFinal?: () => void;
+}) {
   const [order, setOrder] = useState("plan");
   const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(new Set());
   const insights = useMemo(() => operatorInsights(profile.operators), [profile.operators]);
@@ -136,8 +144,19 @@ export function ProfilePlan({ profile }: { profile: ParsedProfile }) {
                       {op.rowGroups?.toLocaleString() ?? "—"} / {op.totalRowGroups?.toLocaleString() ?? "—"}
                     </td>
                     <td>
+                      {onCompareFinal &&
+                        String(op.extra.Function).toUpperCase() === "HARDCHARGER_CLUSTER_FRAGMENTS" && (
+                          <button type="button" className="btn btn-ghost" onClick={onCompareFinal}>
+                            Compare workers
+                          </button>
+                        )}
                       <details>
                         <summary>Operator details</summary>
+                        {onInspectWorkers && (
+                          <button type="button" className="btn btn-ghost" onClick={onInspectWorkers}>
+                            Choose worker profile
+                          </button>
+                        )}
                         <dl className="profile-metrics">
                           {op.metrics.map((metric) => (
                             <div key={metric.name}>

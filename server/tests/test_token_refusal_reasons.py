@@ -88,6 +88,50 @@ def test_a_password_change_says_credentials_changed(server):
     assert sam.http.get(url=sam.url, headers=sam.headers()).status_code == 200
 
 
+def listed(server, ids: set[str]) -> set[str]:
+    """Which of `ids` the administrator's session listing still shows."""
+    rows = server.admin_client.run(sql="SELECT session_id FROM hardcharger_sessions()").to_pylist()
+    return {row["session_id"] for row in rows} & ids
+
+
+def until_unlisted(server, ids: set[str]) -> set[str]:
+    deadline = time.monotonic() + 15 * TIMEOUT_SCALE
+    while (left := listed(server=server, ids=ids)) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    return left
+
+
+def test_a_password_change_ends_the_users_sessions_and_unlists_them(server):
+    """Issue #103: the sessions of a user whose password changed leave the session listing
+    at once (not at the idle timeout), and their holder can still close them with the token
+    the change made stale. Nothing else works with that token."""
+    create_user(server=server, name="pia")
+    create_user(server=server, name="sid")
+    first, second = server.user(name="pia", password="pw-1"), server.user(name="pia", password="pw-1")
+    bystander = server.user(name="sid", password="pw-1")
+    ids = {first.session_id, second.session_id, bystander.session_id}
+    assert listed(server=server, ids=ids) == ids
+    expect_allowed(client=server.admin_client, sql="ALTER USER pia WITH PASSWORD 'pw-2'")
+    assert until_unlisted(server=server, ids={first.session_id, second.session_id}) == set()
+    # The bystander's session is still listed and works.
+    assert listed(server=server, ids=ids) == {bystander.session_id}
+    assert bystander.http.get(url=bystander.url, headers=bystander.headers()).status_code == 200
+    # The stale token still opens nothing and reads nothing ...
+    assert_token_refused(response=first.http.get(url=first.url, headers=first.headers()),
+                         reason="credentials_changed", detail="the password of user pia changed")
+    assert_token_refused(response=first.http.post(url="/chargewire/v1/sessions", headers=first.headers(), json={}),
+                         reason="credentials_changed", detail="the password of user pia changed")
+    # ... but closes the sessions it opened, which the client then forgets.
+    for client in (first, second):
+        closed = client.http.delete(url=client.url, headers=client.headers())
+        assert closed.status_code == 204, closed.text
+    # Not another user's session, nor one that doesn't exist.
+    for url in (bystander.url, "/chargewire/v1/sessions/s_doesnotexist"):
+        other = first.http.delete(url=url, headers=first.headers())
+        assert other.status_code == 404 and other.json()["code"] == "session_not_found", other.text
+    assert bystander.http.get(url=bystander.url, headers=bystander.headers()).status_code == 200
+
+
 def test_disabling_a_user_says_principal_dropped(server):
     create_user(server=server, name="dee")
     dee = server.user(name="dee", password="pw-1")

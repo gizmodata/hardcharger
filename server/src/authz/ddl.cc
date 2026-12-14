@@ -375,6 +375,22 @@ class Parser {
       ARROW_RETURN_NOT_OK(ExpectKeyword("ROLE"));
       return SetRoleCommand{};
     }
+    if (PeekKeyword("RELEASE") && PeekKeyword("NAME", 1)) {
+      pos_ += 2;
+      NameHoldersCommand cmd;
+      cmd.release = true;
+      if (AcceptKeyword("TABLE")) {
+        cmd.kind = NameHoldersCommand::Kind::kTable;
+      } else if (AcceptKeyword("VIEW")) {
+        cmd.kind = NameHoldersCommand::Kind::kView;
+      } else if (AcceptKeyword("SCHEMA")) {
+        cmd.kind = NameHoldersCommand::Kind::kSchema;
+      } else {
+        return arrow::Status::Invalid("RELEASE NAME needs TABLE, VIEW or SCHEMA, then the name");
+      }
+      ARROW_ASSIGN_OR_RAISE(cmd.target, ParseQualifiedName("a fully qualified name"));
+      return cmd;
+    }
     if (AcceptKeyword("GRANT")) return ParseGrantOrRevoke(/*grant=*/true);
     if (AcceptKeyword("REVOKE")) return ParseGrantOrRevoke(/*grant=*/false);
     if (AcceptKeyword("SHOW")) {
@@ -388,6 +404,10 @@ class Parser {
         return cmd;
       }
       if (AcceptKeyword("TENANTS")) return ShowTenantsCommand{};
+      if (PeekKeyword("NAME") && PeekKeyword("HOLDERS", 1)) {
+        pos_ += 2;
+        return NameHoldersCommand{};
+      }
       if (PeekKeyword("GROUP") && PeekKeyword("MAPPINGS", 1)) {
         pos_ += 2;
         return GroupMappingCommand{};
@@ -1194,6 +1214,8 @@ bool LooksLikeRbacStatement(const std::string& sql) {
     return true;
   }
   if (first == "SHOW" && second == "TENANTS" && words.size() == 2) return true;
+  if (first == "SHOW" && second == "NAME" && words.size() > 2 && words[2] == "HOLDERS") return true;
+  if (first == "RELEASE" && second == "NAME") return true;
   if ((first == "SET" || first == "RESET") && second == "ROLE") return true;
   if ((first == "CREATE" || first == "DROP") && second == "GROUP" && words.size() > 2 &&
       words[2] == "MAPPING") {
@@ -1302,6 +1324,7 @@ std::string CommandKind(const RbacCommand& command) {
     std::string operator()(const CatalogTenantCommand&) const { return "ALTER CATALOG"; }
     std::string operator()(const TenantDefaultCatalogCommand&) const { return "ALTER TENANT"; }
     std::string operator()(const ShowTenantsCommand&) const { return "SHOW TENANTS"; }
+    std::string operator()(const NameHoldersCommand& c) const { return c.release ? "RELEASE NAME" : "SHOW NAME HOLDERS"; }
     std::string operator()(const SetRoleCommand&) const { return "SET ROLE"; }
     std::string operator()(const ScopedTokenCommand& c) const {
       return c.kind == ScopedTokenCommand::Kind::kCreate ? "CREATE SCOPED TOKEN"

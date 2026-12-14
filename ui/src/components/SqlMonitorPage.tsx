@@ -34,6 +34,7 @@ import { queryDetailPath } from "../lib/route";
 import { saveDetailDisplay, storedDetailDisplay, type DetailDisplay } from "../lib/sqlMonitor";
 import { quoteLiteral } from "../lib/sql";
 import { QueryStatus } from "./QueryStatus";
+import { ExecutionIndicator } from "./ExecutionIndicator";
 import { ConfirmSessionDialog } from "./ConfirmSessionDialog";
 import { saveStatusDisplay, storedStatusDisplay, type StatusDisplay } from "../lib/sqlMonitor";
 
@@ -225,7 +226,9 @@ export default function SqlMonitorPage() {
           <Activity size={20} /> SQL Monitor
         </h2>
         <p className="page-sub">
-          This server’s recent queries and every active statement, including results still being fetched.
+          {info?.cluster_node
+            ? `Node ${info.cluster_node}’s recent queries and every active statement, with what each one ran on the other nodes.`
+            : "This server’s recent queries and every active statement, including results still being fetched."}
         </p>
         <button type="button" className="btn btn-ghost" onClick={() => setRefresh((n) => n + 1)} disabled={!connection}>
           <RefreshCw size={14} /> Refresh
@@ -352,7 +355,7 @@ export default function SqlMonitorPage() {
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
             />
-            <label title="Show queries tagged as internal by their producer">
+            <label title="Show queries tagged as internal by the UI or cluster nodes">
               <input type="checkbox" checked={includeInternal} onChange={(e) => setIncludeInternal(e.target.checked)} />{" "}
               Include internal queries
             </label>
@@ -457,6 +460,7 @@ export default function SqlMonitorPage() {
                         {q.sql_text || "(SQL unavailable)"}
                       </button>
                       <span className="query-kind-badges">
+                        <ExecutionIndicator distribution={q.distribution} cluster={!!info?.cluster_node} />
                         {q.is_internal && (
                           <span className="query-kind-badge" title="Tagged as internal by its producer">
                             Internal
@@ -522,6 +526,7 @@ export default function SqlMonitorPage() {
             <StatementDetails
               query={inspected}
               now={now}
+              cluster={!!info?.cluster_node}
               actions={
                 <>
                   <button

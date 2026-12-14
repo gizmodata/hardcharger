@@ -104,6 +104,7 @@ struct MaskedSql;  // redact.hpp
 // Every sink of statement text (the log, instrumentation, the catalog log, the audit
 // record, the monitoring functions) takes it from here.
 std::string LoggableSql(std::string_view sql);
+std::string LoggableSql(std::string_view sql, std::size_t limit);
 
 // An error of the statement `sql` as it may be logged and stored (RedactError, redact.hpp):
 // without DuckDB's excerpt of the statement, with the values the statement's masking hid

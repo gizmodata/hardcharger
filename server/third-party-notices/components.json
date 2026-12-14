@@ -4,7 +4,7 @@
     "duckdb_commit": {
       "file": "server/scripts/duckdb-source.sh",
       "pattern": "^DUCKDB_COMMIT=([0-9a-f]{40})$",
-      "value": "b7c8f0fd8a58428bbd4a7a33848b1c91c994d85e"
+      "value": "a64fe4d2df2516dc7c7b5a7925e22f359badc8a0"
     },
     "duckdb_version": {
       "file": "server/scripts/duckdb-source.sh",

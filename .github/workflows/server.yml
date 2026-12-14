@@ -96,10 +96,12 @@ on:
           - web-ui
           - asan
           - tsan
+          - tsan-1
+          - tsan-2
           - ios
           - android
       full:
-        description: Also run the sanitizer jobs (AddressSanitizer with UndefinedBehaviorSanitizer, ThreadSanitizer; tags always do)
+        description: Also run the sanitizer jobs (AddressSanitizer with UndefinedBehaviorSanitizer, ThreadSanitizer) and the full planner sweep (tags always do)
         type: boolean
         default: false
       failure_repro:
@@ -202,6 +204,7 @@ jobs:
       run_ui: ${{ steps.select.outputs.run_ui }}
       run_asan: ${{ steps.select.outputs.run_asan }}
       run_tsan: ${{ steps.select.outputs.run_tsan }}
+      tsan_shards: ${{ steps.select.outputs.tsan_shards }}
       run_ios: ${{ steps.select.outputs.run_ios }}
       run_android: ${{ steps.select.outputs.run_android }}
       run_rest: ${{ steps.select.outputs.run_rest }}
@@ -493,6 +496,9 @@ jobs:
       HARDCHARGER_CPU_TARGET: ${{ matrix.cpu_target }}
       # The suites' expectations for the baseline build's built-in extensions (server/tests/conftest.py).
       HARDCHARGER_TEST_BASELINE_BUILD: ${{ matrix.cpu_target == 'baseline' && '1' || '0' }}
+      # The macOS release's floor, set rather than left to the runner's SDK (empty, so unused,
+      # on the other legs). The build checks every binary's minos against it.
+      MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.name, 'macos') && '15.0' || '' }}
     steps:
       - &build-checkout
         uses: actions/checkout@v7
@@ -619,9 +625,34 @@ jobs:
             cmake --build server/build
             cmake --build server/build --target chargewire-client-tests chargewire-sdk-tests
           fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Every shipped binary runs on the floor MACOSX_DEPLOYMENT_TARGET names, no newer.
+            [ "$MACOSX_DEPLOYMENT_TARGET" = 15.0 ] || { echo "MACOSX_DEPLOYMENT_TARGET is '$MACOSX_DEPLOYMENT_TARGET', not 15.0"; exit 1; }
+            for binary in server/build/hardcharger-server server/build/hardcharger; do
+              minos="$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" {print $2}')"
+              echo "$binary: minos $minos"
+              [ "$minos" = 15.0 ] || { echo "$binary requires macOS $minos, not 15.0"; exit 1; }
+            done
+          fi
           server/build/hardcharger-server --version
           server/build/hardcharger-server --print-duckdb-version
           server/build/hardcharger --version
+      # The same server with the tests' hooks, for the four-CPU job below
+      # (hardcharger-server-test-hooks: the two sources that have hooks compiled once more,
+      # every other object the build's own). On one leg; the Package step names what ships,
+      # and this is not among it.
+      - name: Build the test-hooks server
+        if: matrix.name == 'linux-arm64'
+        run: |
+          server/scripts/in-manylinux.sh build server/build --target hardcharger-server-test-hooks
+          server/build/hardcharger-server-test-hooks --version
+          tar -C server/build -czf "$RUNNER_TEMP/test-hook-binaries.tar.gz" hardcharger-server-test-hooks hardcharger
+      - uses: actions/upload-artifact@v7
+        if: matrix.name == 'linux-arm64'
+        with:
+          name: test-hook-binaries
+          path: ${{ runner.temp }}/test-hook-binaries.tar.gz
+          retention-days: 2
 
       - name: sccache directory (save)
         if: always()
@@ -666,12 +697,68 @@ jobs:
           # DuckLake suites need Docker, which only the Linux runners have; macOS deselects
           # them by marker, visibly): in parallel (pytest-xdist; every test starts its own
           # servers on ports, directories and databases of its own), then the `serial`
-          # tests alone.
-          only=""
-          if [ "$RUNNER_OS" != "Linux" ]; then only=" and not services"; fi
+          # tests alone. The tests that need a test-hooks build (test_hooks) run in the
+          # four-CPU job and in the sanitizer jobs, whose builds have them; the
+          # build that ships never does.
+          only=" and not test_hooks"
+          # Not on macOS or Windows: the services (Docker), and the Helm chart (its rendering is
+          # the same everywhere, and only the Linux runner images have the helm CLI).
+          if [ "$RUNNER_OS" != "Linux" ]; then only="$only and not services and not helm"; fi
           echo "CPUs: $(getconf _NPROCESSORS_ONLN); pytest-xdist workers: $HARDCHARGER_TEST_XDIST_WORKERS"
-          .venv/bin/python -m pytest -q -n "$HARDCHARGER_TEST_XDIST_WORKERS" -m "not serial$only" --durations=10
-          .venv/bin/python -m pytest -q -m "serial$only" --durations=5
+          # Each pass keeps its servers' logs in a folder of its own (uploaded on a failure), and
+          # both passes run whatever the first gives, so one run shows every failure.
+          rc=0
+          .venv/bin/python -m pytest -q -n "$HARDCHARGER_TEST_XDIST_WORKERS" -m "not serial$only" --durations=10 \
+            --basetemp="$RUNNER_TEMP/pytest-parallel" || rc=$?
+          .venv/bin/python -m pytest -q -m "serial$only" --durations=5 --basetemp="$RUNNER_TEMP/pytest-serial" || rc=$?
+          exit $rc
+      - name: Upload the test servers' logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-server-logs-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/pytest-parallel/**/*.log
+            ${{ runner.temp }}/pytest-serial/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7
+      # The planner sweep (test_cluster_suites.py; the passes above skip it): TPC-H, TPC-DS and
+      # ClickBench statements on three nodes, each answer compared with one node's. `quick` (a
+      # few statements of each suite) on every run; `full` (every statement, over the lake and
+      # over Parquet, on two node sizes) on a release tag and on a manual run with `full`. The
+      # baseline leg always runs `quick`: its build differs in the CPU level it is compiled
+      # for, not in the planner. planner_sweep_gate.py fails unless every case of the level ran
+      # and passed: a sweep that ran nothing or skipped a case is a failure.
+      - name: Planner sweep
+        working-directory: server/tests
+        timeout-minutes: 90
+        env:
+          HARDCHARGER_HARNESS_SWEEP: ${{ (matrix.cpu_target != 'baseline' && (startsWith(github.ref, 'refs/tags/v') || inputs.full == true)) && 'full' || 'quick' }}
+          HARDCHARGER_HARNESS_CLICKBENCH: ${{ runner.temp }}/clickbench/duckdb
+          # ClickBench's DuckDB statements and table (ClickHouse/ClickBench, CC BY-NC-SA 4.0: fetched
+          # for the test, never kept in this repository), at the commit that last changed them.
+          CLICKBENCH_COMMIT: b5b34de45f98d216153494eea07b1620b5c343c2
+          CLICKBENCH_QUERIES_SHA256: 274ffe1c4f83baad2fc177bbb6773bbdab0db779faeb2970de8cc531292a5dc6
+          CLICKBENCH_CREATE_SHA256: 8065807651b163ab7006b8e451d820e2f6ddc757a6c6bd033800fe1dbc3f81e7
+        run: |
+          mkdir -p "$HARDCHARGER_HARNESS_CLICKBENCH"
+          for file in queries.sql create.sql; do
+            curl --fail --silent --show-error --location --proto =https --proto-redir =https \
+              --retry 5 --retry-all-errors --retry-max-time 120 \
+              --output "$HARDCHARGER_HARNESS_CLICKBENCH/$file" \
+              "https://raw.githubusercontent.com/ClickHouse/ClickBench/$CLICKBENCH_COMMIT/duckdb/$file"
+          done
+          # A file that is not the pinned one stops the step (never fetched again: it would not change).
+          .venv/bin/python - <<'PY'
+          import hashlib, os, pathlib, sys
+          directory = pathlib.Path(os.environ["HARDCHARGER_HARNESS_CLICKBENCH"])
+          for name, variable in (("queries.sql", "CLICKBENCH_QUERIES_SHA256"), ("create.sql", "CLICKBENCH_CREATE_SHA256")):
+              found = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+              if found != os.environ[variable]:
+                  sys.exit(f"ClickBench's {name} has sha256 {found}, not the pinned {os.environ[variable]}")
+          PY
+          echo "Planner sweep: $HARDCHARGER_HARNESS_SWEEP"
+          .venv/bin/python planner_sweep_gate.py
       # Every test that takes the `store` fixture (marker rbac_store: all the access-control
       # suites) once more, on the DuckDB file store instead of PostgreSQL. One job is enough:
       # the DuckDB store's own tests (test_rbac_duckdb_store.py) run in every job above.
@@ -890,6 +977,53 @@ jobs:
           path: dist/versions.json
           if-no-files-found: error
 
+  four-cpu:
+    name: test hooks on four CPUs (linux-arm64)
+    needs: [changes, build]
+    # The ARM fixture is uploaded before its tests. Keep testing it if another matrix leg fails.
+    if: ${{ !cancelled() && needs.changes.outputs.tested != 'true' && contains(needs.changes.outputs.build_legs, '"linux-arm64"') }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 65
+    env:
+      HARDCHARGER_TEST_BINARY: ${{ github.workspace }}/server/build/hardcharger-server-test-hooks
+      HARDCHARGER_TEST_CLIENT_BINARY: ${{ github.workspace }}/server/build/hardcharger
+      HARDCHARGER_TEST_FOUR_CPUS: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-hook-binaries
+          path: ${{ runner.temp }}
+      - uses: astral-sh/setup-uv@v10.4.0
+      - name: Prepare the test environment
+        run: |
+          mkdir -p server/build
+          tar -C server/build -xzf "$RUNNER_TEMP/test-hook-binaries.tar.gz"
+          docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
+            -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
+            -p 127.0.0.1:55433:5432 postgres:17-alpine
+          docker compose -f server/tests/docker-compose.yml up -d --wait
+          cc -O2 -Wall -Werror -shared -fPIC server/tests/four_cpus.c -ldl -o "$RUNNER_TEMP/four-cpus.so"
+          cd server/tests
+          uv venv .venv --python 3.14
+          uv pip install --python .venv/bin/python -r pyproject.toml
+      - name: Run the test-hooks suite on four CPUs
+        working-directory: server/tests
+        env:
+          HARDCHARGER_TEST_HOOKS_BASETEMP: ${{ runner.temp }}/pytest-test-hooks
+        run: |
+          cpus=$(.venv/bin/python -c 'import os; cpus = sorted(os.sched_getaffinity(0)); assert len(cpus) >= 4, cpus; print(",".join(map(str, cpus[:4])))')
+          export LD_PRELOAD="$RUNNER_TEMP/four-cpus.so"
+          taskset --cpu-list "$cpus" .venv/bin/python test_hooks_gate.py
+      - name: Upload the test-hooks servers' logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-hooks-logs-four-cpu
+          path: ${{ runner.temp }}/pytest-test-hooks/**/*.log
+          retention-days: 7
+          if-no-files-found: ignore
+
   # Compile-cache warm-up. GitHub Actions caches are per branch: a branch restores its own
   # entries and main's, never another branch's. A push to main whose tests are skipped
   # (changes.outputs.tested) runs no build, so it used to leave main no compile cache, and
@@ -977,15 +1111,9 @@ jobs:
     # (No build-env: it names the manylinux image, which a macOS leg has none of.)
     steps: *warm-steps
 
-  # The sanitizer jobs' dependency caches, kept on main. The sanitizer jobs run only on v*
-  # tags (and manual `full` runs), and a tag's caches can't be restored by any other ref, so
-  # every release gate rebuilt instrumented DuckDB and Arrow (v2.5.0: 35.6 min of the TSan job,
-  # 24.2 of ASan's) although they change only with a dependency or toolchain bump. A tag can
-  # restore main's entries: this job makes sure main has each one. It only looks the keys up
-  # when they exist (nothing is downloaded) and builds and saves only a missing one. Its steps
-  # match the `sanitize` (ASan) and `tsan` jobs' dependency steps: same tools, toolchain line,
-  # flags and recipes, so the keys are the ones those jobs look up. A change there must be
-  # made here too, or the tags miss again (and build, as before).
+  # Main warms the same dependency keys the sanitizer shards restore on release tags.
+  # Lookup-only hits skip the download. A miss installs the published engine SDK or
+  # builds the server dependency before saving it.
   warm-sanitizer-deps:
     name: warm sanitizer dependency caches (${{ matrix.name }})
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -997,17 +1125,11 @@ jobs:
             platform: linux-arm64-ubuntu
             compiler: c++
             packages: ninja-build libssl-dev flex bison
-            duckdb-build: server/scripts/build-deps.sh
-            duckdb-extra: ""
           - name: tsan
             platform: linux-arm64-tsan
             compiler: clang
             packages: clang ninja-build libssl-dev flex bison
-            duckdb-build: server/scripts/build-tsan-duckdb.sh
-            duckdb-extra: >-
-              server/scripts/build-tsan-duckdb.sh server/scripts/duckdb-extensions-tsan.cmake
-              server/scripts/duckdb-extensions-ios.cmake server/scripts/build-extension-deps.sh
-    runs-on: ubuntu-24.04-arm  # the sanitizer jobs' architecture
+    runs-on: hardcharger-linux-arm64-16core
     timeout-minutes: 180
     permissions:
       contents: read
@@ -1058,14 +1180,12 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.toolchain }}
           build: server/scripts/build-deps.sh
           lookup-only: "true"
-      - name: DuckDB
+      - name: Released engine SDK
         uses: ./.github/actions/dep-cache
         with:
           dependency: duckdb
           platform: ${{ matrix.platform }}
           toolchain: ${{ steps.toolchain.outputs.toolchain }}
-          build: ${{ matrix.duckdb-build }}
-          extra-recipes: ${{ matrix.duckdb-extra }}
           lookup-only: "true"
 
   # The Linux tarballs on the oldest glibc they claim (2.28): installed on Oracle Linux 8,
@@ -1139,10 +1259,13 @@ jobs:
     if: >-
       startsWith(github.ref, 'refs/tags/v')
       || (needs.changes.outputs.run_asan == 'true' && (inputs.full == true || inputs.only == 'asan'))
-    runs-on: ubuntu-24.04-arm
+    # The org's larger Arm runner (16 cores, 64 GB, group hardcharger-sanitizers): the
+    # instrumented builds and suites took 2-2.5 hours a job on the standard four-core runner.
+    runs-on: hardcharger-linux-arm64-16core
     env:
-      # Leave CPU and memory for the instrumented servers on the four-core ARM runner.
-      HARDCHARGER_TEST_XDIST_WORKERS: "2"
+      # Instrumented servers need several times the memory: 2 workers fit the 16 GB runner,
+      # so 6 leave headroom on 64 GB and 16 cores.
+      HARDCHARGER_TEST_XDIST_WORKERS: "6"
       HARDCHARGER_TEST_TIMEOUT_SCALE: "5"
       HARDCHARGER_TEST_PERF_SCALE: "5"
     steps:
@@ -1213,7 +1336,7 @@ jobs:
           sanitize="-fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined"
           cmake -S server -B server/build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_SCAN_FOR_MODULES=OFF -DHARDCHARGER_WEB_UI="$HARDCHARGER_UI_TARBALL" \
-            "${launcher[@]}" \
+            -DHARDCHARGER_TEST_HOOKS=ON "${launcher[@]}" \
             -DCMAKE_CXX_FLAGS="$sanitize -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="$sanitize"
           cmake --build server/build-asan
@@ -1250,11 +1373,12 @@ jobs:
           uv pip install --python .venv/bin/python -r pyproject.toml
           # In parallel, then the `serial` tests alone (as in the build job).
           echo "CPUs: $(getconf _NPROCESSORS_ONLN); pytest-xdist workers: $HARDCHARGER_TEST_XDIST_WORKERS"
-          .venv/bin/python -m pytest -v -n "$HARDCHARGER_TEST_XDIST_WORKERS" -m "not serial" --durations=10
-          .venv/bin/python -m pytest -q -m serial --durations=5
+          .venv/bin/python -m pytest -v -n "$HARDCHARGER_TEST_XDIST_WORKERS" -m "not serial and not native_speed" --durations=10
+          .venv/bin/python -m pytest -q -m "serial and not native_speed" --durations=5
       - name: Chargewire conformance suite (ASan, UBSan)
         working-directory: third_party/chargewire/conformance
         env:
+          CHARGEWIRE_TEST_TIMEOUT_SCALE: ${{ env.HARDCHARGER_TEST_TIMEOUT_SCALE }}
           # log_path: every report goes to a file of its own, also one made while a server shuts
           # down after its test's last assertion; the "Sanitizer reports" step fails on any.
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:detect_stack_use_after_return=1:log_path=${{ github.workspace }}/asan-reports/asan
@@ -1330,33 +1454,45 @@ jobs:
   # tests; an uninstrumented dependency hides races and invents false ones), then the
   # server and conformance suites. Each sanitized process writes its reports to a file;
   # any unsuppressed report fails the job (server/tests/tsan.supp holds the few
-  # justified third-party suppressions). OpenSSL and the C++ runtime are the system's.
+  # justified third-party suppressions). Both the server and the engine use instrumented OpenSSL.
   # When it runs: as the address sanitizer job (v* tags, and a manual run with `full`, or
   # `only: tsan`). On Arm, as production runs.
   tsan:
-    name: thread sanitizer (linux-arm64)
+    name: thread sanitizer (linux-arm64, ${{ matrix.shard }}/2)
     needs: [changes, web-ui]
     if: >-
       startsWith(github.ref, 'refs/tags/v')
-      || (needs.changes.outputs.run_tsan == 'true' && (inputs.full == true || inputs.only == 'tsan'))
-    runs-on: ubuntu-24.04-arm
+      || (needs.changes.outputs.run_tsan == 'true' && (inputs.full == true || startsWith(inputs.only, 'tsan')))
+    # The org's larger Arm runner (16 cores, 64 GB, group hardcharger-sanitizers): a shard
+    # took 2-2.5 hours on the standard four-core runner.
+    runs-on: hardcharger-linux-arm64-16core
     timeout-minutes: 360
+    # Half the test files each, on runners of their own: the whole selection on one 16 GB runner
+    # ran out of memory (the runner was lost 13 to 26 minutes into the tests, 4 times) and, with
+    # the workers it could hold, took more than 3 hours.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '[1,2]' || needs.changes.outputs.tsan_shards) }}
     env:
+      HARDCHARGER_TEST_SHARD: ${{ matrix.shard }}/2
       CC: clang
       CXX: clang++
       CFLAGS: -fsanitize=thread -gline-tables-only
       CXXFLAGS: -fsanitize=thread -gline-tables-only
       LDFLAGS: -fsanitize=thread
-      # Instrumented servers use several times the memory: fewer workers. They also run
-      # several times slower: the waits tests size by hand stretch five times.
-      HARDCHARGER_TEST_XDIST_WORKERS: "3"
+      # Instrumented servers use several times the memory: fewer workers (3 lost a
+      # 16 GB runner twice, 26 minutes into the tests, with the distributed suites' 3-node
+      # clusters each; 6 on the 64 GB runner keeps that ratio with room to spare). They also
+      # run several times slower: the waits tests size by hand stretch five times.
+      HARDCHARGER_TEST_XDIST_WORKERS: "6"
       HARDCHARGER_TEST_TIMEOUT_SCALE: "5"
       # The serial suites run here for their races and results, not their speed: the
       # TPC-H 30 s limits stretch 15 times (10 clients took 289 s instrumented), and the
       # access-control concurrency test makes 3 passes per client, not 10 (it took 42 min).
       HARDCHARGER_TEST_PERF_SCALE: "15"
       HARDCHARGER_TEST_CONCURRENCY_ROUNDS: "3"
-      # Only this unshipped fixture links optional extensions into instrumented DuckDB.
+      # The released TSan SDK links the instrumented optional extensions into DuckDB.
       # Native and ASan jobs exercise the release's signed runtime module behavior.
       HARDCHARGER_TEST_TSAN_EXTENSIONS: "1"
       TSAN_REPORTS: ${{ github.workspace }}/tsan-reports
@@ -1402,14 +1538,12 @@ jobs:
           platform: linux-arm64-tsan
           toolchain: ${{ steps.toolchain.outputs.toolchain }}
           build: server/scripts/build-deps.sh
-      - name: DuckDB (cached)
+      - name: Released ThreadSanitizer engine SDK (cached)
         uses: ./.github/actions/dep-cache
         with:
           dependency: duckdb
           platform: linux-arm64-tsan
           toolchain: ${{ steps.toolchain.outputs.toolchain }}
-          build: server/scripts/build-tsan-duckdb.sh
-          extra-recipes: server/scripts/build-tsan-duckdb.sh server/scripts/duckdb-extensions-tsan.cmake server/scripts/duckdb-extensions-ios.cmake server/scripts/build-extension-deps.sh
       - uses: mozilla-actions/sccache-action@v0.0.11
       - name: sccache directory (restore)
         uses: ./.github/actions/sccache-dir
@@ -1420,11 +1554,39 @@ jobs:
       - name: Build the server with ThreadSanitizer
         run: |
           read -ra launcher <<< "$(server/scripts/sccache-launcher.sh || true)"
+          sdk="$PWD/server/.deps/duckdb-install"
           cmake -S server -B server/build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DHARDCHARGER_WEB_UI="$HARDCHARGER_UI_TARBALL" \
+            -DHARDCHARGER_WEB_UI="$HARDCHARGER_UI_TARBALL" -DHARDCHARGER_TEST_HOOKS=ON \
+            -DOPENSSL_ROOT_DIR="$sdk" -DOPENSSL_USE_STATIC_LIBS=TRUE \
+            -DOPENSSL_INCLUDE_DIR="$sdk/include" -DOPENSSL_SSL_LIBRARY="$sdk/lib/libssl.a" \
+            -DOPENSSL_CRYPTO_LIBRARY="$sdk/lib/libcrypto.a" \
             "${launcher[@]}"
           cmake --build server/build-tsan
           cmake --build server/build-tsan --target chargewire-sdk-tests
+      # The instrumented OpenSSL is the only one: no binary under test loads the system's
+      # libssl or libcrypto, and the server's own copy calls into TSan.
+      - name: The TSan binaries use only the instrumented OpenSSL
+        run: |
+          for binary in hardcharger-server hardcharger hardcharger-unit-tests hardcharger-client-tests chargewire/chargewire-sdk-tests; do
+            path="server/build-tsan/$binary"
+            [ -f "$path" ] || { echo "$path is missing"; exit 1; }
+            # Direct (readelf) and through other libraries (ldd).
+            needed="$(readelf -d "$path" | awk '/NEEDED/ {print $NF}'; ldd "$path")"
+            if grep -E 'libssl|libcrypto' <<<"$needed"; then echo "$path loads the system OpenSSL"; exit 1; fi
+            echo "$binary: no system OpenSSL"
+          done
+          # OpenSSL's code sits in the server or in libduckdb (which links it too and exports it,
+          # so the server's references may resolve there): wherever it is, it calls into TSan.
+          found=0
+          for elf in server/build-tsan/hardcharger-server server/.deps/duckdb-install/lib/libduckdb.so; do
+            symbols="$(nm --defined-only "$elf" 2>/dev/null; nm -D --defined-only "$elf" 2>/dev/null)"
+            grep -qw ASN1_STRING_cmp <<<"$symbols" || continue
+            found=$((found + 1))
+            calls="$(objdump -d --disassemble=ASN1_STRING_cmp "$elf" | grep -c '__tsan_' || true)"
+            echo "$elf: ASN1_STRING_cmp with $calls TSan calls"
+            [ "$calls" -gt 0 ] || { echo "$elf has an uninstrumented OpenSSL"; exit 1; }
+          done
+          [ "$found" -gt 0 ] || { echo "neither the server nor libduckdb defines OpenSSL's ASN1_STRING_cmp"; exit 1; }
       - name: sccache directory (save)
         if: always()
         uses: ./.github/actions/sccache-dir
@@ -1446,6 +1608,7 @@ jobs:
       # report file, which the step after the suites checks.
       # The SDK's unit tests, the security-event limiter's concurrent Admit/Flush among them.
       - name: Chargewire SDK unit tests (TSan)
+        if: matrix.shard == 1
         env:
           TSAN_OPTIONS: >-
             halt_on_error=0 exitcode=66 second_deadlock_stack=1
@@ -1470,12 +1633,16 @@ jobs:
           uv venv .venv --python 3.14
           uv pip install --python .venv/bin/python -r pyproject.toml
           echo "CPUs: $(getconf _NPROCESSORS_ONLN); pytest-xdist workers: $HARDCHARGER_TEST_XDIST_WORKERS"
-          .venv/bin/python -m pytest -q -n "$HARDCHARGER_TEST_XDIST_WORKERS" -m "not serial" --durations=10
-          .venv/bin/python -m pytest -q -m serial --durations=5
+          # The runner's memory every 30 s, in the live log: a runner lost to memory leaves
+          # no log of its own (it happened twice), this one says how close it came.
+          ( while sleep 30; do echo "memory: $(free -m | awk '/^Mem:/ {print $3 " MB used, " $7 " MB available"}')"; done ) &
+          .venv/bin/python -m pytest -q -n "$HARDCHARGER_TEST_XDIST_WORKERS" -m "not serial and not native_speed" --durations=10
+          .venv/bin/python -m pytest -q -m "serial and not native_speed" --durations=5
       - name: Chargewire conformance suite (TSan)
-        if: success() || failure()
+        if: (success() || failure()) && matrix.shard == 1
         working-directory: third_party/chargewire/conformance
         env:
+          CHARGEWIRE_TEST_TIMEOUT_SCALE: ${{ env.HARDCHARGER_TEST_TIMEOUT_SCALE }}
           TSAN_OPTIONS: >-
             halt_on_error=0 exitcode=66 second_deadlock_stack=1
             suppressions=${{ github.workspace }}/server/tests/tsan.supp
@@ -1537,7 +1704,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: tsan-reports
+          name: tsan-reports-${{ matrix.shard }}
           path: tsan-reports/
           if-no-files-found: ignore
 
@@ -1548,7 +1715,7 @@ jobs:
   # already passed (changes.outputs.tested), it takes that run's Linux tarballs: the
   # binaries that were tested, not a rebuild.
   image:
-    needs: [changes, build, performance, portable, sanitize, tsan, ui-checks, ui-e2e, windows, verify-macos, verify-windows, ios, ios-archive, android, desktop, checksums, python-checks]
+    needs: [changes, build, four-cpu, performance, portable, sanitize, tsan, ui-checks, ui-e2e, windows, verify-macos, verify-windows, ios, ios-archive, android, desktop, checksums, python-checks]
     if: >-
       ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.run_rest == 'true'
           && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
@@ -1990,7 +2157,7 @@ jobs:
   # fails unless every job it needs succeeded (none skipped) and the run signed.
   release:
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
-    needs: [changes, build, performance, portable, sanitize, tsan, ui-checks, ui-e2e, image, windows, checksums, verify-macos, verify-windows, ios, ios-archive, desktop, android, python-checks]
+    needs: [changes, build, four-cpu, performance, portable, sanitize, tsan, ui-checks, ui-e2e, image, windows, checksums, verify-macos, verify-windows, ios, ios-archive, desktop, android, python-checks]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -2004,7 +2171,7 @@ jobs:
         run: |
           echo "needed jobs: $RESULTS"
           echo "signed: $SIGN; macOS signatures: $MACOS; Windows signatures: $WINDOWS"
-          [ "$(jq -r 'length' <<< "$RESULTS")" -eq 18 ] || { echo "expected the results of 18 jobs"; exit 1; }
+          [ "$(jq -r 'length' <<< "$RESULTS")" -eq 19 ] || { echo "expected the results of 19 jobs"; exit 1; }
           [ "$(jq -r 'map(select(. != "success")) | length' <<< "$RESULTS")" -eq 0 ] || { echo "a needed job did not succeed"; exit 1; }
           [ "$SIGN" = true ] && [ "$MACOS" = success ] && [ "$WINDOWS" = success ] || { echo "the release is not signed"; exit 1; }
       - uses: actions/checkout@v7
@@ -2051,14 +2218,63 @@ jobs:
             --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
             --config desktop/src-tauri/tauri.conf.json > dist/latest.json
           jq -e '.platforms | length == 3' dist/latest.json
+      # The Helm chart, under the server's version (test_helm_chart.py keeps Chart.yaml in step),
+      # attached to the release; the chart job pushes the same package to GHCR.
+      - name: Package the Helm chart
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$(yq -r .version helm/hardcharger/Chart.yaml)" = "$version" ] \
+            && [ "$(yq -r .appVersion helm/hardcharger/Chart.yaml)" = "$version" ] \
+            || { echo "helm/hardcharger/Chart.yaml is not versioned $version"; exit 1; }
+          helm lint helm/hardcharger
+          mkdir chart
+          helm package helm/hardcharger --destination chart
+          test -f "chart/hardcharger-$version.tgz"
+          (cd chart && sha256sum "hardcharger-$version.tgz" > "hardcharger-$version.tgz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: helm-chart
+          path: chart/hardcharger-*.tgz
+          if-no-files-found: error
       # A release candidate is a pre-release, which GitHub never makes the latest release
       # (what install.sh and releases/latest resolve); a release is made the latest.
       - uses: softprops/action-gh-release@v3
         with:
           body_path: release-notes.md
-          files: dist/*
+          files: |
+            dist/*
+            chart/*
           prerelease: ${{ steps.notes.outputs.prerelease == 'true' }}
           make_latest: ${{ steps.notes.outputs.prerelease == 'true' && 'false' || 'true' }}
+
+  # The Helm chart at oci://ghcr.io/gizmodata/charts/hardcharger, the package the release
+  # attached (a job of its own: a failed push can be re-run alone).
+  chart:
+    if: ${{ !cancelled() && needs.release.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: helm-chart
+          path: chart
+      - name: Push the chart to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          helm push "chart/hardcharger-$version.tgz" oci://ghcr.io/gizmodata/charts
+          # As a user installs it: signed out. A new GHCR package starts private; make
+          # gizmodata/charts/hardcharger public once (package settings), then re-run this job.
+          helm registry logout ghcr.io
+          shown=$(helm show chart oci://ghcr.io/gizmodata/charts/hardcharger --version "$version") \
+            || { echo "::error::the chart can't be read signed out: is the GHCR package public?"; exit 1; }
+          grep -qx "appVersion: \"\?$version\"\?" <<< "$shown" \
+            || { echo "::error::the pushed chart does not show appVersion $version"; exit 1; }
 
   # Publish to Play's internal testing track, as iOS uploads to TestFlight; the build replaces
   # the track's previous release or leftover draft. Closed/open testing and production stay manual.

@@ -25,14 +25,16 @@ import { internalQueryTag } from "./queryTags";
 export const elevateSql = "SET ROLE SYSTEM ADMIN";
 
 /** Whether the session acts as System Admin right now, in the server's own words. */
-export const systemAdminCheckSql = "SELECT HARDCHARGER_IS_SYSTEM_ADMIN() AS system_admin";
+// A bound query runs on the owning session even when that tab forces distributed execution.
+export const systemAdminCheckSql =
+  "SELECT HARDCHARGER_IS_SYSTEM_ADMIN() AS system_admin WHERE HARDCHARGER_CURRENT_SESSION() = $session";
 
 /**
  * Asks the session itself. Anything but a plain `true` is "no": a session that said SET ROLE
  * SYSTEM ADMIN and lost it (revoked, or the store did not answer) runs nothing, this included.
  */
 export async function actsAsSystemAdmin(conn: Connection): Promise<boolean> {
-  const table = await conn.query(systemAdminCheckSql, undefined, { queryTag: internalQueryTag });
+  const table = await conn.query(systemAdminCheckSql, { session: conn.sessionId }, { queryTag: internalQueryTag });
   const row: unknown = table.get(0)?.toJSON();
   return (row as { system_admin?: unknown } | undefined)?.system_admin === true;
 }

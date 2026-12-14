@@ -1,0 +1,298 @@
+#include "plan/extract.hpp"
+#include "plan/write_target.hpp"
+
+#include <duckdb/catalog/catalog.hpp>
+#include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
+#include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
+#include <duckdb/common/error_data.hpp>
+#include <duckdb/main/capi_v2/capi_v2_internal.hpp>
+#include <duckdb/main/client_context.hpp>
+#include <duckdb/optimizer/cte_inlining.hpp>
+#include <duckdb/optimizer/optimizer.hpp>
+#include <duckdb/parser/parser.hpp>
+#include <duckdb/planner/expression/bound_aggregate_expression.hpp>
+#include <duckdb/planner/expression/bound_function_expression.hpp>
+#include <duckdb/planner/expression/bound_window_expression.hpp>
+#include <duckdb/function/scalar/generic_functions.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/planner/logical_operator_deep_copy.hpp>
+#include <duckdb/planner/logical_operator_visitor.hpp>
+#include <duckdb/planner/operator/logical_create_table.hpp>
+#include <duckdb/planner/operator/logical_cteref.hpp>
+#include <duckdb/planner/operator/logical_delete.hpp>
+#include <duckdb/planner/operator/logical_insert.hpp>
+#include <duckdb/planner/operator/logical_materialized_cte.hpp>
+#include <duckdb/planner/operator/logical_merge_into.hpp>
+#include <duckdb/planner/operator/logical_projection.hpp>
+#include <duckdb/planner/operator/logical_update.hpp>
+#include <duckdb/planner/planner.hpp>
+
+#include <optional>
+
+namespace hardcharger::plan {
+
+namespace dd = duckdb;
+
+namespace {
+
+// The name of the volatile function in `expression` (deepest first); empty when it calls none.
+// error() is not one: DuckDB marks it volatile only so that it is never folded (its own
+// IsVolatileIgnoringError skips it too), and it answers alike on every node (a scalar
+// subquery's "more than one row" check is one).
+std::string VolatileIn(const dd::Expression& expression) {
+  if (!expression.IsVolatile()) return {};
+  std::string found;
+  dd::ExpressionIterator::EnumerateChildren(expression, [&](const dd::Expression& child) {
+    if (found.empty()) found = VolatileIn(child);
+  });
+  if (!found.empty()) return found;
+  // The expression itself: only these say volatile of themselves; the others only through a child.
+  switch (expression.GetExpressionClass()) {
+    case dd::ExpressionClass::BOUND_FUNCTION: {
+      const auto& function = expression.Cast<dd::BoundFunctionExpression>().Function();
+      const std::string name = function.GetName().GetIdentifierName();
+      if (name == dd::ErrorFun::Name || function.GetStability() != dd::FunctionStability::VOLATILE) return {};
+      return name;
+    }
+    case dd::ExpressionClass::BOUND_AGGREGATE: {
+      const auto& function = expression.Cast<dd::BoundAggregateExpression>().Function();
+      return function.GetStability() == dd::FunctionStability::VOLATILE ? function.GetName().GetIdentifierName() : std::string();
+    }
+    case dd::ExpressionClass::BOUND_WINDOW: {
+      const auto& window = expression.Cast<dd::BoundWindowExpression>();
+      if (window.AggregateFunction() && window.AggregateFunction()->GetStability() == dd::FunctionStability::VOLATILE) {
+        return window.AggregateFunction()->GetName().GetIdentifierName();
+      }
+      if (window.WindowFunction() && window.WindowFunction()->GetStability() == dd::FunctionStability::VOLATILE) {
+        return window.WindowFunction()->GetName().GetIdentifierName();
+      }
+      return {};
+    }
+    default:
+      return {};
+  }
+}
+
+}  // namespace
+
+std::string VolatileFunction(const dd::LogicalOperator& op) {
+  std::string found;
+  dd::LogicalOperatorVisitor::EnumerateExpressions(op, [&](const dd::unique_ptr<dd::Expression>* expression) {
+    if (found.empty() && *expression) found = VolatileIn(**expression);
+  });
+  for (const auto& child : op.children) {
+    if (!found.empty()) break;
+    if (child) found = VolatileFunction(*child);
+  }
+  return found;
+}
+
+void InTransaction(dd::ClientContext& context, const std::function<void()>& work) {
+  context.RunFunctionInTransaction(work);
+}
+
+OptimizedPlan Optimize(dd::ClientContext& context, const std::string& sql) {
+  dd::Parser parser(context);
+  parser.ParseQuery(sql);
+  if (parser.statements.size() != 1) throw NotPlaced("not a single statement");
+  auto& statement = *parser.statements[0];
+  if (statement.type != dd::StatementType::SELECT_STATEMENT) throw NotPlaced("not a SELECT");
+  if (!statement.named_param_map.empty()) throw NotPlaced("the statement has parameters");
+  dd::Planner planner(context);
+  planner.CreatePlan(std::move(parser.statements[0]));
+  OptimizedPlan out;
+  for (const auto& name : planner.names) out.names.push_back(name.GetIdentifierName());
+  out.types = planner.types;
+  out.binder = planner.binder;
+  // The whole built-in optimizer. ClientContext::ExtractPlan is not an alternative: it
+  // resolves bindings to positions, which the SQL exporter refuses.
+  dd::Optimizer optimizer(*out.binder, context);
+  out.root = optimizer.Optimize(std::move(planner.plan));
+  out.root->ResolveOperatorTypes();
+  return out;
+}
+
+namespace {
+
+using Slot = dd::unique_ptr<dd::LogicalOperator>;
+
+// The places in the plan below `slot` that read the CTE `cte`.
+void Readers(Slot& slot, dd::TableIndex cte, std::vector<Slot*>& out) {
+  if (slot->type == dd::LogicalOperatorType::LOGICAL_CTE_REF && slot->Cast<dd::LogicalCTERef>().cte_index == cte) {
+    out.push_back(&slot);
+    return;
+  }
+  for (auto& child : slot->children) Readers(child, cte, out);
+}
+
+// The rows the scans below `op` give by the optimizer's estimates; nullopt when one has none.
+std::optional<double> ScanRowsBelow(const dd::LogicalOperator& op) {
+  double rows = 0;
+  if (op.type == dd::LogicalOperatorType::LOGICAL_GET) {
+    if (!op.has_estimated_cardinality) return std::nullopt;
+    rows += static_cast<double>(op.estimated_cardinality);
+  }
+  for (const auto& child : op.children) {
+    auto below = ScanRowsBelow(*child);
+    if (!below) return std::nullopt;
+    rows += *below;
+  }
+  return rows;
+}
+
+bool Has(const dd::LogicalOperator& op, dd::LogicalOperatorType type) {
+  if (op.type == type) return true;
+  for (const auto& child : op.children) {
+    if (Has(*child, type)) return true;
+  }
+  return false;
+}
+
+// Whether a reader of `cte` is below a DELIM_JOIN: a copy holding a DELIM_GET would then answer
+// to the wrong join (the engine's own inlining stops for the same reason).
+bool ReaderBelowDelimJoin(const dd::LogicalOperator& op, dd::TableIndex cte, bool below) {
+  if (op.type == dd::LogicalOperatorType::LOGICAL_CTE_REF && op.Cast<dd::LogicalCTERef>().cte_index == cte) return below;
+  below = below || op.type == dd::LogicalOperatorType::LOGICAL_DELIM_JOIN;
+  for (const auto& child : op.children) {
+    if (ReaderBelowDelimJoin(*child, cte, below)) return true;
+  }
+  return false;
+}
+
+// A copy made through serialization (LogicalOperator::Copy) has none of DuckDB's estimates: the
+// estimates of the CTE's own plan, operator by operator, are the copy's too. Without them every
+// operator of the copy reads as 1000 rows to whatever estimates or costs it.
+void CopyEstimates(const dd::LogicalOperator& from, dd::LogicalOperator& to) {
+  if (from.type != to.type) return;
+  if (from.has_estimated_cardinality) {
+    to.estimated_cardinality = from.estimated_cardinality;
+    to.has_estimated_cardinality = true;
+  }
+  if (from.children.size() != to.children.size()) return;
+  for (size_t i = 0; i < from.children.size(); ++i) CopyEstimates(*from.children[i], *to.children[i]);
+}
+
+void InlineBelow(dd::Binder& binder, Slot& slot, int tasks, bool apply, std::vector<CopiedCte>& found) {
+  for (auto& child : slot->children) InlineBelow(binder, child, tasks, apply, found);
+  if (slot->type != dd::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE || slot->children.size() != 2) return;
+  auto& cte = slot->Cast<dd::LogicalMaterializedCTE>();
+  auto& definition = cte.children[0];
+  if (cte.materialize == dd::CTEMaterialize::CTE_MATERIALIZE_ALWAYS || definition->HasSideEffects()) return;
+  std::vector<Slot*> readers;
+  Readers(cte.children[1], cte.table_index, readers);
+  if (readers.size() < 2) return;  // one reader is the engine's to inline, and it did not
+  // A copy must be the CTE's rows again: nothing volatile, nothing that reads a CTE being built.
+  dd::PreventInlining prevent;
+  prevent.VisitOperator(*definition);
+  if (prevent.prevent_inlining || Has(*definition, dd::LogicalOperatorType::LOGICAL_RECURSIVE_CTE)) return;
+  if (Has(*definition, dd::LogicalOperatorType::LOGICAL_DELIM_GET) && ReaderBelowDelimJoin(*cte.children[1], cte.table_index, false)) return;
+  definition->ResolveOperatorTypes();
+  for (auto* reader : readers) {
+    auto& ref = (*reader)->Cast<dd::LogicalCTERef>();
+    if (ref.is_recurring || ref.correlated_columns != 0 || ref.chunk_types != definition->types) return;
+  }
+  // Whether the copies are worth planning (extract.hpp).
+  const auto own = ScanRowsBelow(*cte.children[1]);
+  const auto defined = ScanRowsBelow(*definition);
+  if (!own || !defined) return;
+  const double extra = static_cast<double>(readers.size() - 1) * *defined;
+  if (!(extra < static_cast<double>(tasks) * *own)) return;
+  const CopiedCte copied{cte.ctename.GetIdentifierName(), readers.size()};
+  if (!apply) {
+    found.push_back(copied);
+    return;
+  }
+  // Every reader but the last gets a copy with table indexes of its own; the last takes the plan.
+  std::vector<Slot> copies;
+  try {
+    for (size_t i = 0; i + 1 < readers.size(); ++i) {
+      dd::LogicalOperatorDeepCopy copier(binder, nullptr);
+      copies.push_back(copier.DeepCopy(definition));
+      CopyEstimates(*definition, *copies.back());
+    }
+  } catch (const std::exception&) {
+    return;  // a plan that cannot be copied (a scan that does not serialize): as it was
+  }
+  copies.push_back(std::move(definition));
+  for (size_t i = 0; i < readers.size(); ++i) {
+    const auto index = (*readers[i])->Cast<dd::LogicalCTERef>().table_index;
+    const bool estimated = copies[i]->has_estimated_cardinality;
+    const auto rows = copies[i]->estimated_cardinality;
+    auto projection = dd::LogicalProjection::CreateIdentity(index, std::move(copies[i]));
+    if (estimated) projection->SetEstimatedCardinality(rows);
+    *readers[i] = std::move(projection);
+  }
+  found.push_back(copied);
+  Slot rest = std::move(cte.children[1]);
+  slot = std::move(rest);
+}
+
+}  // namespace
+
+std::vector<CopiedCte> InlineCtes(OptimizedPlan& plan, int tasks, bool apply) {
+  std::vector<CopiedCte> found;
+  if (tasks < 2 || !plan.root || !plan.binder || !Has(*plan.root, dd::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE)) return found;
+  InlineBelow(*plan.binder, plan.root, tasks, apply, found);
+  if (apply && !found.empty()) plan.root->ResolveOperatorTypes();
+  return found;
+}
+
+namespace {
+
+WriteTarget TableTarget(const dd::TableCatalogEntry& table) {
+  return {table.ParentCatalog().GetName().GetIdentifierName(), table.ParentSchema().name.GetIdentifierName(),
+          table.name.GetIdentifierName()};
+}
+
+// The first write of a table in the plan, from the top (a RETURNING puts a projection above it).
+std::optional<WriteTarget> WrittenTable(dd::LogicalOperator& op) {
+  using Type = dd::LogicalOperatorType;
+  switch (op.type) {
+    case Type::LOGICAL_INSERT:
+      return TableTarget(op.Cast<dd::LogicalInsert>().table);
+    case Type::LOGICAL_UPDATE:
+      return TableTarget(op.Cast<dd::LogicalUpdate>().table);
+    case Type::LOGICAL_DELETE:
+      return TableTarget(op.Cast<dd::LogicalDelete>().table);
+    case Type::LOGICAL_MERGE_INTO:
+      return TableTarget(op.Cast<dd::LogicalMergeInto>().table);
+    case Type::LOGICAL_CREATE_TABLE: {
+      auto& create = op.Cast<dd::LogicalCreateTable>();
+      return WriteTarget{create.schema.ParentCatalog().GetName().GetIdentifierName(), create.schema.name.GetIdentifierName(),
+                         create.info->Base().GetTableName().GetIdentifierName()};
+    }
+    default:
+      break;
+  }
+  for (auto& child : op.children) {
+    if (auto found = WrittenTable(*child)) return found;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+WriteTarget BoundWriteTarget(duckdb_v2_connection_handle connection, const std::string& sql) {
+  auto& context = *dd::capiv2::Convert(connection)->context;
+  std::optional<WriteTarget> target;
+  try {
+    InTransaction(context, [&] {
+      dd::Parser parser(context);
+      parser.ParseQuery(sql);
+      if (parser.statements.size() != 1) throw NotPlaced("not a single statement");
+      if (!parser.statements[0]->named_param_map.empty()) throw NotPlaced("the statement has parameters");
+      // Bound only: the binder resolves the target's name; nothing is optimized or run.
+      dd::Planner planner(context);
+      planner.CreatePlan(std::move(parser.statements[0]));
+      if (planner.plan) target = WrittenTable(*planner.plan);
+    });
+  } catch (const NotPlaced&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw BindRefused(dd::ErrorData(e).Message());
+  }
+  if (!target) throw NotPlaced("the statement writes no table");
+  return *target;
+}
+
+}  // namespace hardcharger::plan

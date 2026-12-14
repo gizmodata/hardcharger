@@ -180,6 +180,12 @@ void ResolveEnvironmentVariables(ClientConfig& config) {
       }
     }
   }
+  if (!config.follow_locations) {
+    if (const char* val = get_env("HARDCHARGER_FOLLOW_LOCATIONS")) {
+      const std::string v = val;
+      config.follow_locations = v == "1" || v == "true" || v == "yes" || v == "on";
+    }
+  }
   if (config.result_partitions == 0) config.result_partitions = 8;  // the default: split large results
   config.result_partitions = std::clamp(config.result_partitions, 1, 256);
 

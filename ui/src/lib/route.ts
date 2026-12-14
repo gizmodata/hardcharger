@@ -3,7 +3,8 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-export type Page = "query" | "sessions" | "api" | "monitor" | "query-detail" | "configuration" | "not-found";
+export type Page =
+  "cluster" | "query" | "sessions" | "api" | "monitor" | "query-detail" | "configuration" | "not-found";
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -11,6 +12,7 @@ export function pageOf(pathname: string): Page {
   const rest = pathname.startsWith(base) ? pathname.slice(base.length) : pathname;
   const path = rest.replace(/\/+$/, "");
   if (path === "" || path === "/query") return "query";
+  if (path === "/cluster") return "cluster";
   if (path === "/sessions") return "sessions";
   if (path === "/monitor") return "monitor";
   if (path === "/monitor/query") return "query-detail";
@@ -21,7 +23,8 @@ export function pageOf(pathname: string): Page {
 
 export function pathOf(page: Page): string {
   if (page === "query-detail") return `${base}/monitor/query`;
-  if (page === "sessions" || page === "api" || page === "monitor" || page === "configuration") return `${base}/${page}`;
+  if (page === "cluster" || page === "sessions" || page === "api" || page === "monitor" || page === "configuration")
+    return `${base}/${page}`;
   return `${base}/`;
 }
 

@@ -17,3 +17,44 @@ it("shows a DuckDB estimate while receiving rows", () => {
   expect(screen.getByRole("progressbar").getAttribute("value")).toBe("0.42");
   expect(screen.getByText("Receiving results…")).toBeTruthy();
 });
+it("counts worker tasks across stages without calling them overall query percent", () => {
+  render(
+    <QueryProgress
+      rows={0}
+      document={doc({
+        progress: { fraction: 0.9 },
+        distribution: {
+          plan: "staged",
+          nodes: 2,
+          state: "running",
+          fragments: [
+            { node: "a", stage: "first", state: "succeeded" },
+            { node: "a", stage: "second", state: "running", progress: 0.3 },
+            { node: "b", stage: "second", state: "running" },
+          ],
+        },
+      })}
+    />,
+  );
+  expect(screen.getByText(/1 of 3 worker tasks complete/)).toBeTruthy();
+  expect(screen.getByRole("progressbar").getAttribute("max")).toBe("3");
+  expect(screen.queryByText(/90%/)).toBeNull();
+});
+
+it("does not imply the whole query is done when its first named stage finishes", () => {
+  render(
+    <QueryProgress
+      rows={0}
+      document={doc({
+        distribution: {
+          plan: "fragments",
+          nodes: 1,
+          state: "staging",
+          fragments: [{ node: "a", stage: "first", state: "succeeded" }],
+        },
+      })}
+    />,
+  );
+  expect(screen.getByText("Preparing the next stage…")).toBeTruthy();
+  expect(screen.getByText(/1 of 1 worker tasks complete/)).toBeTruthy();
+});

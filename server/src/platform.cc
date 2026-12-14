@@ -2,6 +2,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <sddl.h>
+#include <shellapi.h>  // CommandLineToArgvW
 #include <wincrypt.h>
 #include <psapi.h>
 #include <tlhelp32.h>
@@ -42,6 +44,7 @@
 #include <cstring>
 #include <exception>
 #include <iterator>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <cstdlib>
@@ -195,22 +198,62 @@ std::string Utf8Path(const std::filesystem::path& path) {
   return std::string(reinterpret_cast<const char*>(text.data()), text.size());
 }
 
-std::string MakePrivateTempDirectory(const std::string& prefix) {
+std::string Utf8NativePath(const std::filesystem::path& path) {
+  const std::u8string text = path.u8string();
+  return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
+std::FILE* OpenFileUtf8(const std::string& path, const char* mode) {
 #ifdef _WIN32
-  // %TEMP% is the user's own (inheritable ACL); a random name no one can take first,
-  // created atomically by create_directory (false when it already exists).
+  const std::filesystem::path wide = PathFromUtf8(path);
+  const std::filesystem::path wide_mode = PathFromUtf8(mode);
+  return _wfopen(wide.c_str(), wide_mode.c_str());
+#else
+  return std::fopen(path.c_str(), mode);
+#endif
+}
+
+std::string MakePrivateTempDirectory(const std::string& prefix, const std::string& parent) {
+  const auto root = parent.empty() ? std::filesystem::temp_directory_path() : PathFromUtf8(parent);
+#ifdef _WIN32
+  // An operator-supplied parent may be shared. Create the child with a protected
+  // DACL granting this process's user full access, inherited by its files/subdirectories.
+  // Set it at creation, so there is no interval with the parent's broader permissions.
+  HANDLE token = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    throw std::runtime_error("cannot read the user for a private temporary directory");
+  }
+  std::unique_ptr<void, decltype(&CloseHandle)> token_owner(token, &CloseHandle);
+  DWORD size = 0;
+  GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+  if (!size) throw std::runtime_error("cannot read the user for a private temporary directory");
+  std::vector<unsigned char> user(size);
+  if (!GetTokenInformation(token, TokenUser, user.data(), size, &size)) {
+    throw std::runtime_error("cannot read the user for a private temporary directory");
+  }
+  LPWSTR sid = nullptr;
+  if (!ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &sid)) {
+    throw std::runtime_error("cannot identify the user for a private temporary directory");
+  }
+  std::unique_ptr<void, decltype(&LocalFree)> sid_owner(sid, &LocalFree);
+  const std::wstring sddl = std::wstring(L"D:P(A;OICI;FA;;;") + sid + L")";
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+    throw std::runtime_error("cannot protect a private temporary directory");
+  }
+  std::unique_ptr<void, decltype(&LocalFree)> descriptor_owner(descriptor, &LocalFree);
+  SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
   std::random_device random;
   for (int attempt = 0; attempt < 100; attempt++) {
     char suffix[13];
     std::snprintf(suffix, sizeof(suffix), "%06x%06x", random() & 0xffffff, random() & 0xffffff);
-    const auto path = std::filesystem::temp_directory_path() / (prefix + suffix);
-    std::error_code ec;
-    if (std::filesystem::create_directory(path, ec)) return Utf8Path(path);
-    if (ec) break;
+    const auto path = root / (prefix + suffix);
+    if (CreateDirectoryW(path.c_str(), &attributes)) return Utf8Path(path);
+    if (GetLastError() != ERROR_ALREADY_EXISTS) break;
   }
   throw std::runtime_error("cannot create a private temporary directory");
 #else
-  std::string base = std::filesystem::temp_directory_path().string() + "/" + prefix + "XXXXXX";
+  std::string base = Utf8Path(root / (prefix + "XXXXXX"));
   if (mkdtemp(base.data()) == nullptr) throw std::runtime_error("cannot create a private temporary directory");
   return base;
 #endif
@@ -299,6 +342,20 @@ std::string Narrow(const std::wstring& text) {
 }
 
 }  // namespace
+
+std::vector<std::string> Utf8Arguments(int argc, char** argv) {
+  // Arguments an embedding application passes (hardcharger_server_start) are its own, in
+  // UTF-8: only the process's own argv is read again from its wide command line.
+  if (argv != __argv || argc != __argc) return std::vector<std::string>(argv, argv + argc);
+  int count = 0;
+  LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &count);
+  if (wide == nullptr) return std::vector<std::string>(argv, argv + argc);
+  std::unique_ptr<void, decltype(&LocalFree)> owner(wide, &LocalFree);
+  std::vector<std::string> out;
+  out.reserve(static_cast<std::size_t>(count));
+  for (int i = 0; i < count; ++i) out.push_back(Narrow(wide[i]));
+  return out;
+}
 
 std::optional<std::string> EnvUtf8(const char* name) {
   const std::wstring wide = Wide(name);
@@ -507,6 +564,8 @@ bool GlobSegmentMatches(const std::string& pattern, const std::string& segment) 
 }
 
 #else  // POSIX
+
+std::vector<std::string> Utf8Arguments(int argc, char** argv) { return std::vector<std::string>(argv, argv + argc); }
 
 std::optional<std::string> EnvUtf8(const char* name) {
   const char* value = std::getenv(name);

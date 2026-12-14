@@ -10,6 +10,7 @@
 #   only=windows-amd64, windows-arm64   one Windows leg (windows.yml)
 #   only=web-ui       the UI's checks and browser tests (with the Linux arm64 build they use)
 #   only=asan, tsan   that sanitizer job alone (without `full`; asan is ASan with UBSan)
+#   only=tsan-1, tsan-2   a single shard of the thread sanitizer job
 #   only=ios, android        that app's jobs alone (without the `ios` / `android` input)
 #
 # Outputs: build_legs (JSON list of legs), portable_legs (the Linux ones of those), legs (every
@@ -27,6 +28,7 @@ windows_all='["windows-amd64","windows-arm64"]'
 pick() { jq -c --arg name "$1" '[.[] | select(.name == $name)]' <<<"$legs"; }
 ui=false asan=false tsan=false ios=false android=false rest=false
 build='[]' windows='[]'
+tsan_shards='[1,2]'
 case "$only" in
   all)
     build="$legs" windows="$windows_all"
@@ -37,6 +39,7 @@ case "$only" in
   web-ui) build=$(pick linux-arm64) ui=true ;;
   asan) asan=true ;;
   tsan) tsan=true ;;
+  tsan-1 | tsan-2) tsan=true; tsan_shards="[${only#tsan-}]" ;;
   ios) ios=true ;;
   android) android=true ;;
   *) echo "unknown value for only: '$only'" >&2; exit 2 ;;
@@ -53,6 +56,7 @@ echo "windows_platforms=$windows"
 echo "run_ui=$ui"
 echo "run_asan=$asan"
 echo "run_tsan=$tsan"
+echo "tsan_shards=$tsan_shards"
 echo "run_ios=$ios"
 echo "run_android=$android"
 echo "run_rest=$rest"

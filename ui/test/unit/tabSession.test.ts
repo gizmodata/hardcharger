@@ -19,6 +19,7 @@ interface Fake {
   endedReason?: string;
   closed: boolean;
   ran: string[];
+  distribution?: string;
   readOnly: boolean;
   ignoreReadOnly?: boolean;
   /** Temporary sequences the session holds (the server refuses read_only while it has any). */
@@ -73,7 +74,12 @@ function opener() {
         if (f.gone) throw gone();
         return {
           session_id: f.id,
-          options: { catalog: "memory", schema: "main", read_only: f.readOnly },
+          options: {
+            catalog: "memory",
+            schema: "main",
+            read_only: f.readOnly,
+            hardcharger_distribution: f.distribution,
+          },
           transaction: f.transaction,
         };
       },
@@ -94,6 +100,8 @@ function opener() {
       execute: async (sql: string) => {
         if (f.gone) throw gone();
         f.ran.push(sql);
+        const mode = /^SET SESSION hardcharger.distribution = '(off|auto|force)'$/.exec(sql)?.[1];
+        if (mode) f.distribution = mode;
         f.modes.push(f.readOnly);
         if (sql === "BEGIN") {
           f.transaction = "open";
@@ -128,6 +136,26 @@ const refusal = () =>
   });
 
 describe("TabSession", () => {
+  it("sets distribution on this session and refuses a silent loss of the override", async () => {
+    const { made, open } = opener();
+    const s = new TabSession(open);
+    const other = new TabSession(open);
+    await other.connection(here);
+    await s.setDistribution(here, "force");
+    expect(s.info?.distribution).toBe("force");
+    expect((await other.refresh(here))?.distribution).toBeUndefined();
+    // Manual SQL changes are reflected by the next session refresh.
+    await s.run(here, (c) => c.execute("SET SESSION hardcharger.distribution = 'off'"));
+    expect((await s.refresh(here))?.distribution).toBe("off");
+    made[1]!.gone = true;
+    await expect(s.run(here, (c) => c.execute("SELECT 1"))).rejects.toBeInstanceOf(SettingsLostError);
+    expect(made).toHaveLength(2);
+    await s.close();
+    expect(s.info).toBeUndefined();
+    await s.run(here, (c) => c.execute("SELECT 2"));
+    expect((await s.refresh(here))?.distribution).toBeUndefined();
+  });
+
   it("requests read-only before work and confirms it", async () => {
     const { made, open } = opener();
     const s = new TabSession(open);
@@ -364,6 +392,35 @@ describe("TabSession", () => {
     const err = new ChargewireError({ code: "sql_error", status: 400 });
     await expect(s.run(here, () => Promise.reject(err))).rejects.toBe(err);
   });
+});
+
+it("uses the statement protocol document for distribution without issuing SQL", async () => {
+  for (const metadata of [undefined, null, { nodes: 2, fragments: [] }]) {
+    const { open } = opener();
+    const conn = await open();
+    const s = new TabSession(async () =>
+      Object.assign(conn, {
+        stream: () => ({
+          statementId: "q_protocol",
+          rowsAffected: async () => 0,
+          statement: async () => {
+            if (metadata === undefined) throw new Error("metadata unavailable");
+            return {
+              statement_id: "q_protocol",
+              state: "succeeded",
+              ...(metadata ? { distribution: metadata } : {}),
+            };
+          },
+          close: async () => {},
+        }),
+      }),
+    );
+    const stream = s.stream(here, "SELECT 42", new AbortController().signal);
+    expect(await stream.rowsAffected()).toBe(0);
+    expect(await stream.distribution!()).toBe(metadata ? JSON.stringify(metadata) : metadata);
+    expect(stream.statementId).toBe("q_protocol");
+    await stream.close();
+  }
 });
 
 describe("TabSession: the server's answer to Read-only", () => {

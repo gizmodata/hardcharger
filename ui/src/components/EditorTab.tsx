@@ -1,11 +1,13 @@
 import type { StatementDocument, TransactionState } from "@gizmodata/chargewire";
 import { confirmDialog } from "../lib/dialogs";
 import {
+  ChartGantt,
   Check,
   Copy,
   FileUp,
   Info,
   ListOrdered,
+  Network,
   Play,
   RotateCcw,
   Save,
@@ -15,6 +17,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { useClusterConnection } from "../lib/useClusterConnection";
 import { listingsFor } from "../lib/catalogs";
 import { copyText } from "../lib/clipboard";
 import type { monaco } from "../lib/monaco";
@@ -24,6 +27,8 @@ import { type TabDoc, rowLimits } from "../lib/tabs";
 import { readOnlyBox, runReadOnly } from "../lib/readOnlyBox";
 import {
   CatalogRefusedError,
+  distributionMode,
+  profileMode,
   ReadOnlyRefusedError,
   type SessionInfo,
   SettingsLostError,
@@ -35,11 +40,15 @@ import type { ThemeName } from "../lib/theme";
 import { uploadUnavailable } from "../lib/upload/availability";
 import { requestUpload } from "../lib/upload/request";
 import { errorMessage, readOnlyDefault, useSession } from "../session";
+import { ClusterAvailability } from "./ClusterAvailability";
 import { BenchmarkQueries } from "./BenchmarkQueries";
 import { QueryProgress } from "./QueryProgress";
+import { ExecutionIndicator } from "./ExecutionIndicator";
 import { internalQueryTag } from "../lib/queryTags";
 import { QueryDetailsLink } from "./QueryDetailsLink";
 import { ResultView } from "./ResultView";
+import { distributionView, useServerDistributionDefault } from "../lib/distributionDefault";
+import { profileView, useServerProfileDefault } from "../lib/profileSetting";
 import { type EditorApi, SqlEditor } from "./SqlEditor";
 
 export interface TabStatus {
@@ -153,6 +162,21 @@ export function EditorTab(props: Props) {
   // Expand: the results fill the tab (the editor and its toolbar fold away) until Restore.
   const [expanded, setExpanded] = useState(false);
   const [notice, setNotice] = useState<string | undefined>();
+  const cluster = useClusterConnection(tab.server);
+  // The server's default as it is now, shown in the Distribution control ("Server default (Auto)").
+  const serverDistribution = useServerDistributionDefault(tab.server, !!cluster && active);
+  const [changingDistribution, setChangingDistribution] = useState(false);
+  const distributionChange = useRef(false);
+  // What a new session runs, shown before the tab's session opens.
+  const { value: serverProfile, reread: rereadServerProfile } = useServerProfileDefault(
+    tab.server,
+    active,
+    tabSession.profileChoice === undefined,
+  );
+  const [changingProfile, setChangingProfile] = useState(false);
+  // Re-renders after a profile choice on a tab whose session isn't open yet (no new info then).
+  const [, setProfileShown] = useState<string>();
+  const profileChange = useRef(false);
   const [info, setInfo] = useState<SessionInfo | undefined>();
   const [changingMode, setChangingMode] = useState(false);
   const changingModeRef = useRef(false);
@@ -192,6 +216,31 @@ export function EditorTab(props: Props) {
   const transaction = info?.transaction ?? "none";
   const inTransaction = transaction !== "none";
   const running = run.kind === "running" || changingMode;
+  const distribution = distributionView(info?.distribution, serverDistribution, tabSession.chosenDistribution);
+  // A new server default changes what a session without its own mode runs: read the session
+  // again so the control shows what it runs now, not what it ran at the last statement.
+  useEffect(() => {
+    if (
+      !serverDistribution ||
+      !tabSession.open ||
+      controller.current ||
+      distributionChange.current ||
+      profileChange.current
+    )
+      return;
+    let live = true;
+    void tabSession
+      .refresh(whereOf(latest.current))
+      .catch(() => tabSession.info)
+      .then((next) => {
+        if (live && next) setInfo(next);
+      });
+    return () => {
+      live = false;
+    };
+    // whereOf reads the latest props; a new default is the only trigger.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverDistribution, tabSession]);
   const failed = run.kind === "done" && run.run.statements.some((s) => s.status === "error");
 
   const box = readOnlyBox({
@@ -206,6 +255,12 @@ export function EditorTab(props: Props) {
     inTransaction,
   });
   const tabReadOnly = box.checked || box.pending;
+  const profile = profileView({
+    session: tabSession.profile,
+    choice: tabSession.profileChoice,
+    serverDefault: serverProfile,
+    readOnly: tabReadOnly || info?.readOnly === true,
+  });
   const uploadOff = uploadUnavailable({ connectionReadOnly: connectionDefault, tabReadOnly });
 
   useEffect(() => {
@@ -333,7 +388,14 @@ export function EditorTab(props: Props) {
 
   const execute = useCallback(
     async (statements: string[], range: monaco.IRange | undefined) => {
-      if (controller.current || changingModeRef.current || statements.length === 0) return;
+      if (
+        controller.current ||
+        distributionChange.current ||
+        profileChange.current ||
+        changingModeRef.current ||
+        statements.length === 0
+      )
+        return;
       const abort = new AbortController();
       controller.current = abort;
       const startedAt = performance.now();
@@ -483,7 +545,8 @@ export function EditorTab(props: Props) {
   }, [where.catalog, where.schema, where.role, tabSession, app]);
 
   const switchConnection = (server: string) => {
-    if (controller.current || inTransaction || server === tab.server) return;
+    if (controller.current || distributionChange.current || profileChange.current || inTransaction) return;
+    if (server === tab.server) return;
     if (!props.connections.some((connection) => connection.id === server)) return;
     // QueryPage remounts this tab on its new server, closing the old session and clearing
     // its results. Read Monaco directly so even the latest keystroke survives the switch.
@@ -498,7 +561,7 @@ export function EditorTab(props: Props) {
   };
 
   const changeReadOnly = async (checked: boolean) => {
-    if (controller.current || changingModeRef.current) return;
+    if (controller.current || distributionChange.current || profileChange.current || changingModeRef.current) return;
     if (!tabSession.open) {
       // The choice for the next session; a tab whose last session was read-only keeps that
       // for the next one until New session.
@@ -530,6 +593,53 @@ export function EditorTab(props: Props) {
     }
   };
 
+  const pickDistribution = async (value: string) => {
+    const mode = distributionMode(value);
+    if (!mode && value !== "") return;
+    // The server's default on a tab without a session yet: nothing to change.
+    if (!mode && !tabSession.open) return;
+    if (controller.current || distributionChange.current || profileChange.current) return;
+    if (changingModeRef.current || tabReadOnly) return;
+    distributionChange.current = true;
+    setChangingDistribution(true);
+    setNotice(undefined);
+    try {
+      await tabSession.setDistribution(where, mode);
+      setInfo(tabSession.info);
+      const note = tabSession.takeCatalogNote() ?? tabSession.takeReplacedNote();
+      if (note) setNotice(note);
+    } catch (err) {
+      setInfo(tabSession.info);
+      if (!app.checkSignIn(err)) setNotice(errorMessage(err));
+    } finally {
+      distributionChange.current = false;
+      setChangingDistribution(false);
+    }
+  };
+
+  const pickProfile = async (value: string) => {
+    const mode = profileMode(value);
+    if (!mode) return;
+    if (controller.current || distributionChange.current || profileChange.current) return;
+    if (changingModeRef.current || inTransaction || tabReadOnly) return;
+    profileChange.current = true;
+    setChangingProfile(true);
+    setNotice(undefined);
+    try {
+      await tabSession.setProfile(whereOf(latest.current), mode);
+      setInfo(tabSession.info);
+      const note = tabSession.takeCatalogNote() ?? tabSession.takeReplacedNote();
+      if (note) setNotice(note);
+    } catch (err) {
+      setInfo(tabSession.info);
+      if (!app.checkSignIn(err)) setNotice(errorMessage(err));
+    } finally {
+      profileChange.current = false;
+      setChangingProfile(false);
+      setProfileShown(`${tabSession.profileChoice}/${tabSession.profile}`);
+    }
+  };
+
   const newSession = async () => {
     if (
       inTransaction &&
@@ -551,6 +661,11 @@ export function EditorTab(props: Props) {
   const resultSets = done?.resultSets ?? [];
   const showTabs = !!done && (resultSets.length > 1 || done.statements.length > 1);
   const shownSet = typeof shown === "number" ? resultSets[shown] : undefined;
+  const shownStatement = shownSet
+    ? done?.statements[shownSet.statement]
+    : done?.statements.length === 1
+      ? done.statements[0]
+      : undefined;
   const stopped = done?.stoppedAt === undefined ? undefined : done.statements[done.stoppedAt];
   const lockedTitle = inTransaction
     ? "Locked while a transaction is open: commit or roll back to change it"
@@ -610,7 +725,7 @@ export function EditorTab(props: Props) {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={changingMode}
+            disabled={changingMode || changingDistribution}
             onClick={runCurrent}
             data-testid="run-button"
             title="Run the statement at the cursor, or the selection (Ctrl/⌘+Enter)"
@@ -623,7 +738,7 @@ export function EditorTab(props: Props) {
             type="button"
             className="btn btn-secondary"
             onClick={runAll}
-            disabled={running}
+            disabled={running || changingDistribution || changingMode}
             data-testid="run-all-button"
             title="Run every statement in order on this tab's session, stopping at the first error (⇧+Ctrl/⌘+Enter)"
           >
@@ -635,7 +750,7 @@ export function EditorTab(props: Props) {
           <select
             aria-label="Catalog"
             value={where.catalog}
-            disabled={inTransaction || !catalogs}
+            disabled={inTransaction || changingDistribution || !catalogs}
             onChange={(e) => void pickCatalog(e.target.value)}
           >
             {!catalogs && <option value={where.catalog}>Loading…</option>}
@@ -654,7 +769,7 @@ export function EditorTab(props: Props) {
           <select
             aria-label="Schema"
             value={where.schema}
-            disabled={inTransaction || !schemas}
+            disabled={inTransaction || changingDistribution || !schemas}
             onChange={(e) => pickSchema(e.target.value)}
           >
             {!schemas && <option value={where.schema}>Loading…</option>}
@@ -668,6 +783,54 @@ export function EditorTab(props: Props) {
             ))}
           </select>
         </label>
+        {cluster && (
+          <label
+            className="toolbar-field"
+            title={
+              lockedTitle ??
+              "Only this tab: Off runs here; Auto distributes when worthwhile; Force requires a distributed plan."
+            }
+          >
+            <Network size={14} aria-hidden="true" /> Distribution
+            <select
+              aria-label="Distribution mode"
+              value={distribution.value}
+              disabled={
+                running || changingDistribution || changingProfile || changingMode || inTransaction || tabReadOnly
+              }
+              onChange={(e) => void pickDistribution(e.target.value)}
+            >
+              <option value="">{distribution.defaultLabel}</option>
+              <option value="off">Off</option>
+              <option value="auto">Auto</option>
+              <option value="force">Force</option>
+            </select>
+          </label>
+        )}
+        {profile && (
+          <label
+            className="toolbar-field"
+            title={
+              lockedTitle ??
+              "Only this tab: records each statement's query profile for SQL Monitor's profile and timeline. Detailed costs more."
+            }
+          >
+            <ChartGantt size={14} aria-hidden="true" /> Profile
+            <select
+              aria-label="Query profile"
+              value={profile}
+              disabled={running || changingProfile || changingDistribution || inTransaction}
+              onChange={(e) => void pickProfile(e.target.value)}
+              onFocus={rereadServerProfile}
+              onPointerDown={rereadServerProfile}
+            >
+              <option value="off">Off</option>
+              <option value="standard">Standard</option>
+              <option value="detailed">Detailed</option>
+            </select>
+          </label>
+        )}
+        {cluster && active && <ClusterAvailability server={tab.server} />}
         <BenchmarkQueries
           listings={listings}
           catalog={where.catalog}
@@ -702,7 +865,7 @@ export function EditorTab(props: Props) {
             aria-label="Connection"
             data-testid="tab-connection"
             value={tab.server}
-            disabled={running || inTransaction}
+            disabled={running || changingDistribution || inTransaction}
             onChange={(e) => switchConnection(e.target.value)}
           >
             {!props.connections.some((connection) => connection.id === tab.server) && (
@@ -735,7 +898,7 @@ export function EditorTab(props: Props) {
             <select
               aria-label="Run as"
               value={tab.role}
-              disabled={inTransaction}
+              disabled={inTransaction || changingDistribution}
               onChange={(e) => onChange({ role: e.target.value })}
             >
               <option value="">All my roles</option>
@@ -817,7 +980,7 @@ export function EditorTab(props: Props) {
               }}
               checked={box.checked}
               aria-busy={box.pending || undefined}
-              disabled={box.disabled}
+              disabled={box.disabled || changingDistribution}
               onChange={(e) => void changeReadOnly(e.target.checked)}
             />
             <span>Read-only</span>
@@ -832,7 +995,7 @@ export function EditorTab(props: Props) {
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={running}
+              disabled={running || changingDistribution || changingMode}
               onClick={() => void execute(["COMMIT"], undefined)}
             >
               <Check size={14} /> Commit
@@ -840,7 +1003,7 @@ export function EditorTab(props: Props) {
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={running}
+              disabled={running || changingDistribution || changingMode}
               onClick={() => void execute(["ROLLBACK"], undefined)}
             >
               <Undo2 size={14} /> Rollback
@@ -855,7 +1018,7 @@ export function EditorTab(props: Props) {
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={running}
+              disabled={running || changingDistribution || changingMode}
               onClick={() => void execute(["ROLLBACK"], undefined)}
             >
               <Undo2 size={14} /> Rollback
@@ -866,7 +1029,7 @@ export function EditorTab(props: Props) {
         <button
           type="button"
           className="btn btn-ghost btn-sm"
-          disabled={running}
+          disabled={running || changingDistribution || changingMode}
           onClick={() => void newSession()}
           title="End this tab's session (rolling back an open transaction); the next run starts a new one"
         >
@@ -885,6 +1048,7 @@ export function EditorTab(props: Props) {
       <section className="results" aria-label="Query results">
         <div className="results-bar">
           <Status run={run} />
+          {shownStatement && <ExecutionIndicator distribution={shownStatement.distribution} cluster={!!cluster} />}
           {done && (
             <QueryDetailsLink
               executionId={
@@ -952,6 +1116,7 @@ export function EditorTab(props: Props) {
                     {messageFor(s)}
                     {s.status !== "not-run" ? ` · ${duration(s.elapsedMs)}` : ""}
                   </span>
+                  {s.status !== "not-run" && <ExecutionIndicator distribution={s.distribution} cluster={!!cluster} />}
                   <QueryDetailsLink executionId={s.executionId} server={run.kind === "done" ? run.server : ""} />
                 </li>
               ))}

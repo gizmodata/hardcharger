@@ -7,13 +7,6 @@
 #   race:<symbol or file substring>   thread_leak:<...>   deadlock:<...>
 # https://github.com/google/sanitizers/wiki/ThreadSanitizerSuppressions
 
-# jemalloc, DuckDB's allocator (DuckDB builds it in on Linux): its thread caches and
-# extent metadata (tcache.c tcache_bin_flush_impl_small, edata.h edata_nfree_inc/sub,
-# base.c base_alloc_edata) are managed with its own lock-free protocol, which TSan cannot
-# model, so every allocation-heavy run reports races whose top frames are all jemalloc.
-# The standard jemalloc suppression (GizmoSQL's tests/tsan.supp has the same).
-race:third_party/jemalloc
-
 # DuckDB storage: a commit appends rows into a transient column segment
 # (ColumnSegment::Append -> ValidityAppend/SetInvalidUnsafe) while another thread scans
 # the same segment (ValidityScan/AlignedScan). DuckDB publishes the committed row count
@@ -29,6 +22,12 @@ race:duckdb::ColumnSegment::Append
 # DuckDB source says so beside the store ("threadsan reports this as a data race ...").
 # Seen in the TPC-H suites. GizmoSQL's tests/tsan.supp suppresses all of ScanStructure.
 race:duckdb::JoinHashTable::ScanStructure::NextRightSemiOrAntiJoin
+# The same match flag for full and right outer joins: ScanStructure::NextInnerJoin (also
+# reached from NextLeftJoin) stores `true` into the build row's flag from every probing
+# thread (src/execution/join_hashtable.cpp, under PropagatesBuildSide, with the same
+# comment), and the outer scan reads the flags only after the probe phase. DuckDB's own
+# .sanitizer-thread-suppressions.txt lists NextInnerJoin. Seen in 2.15's TSan runs.
+race:duckdb::JoinHashTable::ScanStructure::NextInnerJoin
 
 # libpq (PostgreSQL 18.6, built by server/scripts/build-extension-deps.sh, used by the
 # postgres scanner and DuckLake's PostgreSQL metadata): every connection's startup saves
@@ -42,8 +41,8 @@ race:duckdb::JoinHashTable::ScanStructure::NextRightSemiOrAntiJoin
 # opening pool connections to one DuckLake-on-PostgreSQL catalog at the same moment.
 race:pqSaveParameterStatus
 
-# The TSan-only fixture (scripts/build-tsan-duckdb.sh) instruments and links httpfs,
-# ducklake, postgres_scanner, tpch and autocomplete into libduckdb. Production builds
+# The linux-arm64-tsan SDK instruments and links httpfs, ducklake, postgres_scanner,
+# tpch, tpcds and autocomplete into libduckdb. Production builds
 # and ASan still test their signed runtime modules, including repository replacement.
 # Never suppress the races those modules would create by mixing uninstrumented atomic
 # synchronization with the instrumented engine.
@@ -62,3 +61,6 @@ race:pqSaveParameterStatus
 # Delta's prebuilt Rust/Tokio engine also uses uninstrumented atomics during queries.
 # Their allowed twins accept DuckDB's missing-extension error; native/ASan jobs retain
 # automatic loading and exercise Delta itself. No reports from that module are suppressed.
+# Iceberg's prebuilt module does the same during queries (catalog requests run as tasks on
+# its own copy of DuckDB's task queue), so test_cluster_iceberg.py skips under this
+# fixture and runs in the native and ASan jobs.

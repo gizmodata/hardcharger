@@ -1,0 +1,6289 @@
+{
+  "date": "2026-12-04",
+  "region": "us-east-2",
+  "availability_zone": "us-east-2c",
+  "stock_duckdb": "2.0.1",
+  "base_hardcharger": "v2.14.1",
+  "snapshots": {
+    "tpch": 68,
+    "tpcds": 245
+  },
+  "engine_base_commit": "3cc99b6ca",
+  "planner_commit": "d3fcab5e2",
+  "native_binary_sha256": "8880c2cd6628292ab966ed0dc28d9f635d7e0476414f664fd5f54e362338e2c9",
+  "chargewire_fix_commit": "f608f99",
+  "compressed_bytes": {
+    "tpch": 262408069537,
+    "tpcds": 260614009781
+  },
+  "execution_mode": "auto; race_delay_ms=-1; default exchange threshold and 4 MiB Bloom ceiling",
+  "primary_runs": {
+    "tpch_initial_duckdb16": [
+      {
+        "q": 1,
+        "seconds": 92.479691349,
+        "rows": 4,
+        "digest": "f351854d2eb16af85aeb8d46832c9b3a05e54d27c98b068d23b25dd6a2c018d8"
+      },
+      {
+        "q": 2,
+        "seconds": 20.211488535000058,
+        "rows": 100,
+        "digest": "70213556cf68b35ea4ae73e3f7b7e88c9cf47cd3a100af71c66d87eceafacb47"
+      },
+      {
+        "q": 3,
+        "seconds": 95.93929290900002,
+        "rows": 10,
+        "digest": "a15bf64c40c9c9523163e35b054f4da13fc253ec07b1cef9dd998aa68db72ddc"
+      },
+      {
+        "q": 4,
+        "seconds": 97.27216974099997,
+        "rows": 5,
+        "digest": "e86ee80af2bbbe84fffb0d9ca9612dc3b94aacde92344953bb111e863817701a"
+      },
+      {
+        "q": 5,
+        "seconds": 85.88234787500005,
+        "rows": 5,
+        "digest": "cba468a7c38b88796c103671ceb1435bc4dae78a83f3705cfe01d7f1ff30686f"
+      },
+      {
+        "q": 6,
+        "seconds": 93.92264659700001,
+        "rows": 1,
+        "digest": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1"
+      },
+      {
+        "q": 7,
+        "seconds": 96.06520245699994,
+        "rows": 4,
+        "digest": "93f36185871b5d8fdfb9a6888e4fbe30ae1bc795ec6bf5d125bbfc57e1584793"
+      },
+      {
+        "q": 8,
+        "seconds": 80.66536738399998,
+        "rows": 2,
+        "digest": "46587cf274bb6596c35d98cba70b05359ffa881941cb4e985036f397d718453a"
+      },
+      {
+        "q": 9,
+        "seconds": 100.39049845000011,
+        "rows": 175,
+        "digest": "05dfc074e50fdad11b753cf32ed6155ffa9d8b336b4afac70052ee684d788134"
+      },
+      {
+        "q": 10,
+        "seconds": 81.74578224900006,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5"
+      },
+      {
+        "q": 11,
+        "seconds": 12.522774159999926,
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "schema": [
+          [
+            "ps_partkey",
+            "int64"
+          ],
+          [
+            "value",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 12,
+        "seconds": 121.06743722599998,
+        "rows": 2,
+        "digest": "b02aa9101a96e117ce90d5b6f1c0dff573aa8ce97969b9c4aed78437ce767f00"
+      },
+      {
+        "q": 13,
+        "seconds": 51.937632829999984,
+        "rows": 30,
+        "digest": "af8861eab9be00841503f5eba5faa72e5f5cec779c262944dfca3840a04452eb",
+        "schema": [
+          [
+            "c_count",
+            "int64"
+          ],
+          [
+            "custdist",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 14,
+        "seconds": 103.08671262899998,
+        "rows": 1,
+        "digest": "04a8469db56268bed3cd741f7907835ae0c121b4f7cff62e6cac3a89757ddccd"
+      },
+      {
+        "q": 15,
+        "seconds": 52.86334239400003,
+        "rows": 1,
+        "digest": "2bfdadea78176d8af0d3a9a243ce76a6df532ba53c4fc1fa035d2658f3c35191",
+        "schema": [
+          [
+            "s_suppkey",
+            "int64"
+          ],
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ],
+          [
+            "s_phone",
+            "string"
+          ],
+          [
+            "total_revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 16,
+        "seconds": 13.461586570999998,
+        "rows": 27840,
+        "digest": "cad61a013e4b992918aaa2e5ee55b7d24e354807cdf5419bbfeea4698638bf4c",
+        "schema": [
+          [
+            "p_brand",
+            "string"
+          ],
+          [
+            "p_type",
+            "string"
+          ],
+          [
+            "p_size",
+            "int32"
+          ],
+          [
+            "supplier_cnt",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 17,
+        "seconds": 71.05426170200008,
+        "rows": 1,
+        "digest": "2621e196cba4ab022684c75eec5e98d08e04d3d7588d2724728a3e88a7e0f4c2",
+        "schema": [
+          [
+            "avg_yearly",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 18,
+        "seconds": 66.23622271799991,
+        "rows": 100,
+        "digest": "bd2b677613c8269e01161a586b26b4509745b135d3e5629142918e13c26d7e68",
+        "sql_sha256": "8c5076061727d974f96708f0da930fc58843eac297a80c7ad658d64d152a19bb",
+        "schema": [
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "o_orderkey",
+            "int64"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_totalprice",
+            "decimal128(15, 2)"
+          ],
+          [
+            "sum(l_quantity)",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 19,
+        "seconds": 83.89325477399984,
+        "rows": 1,
+        "digest": "0ac17a0a909e79ad29ce71bc3774e1d94c70aad0d586aa3a509e6f995370ae28",
+        "sql_sha256": "341f97d1f74deb30aca2a8b0ee849772a3b0e098a06cf12266c63573cb985478",
+        "schema": [
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 20,
+        "seconds": 79.23725574399987,
+        "rows": 112013,
+        "digest": "32da8c6cf694b008a855b32b5bc35211e1453d6b2d5c83ec45668c3e345522c8",
+        "sql_sha256": "fa96ad5cb897bf31ec9b96a6b2a0d1f7132e71e2f481321e6db16628bc3e5fd5",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 21,
+        "seconds": 243.010012125,
+        "rows": 100,
+        "digest": "3d29ce52c82732fd0d7812b101cd37f877e047edabdc8695ad9ed5d3d465beaf",
+        "sql_sha256": "b29463f30a64e45a795047ee6e557e6c3c1f01fc612acc997873594048e74b59",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "numwait",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 22,
+        "seconds": 11.024397944999919,
+        "rows": 7,
+        "digest": "72f2e6f4b8f06d78c72efd0f2315110813b47ae20b523c3e0a9025dd16bf3341",
+        "sql_sha256": "d8ed6332e75f9193391000ba071e17adcf735a2d99c5a4da0f7c13d695ccbd42",
+        "schema": [
+          [
+            "cntrycode",
+            "string"
+          ],
+          [
+            "numcust",
+            "int64"
+          ],
+          [
+            "totacctbal",
+            "decimal128(38, 2)"
+          ]
+        ]
+      }
+    ],
+    "tpch_duckdb16": [
+      {
+        "q": 1,
+        "seconds": 50.460059029,
+        "rows": 4,
+        "digest": "f351854d2eb16af85aeb8d46832c9b3a05e54d27c98b068d23b25dd6a2c018d8",
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "schema": [
+          [
+            "l_returnflag",
+            "string"
+          ],
+          [
+            "l_linestatus",
+            "string"
+          ],
+          [
+            "sum_qty",
+            "decimal128(38, 2)"
+          ],
+          [
+            "sum_base_price",
+            "decimal128(38, 2)"
+          ],
+          [
+            "sum_disc_price",
+            "decimal128(38, 4)"
+          ],
+          [
+            "sum_charge",
+            "decimal128(38, 6)"
+          ],
+          [
+            "avg_qty",
+            "double"
+          ],
+          [
+            "avg_price",
+            "double"
+          ],
+          [
+            "avg_disc",
+            "double"
+          ],
+          [
+            "count_order",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 2,
+        "seconds": 13.895768485000005,
+        "rows": 100,
+        "digest": "70213556cf68b35ea4ae73e3f7b7e88c9cf47cd3a100af71c66d87eceafacb47",
+        "sql_sha256": "a2219893f952dd2a2586ab297d909ec2d440faabb5e692f24880158aa6877344",
+        "schema": [
+          [
+            "s_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "p_partkey",
+            "int64"
+          ],
+          [
+            "p_mfgr",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ],
+          [
+            "s_phone",
+            "string"
+          ],
+          [
+            "s_comment",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 3,
+        "seconds": 84.48353870800001,
+        "rows": 10,
+        "digest": "a15bf64c40c9c9523163e35b054f4da13fc253ec07b1cef9dd998aa68db72ddc",
+        "sql_sha256": "1f120d790d4914652cbf3fbc0fa28ed6573e4adee61ae7164a8c3d99b7c6b7fe",
+        "schema": [
+          [
+            "l_orderkey",
+            "int64"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_shippriority",
+            "int32"
+          ]
+        ]
+      },
+      {
+        "q": 4,
+        "seconds": 80.11191131999999,
+        "rows": 5,
+        "digest": "e86ee80af2bbbe84fffb0d9ca9612dc3b94aacde92344953bb111e863817701a",
+        "sql_sha256": "2a2be89752fc917bc71e1a59168ead9d00d40c40ea0bbe646206e414b372f888",
+        "schema": [
+          [
+            "o_orderpriority",
+            "string"
+          ],
+          [
+            "order_count",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 5,
+        "seconds": 69.52384126099997,
+        "rows": 5,
+        "digest": "cba468a7c38b88796c103671ceb1435bc4dae78a83f3705cfe01d7f1ff30686f",
+        "sql_sha256": "495def7debb02ab1def31da07fbc88b4796813b754832ce15d54a35dcb104577",
+        "schema": [
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 6,
+        "seconds": 33.635626022999986,
+        "rows": 1,
+        "digest": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "schema": [
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 7,
+        "seconds": 76.98715812499995,
+        "rows": 4,
+        "digest": "93f36185871b5d8fdfb9a6888e4fbe30ae1bc795ec6bf5d125bbfc57e1584793",
+        "sql_sha256": "5e8077121a42ca8ebf5ff54e5842a614e839da945b0331e3b63d9ccad2361201",
+        "schema": [
+          [
+            "supp_nation",
+            "string"
+          ],
+          [
+            "cust_nation",
+            "string"
+          ],
+          [
+            "l_year",
+            "int64"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 8,
+        "seconds": 71.57388799,
+        "rows": 2,
+        "digest": "46587cf274bb6596c35d98cba70b05359ffa881941cb4e985036f397d718453a",
+        "sql_sha256": "948338f54b97a2c49aea15f8c4d609ecf244d00ad7754edcea60b4748504a1ce",
+        "schema": [
+          [
+            "o_year",
+            "int64"
+          ],
+          [
+            "mkt_share",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 9,
+        "seconds": 95.22916322799995,
+        "rows": 175,
+        "digest": "05dfc074e50fdad11b753cf32ed6155ffa9d8b336b4afac70052ee684d788134",
+        "sql_sha256": "af90ccbe30ece396209e6627c10c0086ed54208100357922ee404de8bb867e56",
+        "schema": [
+          [
+            "nation",
+            "string"
+          ],
+          [
+            "o_year",
+            "int64"
+          ],
+          [
+            "sum_profit",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 10,
+        "seconds": 81.52936676900003,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "sql_sha256": "0b48b00cffa3776b32e67e9041191dea25095e2a952ee5251990b9c8585031ed",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 11,
+        "seconds": 11.338360336999926,
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sql_sha256": "f313c766fac507c1204fb6f2bacd35719a61a11c0f69601302555150dddeda78",
+        "schema": [
+          [
+            "ps_partkey",
+            "int64"
+          ],
+          [
+            "value",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 12,
+        "seconds": 83.08354323100002,
+        "rows": 2,
+        "digest": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "schema": [
+          [
+            "l_shipmode",
+            "string"
+          ],
+          [
+            "high_line_count",
+            "decimal128(38, 0)"
+          ],
+          [
+            "low_line_count",
+            "decimal128(38, 0)"
+          ]
+        ]
+      },
+      {
+        "q": 13,
+        "seconds": 51.78229988700002,
+        "rows": 30,
+        "digest": "af8861eab9be00841503f5eba5faa72e5f5cec779c262944dfca3840a04452eb",
+        "sql_sha256": "4a4a0b2c5646b2cad8f220a8f4b73ccb9f0acd45542353d63c18a69227bc20a3",
+        "schema": [
+          [
+            "c_count",
+            "int64"
+          ],
+          [
+            "custdist",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 14,
+        "seconds": 69.23923272699994,
+        "rows": 1,
+        "digest": "04a8469db56268bed3cd741f7907835ae0c121b4f7cff62e6cac3a89757ddccd",
+        "sql_sha256": "e7ec7960a4c49219fc76dc03495a1530aeb30c796413dd1dc9d501b86934f222",
+        "schema": [
+          [
+            "promo_revenue",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 15,
+        "seconds": 51.94155675100001,
+        "rows": 1,
+        "digest": "2bfdadea78176d8af0d3a9a243ce76a6df532ba53c4fc1fa035d2658f3c35191",
+        "sql_sha256": "1cb57383eeff60261a1b4b2a141c71d8672729d743a7dfa74d9a4bcaf69c44d4",
+        "schema": [
+          [
+            "s_suppkey",
+            "int64"
+          ],
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ],
+          [
+            "s_phone",
+            "string"
+          ],
+          [
+            "total_revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 16,
+        "seconds": 14.057860067999854,
+        "rows": 27840,
+        "digest": "cad61a013e4b992918aaa2e5ee55b7d24e354807cdf5419bbfeea4698638bf4c",
+        "sql_sha256": "45085e7672cb1500e625e048156fc55369e7a9bc91fd3647c3f7735a870c3ef8",
+        "schema": [
+          [
+            "p_brand",
+            "string"
+          ],
+          [
+            "p_type",
+            "string"
+          ],
+          [
+            "p_size",
+            "int32"
+          ],
+          [
+            "supplier_cnt",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 17,
+        "seconds": 70.73970882999993,
+        "rows": 1,
+        "digest": "2621e196cba4ab022684c75eec5e98d08e04d3d7588d2724728a3e88a7e0f4c2",
+        "sql_sha256": "dfc7f00ac8a500c2ac2735b05b41b462bbe4af9ce7cd6c37e42d1bb9df4a02e1",
+        "schema": [
+          [
+            "avg_yearly",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 18,
+        "seconds": 66.04033302599987,
+        "rows": 100,
+        "digest": "bd2b677613c8269e01161a586b26b4509745b135d3e5629142918e13c26d7e68",
+        "sql_sha256": "8c5076061727d974f96708f0da930fc58843eac297a80c7ad658d64d152a19bb",
+        "schema": [
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "o_orderkey",
+            "int64"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_totalprice",
+            "decimal128(15, 2)"
+          ],
+          [
+            "sum(l_quantity)",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 19,
+        "seconds": 83.69749939100006,
+        "rows": 1,
+        "digest": "0ac17a0a909e79ad29ce71bc3774e1d94c70aad0d586aa3a509e6f995370ae28",
+        "sql_sha256": "341f97d1f74deb30aca2a8b0ee849772a3b0e098a06cf12266c63573cb985478",
+        "schema": [
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 20,
+        "seconds": 78.52864349099991,
+        "rows": 112013,
+        "digest": "32da8c6cf694b008a855b32b5bc35211e1453d6b2d5c83ec45668c3e345522c8",
+        "sql_sha256": "fa96ad5cb897bf31ec9b96a6b2a0d1f7132e71e2f481321e6db16628bc3e5fd5",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 21,
+        "seconds": 241.37621636900008,
+        "rows": 100,
+        "digest": "3d29ce52c82732fd0d7812b101cd37f877e047edabdc8695ad9ed5d3d465beaf",
+        "sql_sha256": "b29463f30a64e45a795047ee6e557e6c3c1f01fc612acc997873594048e74b59",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "numwait",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 22,
+        "seconds": 10.781921072999921,
+        "rows": 7,
+        "digest": "72f2e6f4b8f06d78c72efd0f2315110813b47ae20b523c3e0a9025dd16bf3341",
+        "sql_sha256": "d8ed6332e75f9193391000ba071e17adcf735a2d99c5a4da0f7c13d695ccbd42",
+        "schema": [
+          [
+            "cntrycode",
+            "string"
+          ],
+          [
+            "numcust",
+            "int64"
+          ],
+          [
+            "totacctbal",
+            "decimal128(38, 2)"
+          ]
+        ]
+      }
+    ],
+    "tpch_duckdb48": [
+      {
+        "q": 1,
+        "seconds": 22.42128769,
+        "rows": 4,
+        "digest": "f351854d2eb16af85aeb8d46832c9b3a05e54d27c98b068d23b25dd6a2c018d8",
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "schema": [
+          [
+            "l_returnflag",
+            "string"
+          ],
+          [
+            "l_linestatus",
+            "string"
+          ],
+          [
+            "sum_qty",
+            "decimal128(38, 2)"
+          ],
+          [
+            "sum_base_price",
+            "decimal128(38, 2)"
+          ],
+          [
+            "sum_disc_price",
+            "decimal128(38, 4)"
+          ],
+          [
+            "sum_charge",
+            "decimal128(38, 6)"
+          ],
+          [
+            "avg_qty",
+            "double"
+          ],
+          [
+            "avg_price",
+            "double"
+          ],
+          [
+            "avg_disc",
+            "double"
+          ],
+          [
+            "count_order",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 2,
+        "seconds": 3.9026578730000097,
+        "rows": 100,
+        "digest": "70213556cf68b35ea4ae73e3f7b7e88c9cf47cd3a100af71c66d87eceafacb47",
+        "sql_sha256": "a2219893f952dd2a2586ab297d909ec2d440faabb5e692f24880158aa6877344",
+        "schema": [
+          [
+            "s_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "p_partkey",
+            "int64"
+          ],
+          [
+            "p_mfgr",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ],
+          [
+            "s_phone",
+            "string"
+          ],
+          [
+            "s_comment",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 3,
+        "seconds": 38.59610031599999,
+        "rows": 10,
+        "digest": "a15bf64c40c9c9523163e35b054f4da13fc253ec07b1cef9dd998aa68db72ddc",
+        "sql_sha256": "1f120d790d4914652cbf3fbc0fa28ed6573e4adee61ae7164a8c3d99b7c6b7fe",
+        "schema": [
+          [
+            "l_orderkey",
+            "int64"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_shippriority",
+            "int32"
+          ]
+        ]
+      },
+      {
+        "q": 4,
+        "seconds": 36.46694905500004,
+        "rows": 5,
+        "digest": "e86ee80af2bbbe84fffb0d9ca9612dc3b94aacde92344953bb111e863817701a",
+        "sql_sha256": "2a2be89752fc917bc71e1a59168ead9d00d40c40ea0bbe646206e414b372f888",
+        "schema": [
+          [
+            "o_orderpriority",
+            "string"
+          ],
+          [
+            "order_count",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 5,
+        "seconds": 35.54723292599999,
+        "rows": 5,
+        "digest": "cba468a7c38b88796c103671ceb1435bc4dae78a83f3705cfe01d7f1ff30686f",
+        "sql_sha256": "495def7debb02ab1def31da07fbc88b4796813b754832ce15d54a35dcb104577",
+        "schema": [
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 6,
+        "seconds": 22.363712502,
+        "rows": 1,
+        "digest": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "schema": [
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 7,
+        "seconds": 40.62352451999999,
+        "rows": 4,
+        "digest": "93f36185871b5d8fdfb9a6888e4fbe30ae1bc795ec6bf5d125bbfc57e1584793",
+        "sql_sha256": "5e8077121a42ca8ebf5ff54e5842a614e839da945b0331e3b63d9ccad2361201",
+        "schema": [
+          [
+            "supp_nation",
+            "string"
+          ],
+          [
+            "cust_nation",
+            "string"
+          ],
+          [
+            "l_year",
+            "int64"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 8,
+        "seconds": 42.821208455999965,
+        "rows": 2,
+        "digest": "46587cf274bb6596c35d98cba70b05359ffa881941cb4e985036f397d718453a",
+        "sql_sha256": "948338f54b97a2c49aea15f8c4d609ecf244d00ad7754edcea60b4748504a1ce",
+        "schema": [
+          [
+            "o_year",
+            "int64"
+          ],
+          [
+            "mkt_share",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 9,
+        "seconds": 54.93403854400003,
+        "rows": 175,
+        "digest": "05dfc074e50fdad11b753cf32ed6155ffa9d8b336b4afac70052ee684d788134",
+        "sql_sha256": "af90ccbe30ece396209e6627c10c0086ed54208100357922ee404de8bb867e56",
+        "schema": [
+          [
+            "nation",
+            "string"
+          ],
+          [
+            "o_year",
+            "int64"
+          ],
+          [
+            "sum_profit",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 10,
+        "seconds": 38.658285576000026,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "sql_sha256": "0b48b00cffa3776b32e67e9041191dea25095e2a952ee5251990b9c8585031ed",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 11,
+        "seconds": 4.642680680999945,
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sql_sha256": "f313c766fac507c1204fb6f2bacd35719a61a11c0f69601302555150dddeda78",
+        "schema": [
+          [
+            "ps_partkey",
+            "int64"
+          ],
+          [
+            "value",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 12,
+        "seconds": 37.77998730300001,
+        "rows": 2,
+        "digest": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "schema": [
+          [
+            "l_shipmode",
+            "string"
+          ],
+          [
+            "high_line_count",
+            "decimal128(38, 0)"
+          ],
+          [
+            "low_line_count",
+            "decimal128(38, 0)"
+          ]
+        ]
+      },
+      {
+        "q": 13,
+        "seconds": 22.990492663000055,
+        "rows": 30,
+        "digest": "af8861eab9be00841503f5eba5faa72e5f5cec779c262944dfca3840a04452eb",
+        "sql_sha256": "4a4a0b2c5646b2cad8f220a8f4b73ccb9f0acd45542353d63c18a69227bc20a3",
+        "schema": [
+          [
+            "c_count",
+            "int64"
+          ],
+          [
+            "custdist",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 14,
+        "seconds": 36.036288975999994,
+        "rows": 1,
+        "digest": "04a8469db56268bed3cd741f7907835ae0c121b4f7cff62e6cac3a89757ddccd",
+        "sql_sha256": "e7ec7960a4c49219fc76dc03495a1530aeb30c796413dd1dc9d501b86934f222",
+        "schema": [
+          [
+            "promo_revenue",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 15,
+        "seconds": 32.565434928999935,
+        "rows": 1,
+        "digest": "2bfdadea78176d8af0d3a9a243ce76a6df532ba53c4fc1fa035d2658f3c35191",
+        "sql_sha256": "1cb57383eeff60261a1b4b2a141c71d8672729d743a7dfa74d9a4bcaf69c44d4",
+        "schema": [
+          [
+            "s_suppkey",
+            "int64"
+          ],
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ],
+          [
+            "s_phone",
+            "string"
+          ],
+          [
+            "total_revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 16,
+        "seconds": 5.229593990000012,
+        "rows": 27840,
+        "digest": "cad61a013e4b992918aaa2e5ee55b7d24e354807cdf5419bbfeea4698638bf4c",
+        "sql_sha256": "45085e7672cb1500e625e048156fc55369e7a9bc91fd3647c3f7735a870c3ef8",
+        "schema": [
+          [
+            "p_brand",
+            "string"
+          ],
+          [
+            "p_type",
+            "string"
+          ],
+          [
+            "p_size",
+            "int32"
+          ],
+          [
+            "supplier_cnt",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 17,
+        "seconds": 35.987079695000034,
+        "rows": 1,
+        "digest": "2621e196cba4ab022684c75eec5e98d08e04d3d7588d2724728a3e88a7e0f4c2",
+        "sql_sha256": "dfc7f00ac8a500c2ac2735b05b41b462bbe4af9ce7cd6c37e42d1bb9df4a02e1",
+        "schema": [
+          [
+            "avg_yearly",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 18,
+        "seconds": 32.67431414600003,
+        "rows": 100,
+        "digest": "bd2b677613c8269e01161a586b26b4509745b135d3e5629142918e13c26d7e68",
+        "sql_sha256": "8c5076061727d974f96708f0da930fc58843eac297a80c7ad658d64d152a19bb",
+        "schema": [
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "o_orderkey",
+            "int64"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_totalprice",
+            "decimal128(15, 2)"
+          ],
+          [
+            "sum(l_quantity)",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 19,
+        "seconds": 41.52450467099993,
+        "rows": 1,
+        "digest": "0ac17a0a909e79ad29ce71bc3774e1d94c70aad0d586aa3a509e6f995370ae28",
+        "sql_sha256": "341f97d1f74deb30aca2a8b0ee849772a3b0e098a06cf12266c63573cb985478",
+        "schema": [
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ]
+      },
+      {
+        "q": 20,
+        "seconds": 39.848929279000004,
+        "rows": 112013,
+        "digest": "32da8c6cf694b008a855b32b5bc35211e1453d6b2d5c83ec45668c3e345522c8",
+        "sql_sha256": "fa96ad5cb897bf31ec9b96a6b2a0d1f7132e71e2f481321e6db16628bc3e5fd5",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 21,
+        "seconds": 75.671851393,
+        "rows": 100,
+        "digest": "3d29ce52c82732fd0d7812b101cd37f877e047edabdc8695ad9ed5d3d465beaf",
+        "sql_sha256": "b29463f30a64e45a795047ee6e557e6c3c1f01fc612acc997873594048e74b59",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "numwait",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 22,
+        "seconds": 5.176876211000035,
+        "rows": 7,
+        "digest": "72f2e6f4b8f06d78c72efd0f2315110813b47ae20b523c3e0a9025dd16bf3341",
+        "sql_sha256": "d8ed6332e75f9193391000ba071e17adcf735a2d99c5a4da0f7c13d695ccbd42",
+        "schema": [
+          [
+            "cntrycode",
+            "string"
+          ],
+          [
+            "numcust",
+            "int64"
+          ],
+          [
+            "totacctbal",
+            "decimal128(38, 2)"
+          ]
+        ]
+      }
+    ],
+    "tpch_hardcharger": [
+      {
+        "q": 1,
+        "seconds": 18.438970172000154,
+        "rows": 4,
+        "digest": "f351854d2eb16af85aeb8d46832c9b3a05e54d27c98b068d23b25dd6a2c018d8",
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "schema": [
+          [
+            "l_returnflag",
+            "string"
+          ],
+          [
+            "l_linestatus",
+            "string"
+          ],
+          [
+            "sum_qty",
+            "decimal128(38, 2)"
+          ],
+          [
+            "sum_base_price",
+            "decimal128(38, 2)"
+          ],
+          [
+            "sum_disc_price",
+            "decimal128(38, 4)"
+          ],
+          [
+            "sum_charge",
+            "decimal128(38, 6)"
+          ],
+          [
+            "avg_qty",
+            "double"
+          ],
+          [
+            "avg_price",
+            "double"
+          ],
+          [
+            "avg_disc",
+            "double"
+          ],
+          [
+            "count_order",
+            "int64"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 2,
+        "seconds": 11.316815289999795,
+        "rows": 100,
+        "digest": "70213556cf68b35ea4ae73e3f7b7e88c9cf47cd3a100af71c66d87eceafacb47",
+        "sql_sha256": "a2219893f952dd2a2586ab297d909ec2d440faabb5e692f24880158aa6877344",
+        "schema": [
+          [
+            "s_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "p_partkey",
+            "int64"
+          ],
+          [
+            "p_mfgr",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ],
+          [
+            "s_phone",
+            "string"
+          ],
+          [
+            "s_comment",
+            "string"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 3,
+        "seconds": 51.64572475199975,
+        "rows": 10,
+        "digest": "a15bf64c40c9c9523163e35b054f4da13fc253ec07b1cef9dd998aa68db72ddc",
+        "sql_sha256": "1f120d790d4914652cbf3fbc0fa28ed6573e4adee61ae7164a8c3d99b7c6b7fe",
+        "schema": [
+          [
+            "l_orderkey",
+            "int64"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_shippriority",
+            "int32"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 4,
+        "seconds": 81.33805205099998,
+        "rows": 5,
+        "digest": "e86ee80af2bbbe84fffb0d9ca9612dc3b94aacde92344953bb111e863817701a",
+        "sql_sha256": "2a2be89752fc917bc71e1a59168ead9d00d40c40ea0bbe646206e414b372f888",
+        "schema": [
+          [
+            "o_orderpriority",
+            "string"
+          ],
+          [
+            "order_count",
+            "int64"
+          ]
+        ],
+        "plan": "local",
+        "winner": null,
+        "fragments": 0,
+        "node_count": 0
+      },
+      {
+        "q": 5,
+        "seconds": 32.52640456800009,
+        "rows": 5,
+        "digest": "cba468a7c38b88796c103671ceb1435bc4dae78a83f3705cfe01d7f1ff30686f",
+        "sql_sha256": "495def7debb02ab1def31da07fbc88b4796813b754832ce15d54a35dcb104577",
+        "schema": [
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 6,
+        "seconds": 11.561382063999645,
+        "rows": 1,
+        "digest": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "schema": [
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 7,
+        "seconds": 31.996548112000255,
+        "rows": 4,
+        "digest": "93f36185871b5d8fdfb9a6888e4fbe30ae1bc795ec6bf5d125bbfc57e1584793",
+        "sql_sha256": "5e8077121a42ca8ebf5ff54e5842a614e839da945b0331e3b63d9ccad2361201",
+        "schema": [
+          [
+            "supp_nation",
+            "string"
+          ],
+          [
+            "cust_nation",
+            "string"
+          ],
+          [
+            "l_year",
+            "int64"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 8,
+        "seconds": 34.14321582799994,
+        "rows": 2,
+        "digest": "46587cf274bb6596c35d98cba70b05359ffa881941cb4e985036f397d718453a",
+        "sql_sha256": "948338f54b97a2c49aea15f8c4d609ecf244d00ad7754edcea60b4748504a1ce",
+        "schema": [
+          [
+            "o_year",
+            "int64"
+          ],
+          [
+            "mkt_share",
+            "double"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 9,
+        "seconds": 47.66877079200003,
+        "rows": 175,
+        "digest": "05dfc074e50fdad11b753cf32ed6155ffa9d8b336b4afac70052ee684d788134",
+        "sql_sha256": "af90ccbe30ece396209e6627c10c0086ed54208100357922ee404de8bb867e56",
+        "schema": [
+          [
+            "nation",
+            "string"
+          ],
+          [
+            "o_year",
+            "int64"
+          ],
+          [
+            "sum_profit",
+            "decimal128(38, 4)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 10,
+        "seconds": 63.5542767500001,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "sql_sha256": "0b48b00cffa3776b32e67e9041191dea25095e2a952ee5251990b9c8585031ed",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      },
+      {
+        "q": 11,
+        "seconds": 37.37717415399993,
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sql_sha256": "f313c766fac507c1204fb6f2bacd35719a61a11c0f69601302555150dddeda78",
+        "schema": [
+          [
+            "ps_partkey",
+            "int64"
+          ],
+          [
+            "value",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      },
+      {
+        "q": 12,
+        "seconds": 35.0455404129998,
+        "rows": 2,
+        "digest": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "schema": [
+          [
+            "l_shipmode",
+            "string"
+          ],
+          [
+            "high_line_count",
+            "decimal128(38, 0)"
+          ],
+          [
+            "low_line_count",
+            "decimal128(38, 0)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 13,
+        "seconds": 82.89774037999996,
+        "rows": 30,
+        "digest": "af8861eab9be00841503f5eba5faa72e5f5cec779c262944dfca3840a04452eb",
+        "sql_sha256": "4a4a0b2c5646b2cad8f220a8f4b73ccb9f0acd45542353d63c18a69227bc20a3",
+        "schema": [
+          [
+            "c_count",
+            "int64"
+          ],
+          [
+            "custdist",
+            "int64"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 14,
+        "seconds": 24.703282861999924,
+        "rows": 1,
+        "digest": "04a8469db56268bed3cd741f7907835ae0c121b4f7cff62e6cac3a89757ddccd",
+        "sql_sha256": "e7ec7960a4c49219fc76dc03495a1530aeb30c796413dd1dc9d501b86934f222",
+        "schema": [
+          [
+            "promo_revenue",
+            "double"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 15,
+        "seconds": 42.14216761099988,
+        "rows": 1,
+        "digest": "2bfdadea78176d8af0d3a9a243ce76a6df532ba53c4fc1fa035d2658f3c35191",
+        "sql_sha256": "1cb57383eeff60261a1b4b2a141c71d8672729d743a7dfa74d9a4bcaf69c44d4",
+        "schema": [
+          [
+            "s_suppkey",
+            "int64"
+          ],
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ],
+          [
+            "s_phone",
+            "string"
+          ],
+          [
+            "total_revenue",
+            "decimal128(38, 4)"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      },
+      {
+        "q": 16,
+        "seconds": 17.93402141300021,
+        "rows": 27840,
+        "digest": "cad61a013e4b992918aaa2e5ee55b7d24e354807cdf5419bbfeea4698638bf4c",
+        "sql_sha256": "45085e7672cb1500e625e048156fc55369e7a9bc91fd3647c3f7735a870c3ef8",
+        "schema": [
+          [
+            "p_brand",
+            "string"
+          ],
+          [
+            "p_type",
+            "string"
+          ],
+          [
+            "p_size",
+            "int32"
+          ],
+          [
+            "supplier_cnt",
+            "int64"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      },
+      {
+        "q": 17,
+        "seconds": 52.45775904500033,
+        "rows": 1,
+        "digest": "2621e196cba4ab022684c75eec5e98d08e04d3d7588d2724728a3e88a7e0f4c2",
+        "sql_sha256": "dfc7f00ac8a500c2ac2735b05b41b462bbe4af9ce7cd6c37e42d1bb9df4a02e1",
+        "schema": [
+          [
+            "avg_yearly",
+            "double"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 18,
+        "seconds": 79.27476610500025,
+        "rows": 100,
+        "digest": "bd2b677613c8269e01161a586b26b4509745b135d3e5629142918e13c26d7e68",
+        "sql_sha256": "8c5076061727d974f96708f0da930fc58843eac297a80c7ad658d64d152a19bb",
+        "schema": [
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "o_orderkey",
+            "int64"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_totalprice",
+            "decimal128(15, 2)"
+          ],
+          [
+            "sum(l_quantity)",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      },
+      {
+        "q": 19,
+        "seconds": 29.280122515999665,
+        "rows": 1,
+        "digest": "0ac17a0a909e79ad29ce71bc3774e1d94c70aad0d586aa3a509e6f995370ae28",
+        "sql_sha256": "341f97d1f74deb30aca2a8b0ee849772a3b0e098a06cf12266c63573cb985478",
+        "schema": [
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 20,
+        "seconds": 73.19650523799965,
+        "rows": 112013,
+        "digest": "32da8c6cf694b008a855b32b5bc35211e1453d6b2d5c83ec45668c3e345522c8",
+        "sql_sha256": "fa96ad5cb897bf31ec9b96a6b2a0d1f7132e71e2f481321e6db16628bc3e5fd5",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "s_address",
+            "string"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 9,
+        "node_count": 3
+      },
+      {
+        "q": 21,
+        "seconds": 217.09092056099962,
+        "rows": 100,
+        "digest": "3d29ce52c82732fd0d7812b101cd37f877e047edabdc8695ad9ed5d3d465beaf",
+        "sql_sha256": "b29463f30a64e45a795047ee6e557e6c3c1f01fc612acc997873594048e74b59",
+        "schema": [
+          [
+            "s_name",
+            "string"
+          ],
+          [
+            "numwait",
+            "int64"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 22,
+        "seconds": 10.815246438000031,
+        "rows": 7,
+        "digest": "72f2e6f4b8f06d78c72efd0f2315110813b47ae20b523c3e0a9025dd16bf3341",
+        "sql_sha256": "d8ed6332e75f9193391000ba071e17adcf735a2d99c5a4da0f7c13d695ccbd42",
+        "schema": [
+          [
+            "cntrycode",
+            "string"
+          ],
+          [
+            "numcust",
+            "int64"
+          ],
+          [
+            "totacctbal",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "local",
+        "winner": null,
+        "fragments": 0,
+        "node_count": 0
+      }
+    ],
+    "tpcds_duckdb16": [
+      {
+        "q": 1,
+        "seconds": 7.53430962199991,
+        "rows": 100,
+        "digest": "bc9d554915dfe497d70594284773bdb5f273c49caece842efc63a16749b1081a",
+        "sql_sha256": "4bb3e9f7f14954669ce4c685eda1caf89f112ce1bedb5c7275318fbfd73e97f2",
+        "schema": [
+          [
+            "c_customer_id",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 3,
+        "seconds": 59.52495166400013,
+        "rows": 100,
+        "digest": "2725651e0ba492ff16a2441f32eb9e1e85318d4eca6017147c670d1017afa5ae",
+        "sql_sha256": "aa90e325656bd08a5ffab30ef660c6fce06e856c2f7975562e221562f5054c36",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "sum_agg",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 7,
+        "seconds": 53.68828724500008,
+        "rows": 100,
+        "digest": "735ba8a71f64103e9edb63f3b252d9c7caf40bee73cccbb77a922b57f6129851",
+        "sql_sha256": "3a43a0860a86b6f0d6ee182d05b41b1b8422d267e8c35a3fc8d8f9907d406b98",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 15,
+        "seconds": 2.147078388999944,
+        "rows": 100,
+        "digest": "92a543b17831d0735fb79a122c30777794e0f1ad8382ef45eda4a726bd383388",
+        "sql_sha256": "7e7cc81e4eb44752d10c47af788a364f70bcd647d70b4329452c1b567929f833",
+        "schema": [
+          [
+            "ca_zip",
+            "string"
+          ],
+          [
+            "sum(cs_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 21,
+        "seconds": 0.6219167879999077,
+        "rows": 100,
+        "digest": "3dc90b56e133cdff02d9b18c850921d782f7a4f55dab7db5d4f9ca7e0469a3df",
+        "sql_sha256": "640f57dfc60d25f60171b9b6c6f2eada8083b5f4577858b9cc3c1c304ea83294",
+        "schema": [
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "inv_before",
+            "decimal128(38, 0)"
+          ],
+          [
+            "inv_after",
+            "decimal128(38, 0)"
+          ]
+        ]
+      },
+      {
+        "q": 27,
+        "seconds": 86.80080368000017,
+        "rows": 100,
+        "digest": "68c3934fa04792112fbf2d59159b793d0109aed27b3320ea247e3492d832e7fa",
+        "sql_sha256": "bb7928b546f36d99bad2d369ddfcef13d43b5b30ecb10a63e688628e876eb115",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "s_state",
+            "string"
+          ],
+          [
+            "g_state",
+            "int32"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 33,
+        "seconds": 67.93242068500012,
+        "rows": 100,
+        "digest": "4b9e0a3cfe3d9f1a5fdc0d2054d4b1ac17561901aacac35ecc2d70ebcfc725e3",
+        "sql_sha256": "947bbb2cd3db4fb94ea833e16c3330df368ade50a32cd74c62cf2915605f1150",
+        "schema": [
+          [
+            "i_manufact_id",
+            "int64"
+          ],
+          [
+            "total_sales",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 42,
+        "seconds": 33.68700006999961,
+        "rows": 12,
+        "digest": "61f7351219feaa9fc54cff709d7793bb421c79b5f15549140a99e11533860e0a",
+        "sql_sha256": "5f5a73022aa2734b5c2a819332df5c288556ff3305b4da4e4c73dac3c5711a24",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "i_category_id",
+            "int64"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "sum(ss_ext_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 55,
+        "seconds": 33.81678537500011,
+        "rows": 100,
+        "digest": "95ac27abdc8257cc38b40393f39a4ab87f520886c875b1e01b6f48f167581f40",
+        "sql_sha256": "8d611e03883ec0d593aa5d5ffd42d02d028529fe72fd604147c4e34fb84192df",
+        "schema": [
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "ext_price",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 72,
+        "seconds": 28.990768213000138,
+        "rows": 100,
+        "digest": "f07b620f4e344b66ead0f0be88ecc66479c966f9d9f1442a88c30b61583c471e",
+        "sql_sha256": "8646866ad7d1ba9e888b70c7f5ccf6480f8085475381b8ca747c85c0c409a744",
+        "schema": [
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "d_week_seq",
+            "int64"
+          ],
+          [
+            "no_promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "total_cnt",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 96,
+        "seconds": 11.88659196100025,
+        "rows": 1,
+        "digest": "25f65a3923eb5ab3173012f27513add2e29247c8512e02b1885f001cc1f05453",
+        "sql_sha256": "ef0fb7bd1cadb3d1d011b04506e6b537221b8836eb99715e229692d838fb346e",
+        "schema": [
+          [
+            "count_star()",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 98,
+        "seconds": 34.343210608999925,
+        "rows": 45075,
+        "digest": "b6ccfb465fc8a35e1c48da884969c6cbac2f6e7bcde52ea3ad53118d3a20ac6b",
+        "sql_sha256": "46e75e78e81a5d3bfb88da05b18b63a00e929042d8e8c2c075af3464d6cc1900",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "i_class",
+            "string"
+          ],
+          [
+            "i_current_price",
+            "decimal128(7, 2)"
+          ],
+          [
+            "itemrevenue",
+            "decimal128(38, 2)"
+          ],
+          [
+            "revenueratio",
+            "double"
+          ]
+        ]
+      }
+    ],
+    "tpcds_duckdb48": [
+      {
+        "q": 1,
+        "seconds": 10.21179568399998,
+        "rows": 100,
+        "digest": "bc9d554915dfe497d70594284773bdb5f273c49caece842efc63a16749b1081a",
+        "sql_sha256": "4bb3e9f7f14954669ce4c685eda1caf89f112ce1bedb5c7275318fbfd73e97f2",
+        "schema": [
+          [
+            "c_customer_id",
+            "string"
+          ]
+        ]
+      },
+      {
+        "q": 3,
+        "seconds": 59.79750670600015,
+        "rows": 100,
+        "digest": "2725651e0ba492ff16a2441f32eb9e1e85318d4eca6017147c670d1017afa5ae",
+        "sql_sha256": "aa90e325656bd08a5ffab30ef660c6fce06e856c2f7975562e221562f5054c36",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "sum_agg",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 7,
+        "seconds": 54.11316623599987,
+        "rows": 100,
+        "digest": "735ba8a71f64103e9edb63f3b252d9c7caf40bee73cccbb77a922b57f6129851",
+        "sql_sha256": "3a43a0860a86b6f0d6ee182d05b41b1b8422d267e8c35a3fc8d8f9907d406b98",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 15,
+        "seconds": 2.4815512249999756,
+        "rows": 100,
+        "digest": "92a543b17831d0735fb79a122c30777794e0f1ad8382ef45eda4a726bd383388",
+        "sql_sha256": "7e7cc81e4eb44752d10c47af788a364f70bcd647d70b4329452c1b567929f833",
+        "schema": [
+          [
+            "ca_zip",
+            "string"
+          ],
+          [
+            "sum(cs_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 21,
+        "seconds": 0.8298318980000658,
+        "rows": 100,
+        "digest": "3dc90b56e133cdff02d9b18c850921d782f7a4f55dab7db5d4f9ca7e0469a3df",
+        "sql_sha256": "640f57dfc60d25f60171b9b6c6f2eada8083b5f4577858b9cc3c1c304ea83294",
+        "schema": [
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "inv_before",
+            "decimal128(38, 0)"
+          ],
+          [
+            "inv_after",
+            "decimal128(38, 0)"
+          ]
+        ]
+      },
+      {
+        "q": 27,
+        "seconds": 57.238024802000155,
+        "rows": 100,
+        "digest": "68c3934fa04792112fbf2d59159b793d0109aed27b3320ea247e3492d832e7fa",
+        "sql_sha256": "bb7928b546f36d99bad2d369ddfcef13d43b5b30ecb10a63e688628e876eb115",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "s_state",
+            "string"
+          ],
+          [
+            "g_state",
+            "int32"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ]
+      },
+      {
+        "q": 33,
+        "seconds": 49.09176587000002,
+        "rows": 100,
+        "digest": "4b9e0a3cfe3d9f1a5fdc0d2054d4b1ac17561901aacac35ecc2d70ebcfc725e3",
+        "sql_sha256": "947bbb2cd3db4fb94ea833e16c3330df368ade50a32cd74c62cf2915605f1150",
+        "schema": [
+          [
+            "i_manufact_id",
+            "int64"
+          ],
+          [
+            "total_sales",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 42,
+        "seconds": 14.379234288999896,
+        "rows": 12,
+        "digest": "61f7351219feaa9fc54cff709d7793bb421c79b5f15549140a99e11533860e0a",
+        "sql_sha256": "5f5a73022aa2734b5c2a819332df5c288556ff3305b4da4e4c73dac3c5711a24",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "i_category_id",
+            "int64"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "sum(ss_ext_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 55,
+        "seconds": 15.440907453000136,
+        "rows": 100,
+        "digest": "95ac27abdc8257cc38b40393f39a4ab87f520886c875b1e01b6f48f167581f40",
+        "sql_sha256": "8d611e03883ec0d593aa5d5ffd42d02d028529fe72fd604147c4e34fb84192df",
+        "schema": [
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "ext_price",
+            "decimal128(38, 2)"
+          ]
+        ]
+      },
+      {
+        "q": 72,
+        "seconds": 54.68058833600003,
+        "rows": 100,
+        "digest": "f07b620f4e344b66ead0f0be88ecc66479c966f9d9f1442a88c30b61583c471e",
+        "sql_sha256": "8646866ad7d1ba9e888b70c7f5ccf6480f8085475381b8ca747c85c0c409a744",
+        "schema": [
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "d_week_seq",
+            "int64"
+          ],
+          [
+            "no_promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "total_cnt",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 96,
+        "seconds": 14.132557562000102,
+        "rows": 1,
+        "digest": "25f65a3923eb5ab3173012f27513add2e29247c8512e02b1885f001cc1f05453",
+        "sql_sha256": "ef0fb7bd1cadb3d1d011b04506e6b537221b8836eb99715e229692d838fb346e",
+        "schema": [
+          [
+            "count_star()",
+            "int64"
+          ]
+        ]
+      },
+      {
+        "q": 98,
+        "seconds": 15.517189363999933,
+        "rows": 45075,
+        "digest": "b6ccfb465fc8a35e1c48da884969c6cbac2f6e7bcde52ea3ad53118d3a20ac6b",
+        "sql_sha256": "46e75e78e81a5d3bfb88da05b18b63a00e929042d8e8c2c075af3464d6cc1900",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "i_class",
+            "string"
+          ],
+          [
+            "i_current_price",
+            "decimal128(7, 2)"
+          ],
+          [
+            "itemrevenue",
+            "decimal128(38, 2)"
+          ],
+          [
+            "revenueratio",
+            "double"
+          ]
+        ]
+      }
+    ],
+    "tpcds_initial_hardcharger": [
+      {
+        "q": 1,
+        "seconds": 56.52246768299983,
+        "rows": 100,
+        "digest": "bc9d554915dfe497d70594284773bdb5f273c49caece842efc63a16749b1081a",
+        "sql_sha256": "4bb3e9f7f14954669ce4c685eda1caf89f112ce1bedb5c7275318fbfd73e97f2",
+        "schema": [
+          [
+            "c_customer_id",
+            "string"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 4,
+        "node_count": 3
+      },
+      {
+        "q": 3,
+        "seconds": 12.213011091999988,
+        "rows": 100,
+        "digest": "2725651e0ba492ff16a2441f32eb9e1e85318d4eca6017147c670d1017afa5ae",
+        "sql_sha256": "aa90e325656bd08a5ffab30ef660c6fce06e856c2f7975562e221562f5054c36",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "sum_agg",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 7,
+        "seconds": 16.85844050300011,
+        "rows": 100,
+        "digest": "735ba8a71f64103e9edb63f3b252d9c7caf40bee73cccbb77a922b57f6129851",
+        "sql_sha256": "3a43a0860a86b6f0d6ee182d05b41b1b8422d267e8c35a3fc8d8f9907d406b98",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 15,
+        "seconds": 2.0018180090000897,
+        "rows": 100,
+        "digest": "92a543b17831d0735fb79a122c30777794e0f1ad8382ef45eda4a726bd383388",
+        "sql_sha256": "7e7cc81e4eb44752d10c47af788a364f70bcd647d70b4329452c1b567929f833",
+        "schema": [
+          [
+            "ca_zip",
+            "string"
+          ],
+          [
+            "sum(cs_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 21,
+        "seconds": 1.2289623649999157,
+        "rows": 100,
+        "digest": "3dc90b56e133cdff02d9b18c850921d782f7a4f55dab7db5d4f9ca7e0469a3df",
+        "sql_sha256": "640f57dfc60d25f60171b9b6c6f2eada8083b5f4577858b9cc3c1c304ea83294",
+        "schema": [
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "inv_before",
+            "decimal128(38, 0)"
+          ],
+          [
+            "inv_after",
+            "decimal128(38, 0)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 27,
+        "seconds": 28.304905360999783,
+        "rows": 100,
+        "digest": "68c3934fa04792112fbf2d59159b793d0109aed27b3320ea247e3492d832e7fa",
+        "sql_sha256": "bb7928b546f36d99bad2d369ddfcef13d43b5b30ecb10a63e688628e876eb115",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "s_state",
+            "string"
+          ],
+          [
+            "g_state",
+            "int32"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 33,
+        "seconds": 20.832264199999827,
+        "rows": 100,
+        "digest": "4b9e0a3cfe3d9f1a5fdc0d2054d4b1ac17561901aacac35ecc2d70ebcfc725e3",
+        "sql_sha256": "947bbb2cd3db4fb94ea833e16c3330df368ade50a32cd74c62cf2915605f1150",
+        "schema": [
+          [
+            "i_manufact_id",
+            "int64"
+          ],
+          [
+            "total_sales",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 12,
+        "node_count": 3
+      },
+      {
+        "q": 42,
+        "seconds": 12.089196653999807,
+        "rows": 12,
+        "digest": "61f7351219feaa9fc54cff709d7793bb421c79b5f15549140a99e11533860e0a",
+        "sql_sha256": "5f5a73022aa2734b5c2a819332df5c288556ff3305b4da4e4c73dac3c5711a24",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "i_category_id",
+            "int64"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "sum(ss_ext_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 55,
+        "seconds": 11.946397529000023,
+        "rows": 100,
+        "digest": "95ac27abdc8257cc38b40393f39a4ab87f520886c875b1e01b6f48f167581f40",
+        "sql_sha256": "8d611e03883ec0d593aa5d5ffd42d02d028529fe72fd604147c4e34fb84192df",
+        "schema": [
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "ext_price",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 72,
+        "seconds": 24.20373914200036,
+        "rows": 100,
+        "digest": "f07b620f4e344b66ead0f0be88ecc66479c966f9d9f1442a88c30b61583c471e",
+        "sql_sha256": "8646866ad7d1ba9e888b70c7f5ccf6480f8085475381b8ca747c85c0c409a744",
+        "schema": [
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "d_week_seq",
+            "int64"
+          ],
+          [
+            "no_promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "total_cnt",
+            "int64"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 96,
+        "seconds": 8.171649157000047,
+        "rows": 1,
+        "digest": "25f65a3923eb5ab3173012f27513add2e29247c8512e02b1885f001cc1f05453",
+        "sql_sha256": "ef0fb7bd1cadb3d1d011b04506e6b537221b8836eb99715e229692d838fb346e",
+        "schema": [
+          [
+            "count_star()",
+            "int64"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 98,
+        "seconds": 34.01998029000015,
+        "rows": 45075,
+        "digest": "b6ccfb465fc8a35e1c48da884969c6cbac2f6e7bcde52ea3ad53118d3a20ac6b",
+        "sql_sha256": "46e75e78e81a5d3bfb88da05b18b63a00e929042d8e8c2c075af3464d6cc1900",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "i_class",
+            "string"
+          ],
+          [
+            "i_current_price",
+            "decimal128(7, 2)"
+          ],
+          [
+            "itemrevenue",
+            "decimal128(38, 2)"
+          ],
+          [
+            "revenueratio",
+            "double"
+          ]
+        ],
+        "plan": "local",
+        "winner": null,
+        "fragments": 0,
+        "node_count": 0
+      }
+    ],
+    "tpcds_hardcharger": [
+      {
+        "q": 1,
+        "seconds": 60.44388695199996,
+        "rows": 100,
+        "digest": "bc9d554915dfe497d70594284773bdb5f273c49caece842efc63a16749b1081a",
+        "sql_sha256": "4bb3e9f7f14954669ce4c685eda1caf89f112ce1bedb5c7275318fbfd73e97f2",
+        "schema": [
+          [
+            "c_customer_id",
+            "string"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 4,
+        "node_count": 3
+      },
+      {
+        "q": 3,
+        "seconds": 22.116488854999716,
+        "rows": 100,
+        "digest": "2725651e0ba492ff16a2441f32eb9e1e85318d4eca6017147c670d1017afa5ae",
+        "sql_sha256": "aa90e325656bd08a5ffab30ef660c6fce06e856c2f7975562e221562f5054c36",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "sum_agg",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 7,
+        "seconds": 21.204951878999964,
+        "rows": 100,
+        "digest": "735ba8a71f64103e9edb63f3b252d9c7caf40bee73cccbb77a922b57f6129851",
+        "sql_sha256": "3a43a0860a86b6f0d6ee182d05b41b1b8422d267e8c35a3fc8d8f9907d406b98",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 15,
+        "seconds": 2.1936600380004165,
+        "rows": 100,
+        "digest": "92a543b17831d0735fb79a122c30777794e0f1ad8382ef45eda4a726bd383388",
+        "sql_sha256": "7e7cc81e4eb44752d10c47af788a364f70bcd647d70b4329452c1b567929f833",
+        "schema": [
+          [
+            "ca_zip",
+            "string"
+          ],
+          [
+            "sum(cs_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 21,
+        "seconds": 1.539685257000201,
+        "rows": 100,
+        "digest": "3dc90b56e133cdff02d9b18c850921d782f7a4f55dab7db5d4f9ca7e0469a3df",
+        "sql_sha256": "640f57dfc60d25f60171b9b6c6f2eada8083b5f4577858b9cc3c1c304ea83294",
+        "schema": [
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "inv_before",
+            "decimal128(38, 0)"
+          ],
+          [
+            "inv_after",
+            "decimal128(38, 0)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 27,
+        "seconds": 43.359575092999876,
+        "rows": 100,
+        "digest": "68c3934fa04792112fbf2d59159b793d0109aed27b3320ea247e3492d832e7fa",
+        "sql_sha256": "bb7928b546f36d99bad2d369ddfcef13d43b5b30ecb10a63e688628e876eb115",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "s_state",
+            "string"
+          ],
+          [
+            "g_state",
+            "int32"
+          ],
+          [
+            "agg1",
+            "double"
+          ],
+          [
+            "agg2",
+            "double"
+          ],
+          [
+            "agg3",
+            "double"
+          ],
+          [
+            "agg4",
+            "double"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 33,
+        "seconds": 22.000522044999343,
+        "rows": 100,
+        "digest": "4b9e0a3cfe3d9f1a5fdc0d2054d4b1ac17561901aacac35ecc2d70ebcfc725e3",
+        "sql_sha256": "947bbb2cd3db4fb94ea833e16c3330df368ade50a32cd74c62cf2915605f1150",
+        "schema": [
+          [
+            "i_manufact_id",
+            "int64"
+          ],
+          [
+            "total_sales",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 12,
+        "node_count": 3
+      },
+      {
+        "q": 42,
+        "seconds": 12.914772103999894,
+        "rows": 12,
+        "digest": "61f7351219feaa9fc54cff709d7793bb421c79b5f15549140a99e11533860e0a",
+        "sql_sha256": "5f5a73022aa2734b5c2a819332df5c288556ff3305b4da4e4c73dac3c5711a24",
+        "schema": [
+          [
+            "d_year",
+            "int64"
+          ],
+          [
+            "i_category_id",
+            "int64"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "sum(ss_ext_sales_price)",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 55,
+        "seconds": 11.800030047999826,
+        "rows": 100,
+        "digest": "95ac27abdc8257cc38b40393f39a4ab87f520886c875b1e01b6f48f167581f40",
+        "sql_sha256": "8d611e03883ec0d593aa5d5ffd42d02d028529fe72fd604147c4e34fb84192df",
+        "schema": [
+          [
+            "brand_id",
+            "int64"
+          ],
+          [
+            "brand",
+            "string"
+          ],
+          [
+            "ext_price",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 72,
+        "seconds": 25.877741000999777,
+        "rows": 100,
+        "digest": "f07b620f4e344b66ead0f0be88ecc66479c966f9d9f1442a88c30b61583c471e",
+        "sql_sha256": "8646866ad7d1ba9e888b70c7f5ccf6480f8085475381b8ca747c85c0c409a744",
+        "schema": [
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "w_warehouse_name",
+            "string"
+          ],
+          [
+            "d_week_seq",
+            "int64"
+          ],
+          [
+            "no_promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "promo",
+            "decimal128(38, 0)"
+          ],
+          [
+            "total_cnt",
+            "int64"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 96,
+        "seconds": 9.865459810000175,
+        "rows": 1,
+        "digest": "25f65a3923eb5ab3173012f27513add2e29247c8512e02b1885f001cc1f05453",
+        "sql_sha256": "ef0fb7bd1cadb3d1d011b04506e6b537221b8836eb99715e229692d838fb346e",
+        "schema": [
+          [
+            "count_star()",
+            "int64"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      },
+      {
+        "q": 98,
+        "seconds": 34.44772049800031,
+        "rows": 45075,
+        "digest": "b6ccfb465fc8a35e1c48da884969c6cbac2f6e7bcde52ea3ad53118d3a20ac6b",
+        "sql_sha256": "46e75e78e81a5d3bfb88da05b18b63a00e929042d8e8c2c075af3464d6cc1900",
+        "schema": [
+          [
+            "i_item_id",
+            "string"
+          ],
+          [
+            "i_item_desc",
+            "string"
+          ],
+          [
+            "i_category",
+            "string"
+          ],
+          [
+            "i_class",
+            "string"
+          ],
+          [
+            "i_current_price",
+            "decimal128(7, 2)"
+          ],
+          [
+            "itemrevenue",
+            "decimal128(38, 2)"
+          ],
+          [
+            "revenueratio",
+            "double"
+          ]
+        ],
+        "plan": "local",
+        "winner": null,
+        "fragments": 0,
+        "node_count": 0
+      }
+    ],
+    "q10_hash_top_k": [
+      {
+        "q": 10,
+        "seconds": 62.28081721600029,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "sql_sha256": "0b48b00cffa3776b32e67e9041191dea25095e2a952ee5251990b9c8585031ed",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      }
+    ],
+    "q10_bucket_local_joins": [
+      {
+        "q": 10,
+        "seconds": 78.26851439799975,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ],
+        "candidates": 60,
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      }
+    ],
+    "q10_late_dimension_lookup": [
+      {
+        "q": 10,
+        "seconds": 51.43122944400011,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ],
+        "rank_seconds": 50.94706152100025,
+        "enrich_seconds": 0.40618782000001374,
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      }
+    ],
+    "q18_local_aggregate": [
+      {
+        "q": 18,
+        "seconds": 77.8346869410002,
+        "rows": 100,
+        "digest": "bd2b677613c8269e01161a586b26b4509745b135d3e5629142918e13c26d7e68",
+        "sql_sha256": "8c5076061727d974f96708f0da930fc58843eac297a80c7ad658d64d152a19bb",
+        "schema": [
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "o_orderkey",
+            "int64"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_totalprice",
+            "decimal128(15, 2)"
+          ],
+          [
+            "sum(l_quantity)",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "fragments",
+        "winner": null,
+        "fragments": 3,
+        "node_count": 3
+      }
+    ],
+    "default_race_checks": [
+      {
+        "q": 10,
+        "seconds": 80.79128942499983,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "sql_sha256": "0b48b00cffa3776b32e67e9041191dea25095e2a952ee5251990b9c8585031ed",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal64(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ],
+        "plan": "race",
+        "winner": "cluster",
+        "fragments": 1,
+        "node_count": 1
+      },
+      {
+        "q": 18,
+        "seconds": 78.51712937999991,
+        "rows": 100,
+        "digest": "bd2b677613c8269e01161a586b26b4509745b135d3e5629142918e13c26d7e68",
+        "sql_sha256": "8c5076061727d974f96708f0da930fc58843eac297a80c7ad658d64d152a19bb",
+        "schema": [
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "o_orderkey",
+            "int64"
+          ],
+          [
+            "o_orderdate",
+            "date32[day]"
+          ],
+          [
+            "o_totalprice",
+            "decimal128(15, 2)"
+          ],
+          [
+            "sum(l_quantity)",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      }
+    ],
+    "hash_without_local_top_k": [
+      {
+        "q": 10,
+        "seconds": 84.86416515399992,
+        "rows": 20,
+        "digest": "19ed985b5d5578131651a377f83fc20767aea6e54221799e94d718c0237306a5",
+        "sql_sha256": "0b48b00cffa3776b32e67e9041191dea25095e2a952ee5251990b9c8585031ed",
+        "schema": [
+          [
+            "c_custkey",
+            "int64"
+          ],
+          [
+            "c_name",
+            "string"
+          ],
+          [
+            "revenue",
+            "decimal128(38, 4)"
+          ],
+          [
+            "c_acctbal",
+            "decimal128(15, 2)"
+          ],
+          [
+            "n_name",
+            "string"
+          ],
+          [
+            "c_address",
+            "string"
+          ],
+          [
+            "c_phone",
+            "string"
+          ],
+          [
+            "c_comment",
+            "string"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 6,
+        "node_count": 3
+      },
+      {
+        "q": 11,
+        "seconds": 18.131670012999848,
+        "rows": 0,
+        "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "sql_sha256": "f313c766fac507c1204fb6f2bacd35719a61a11c0f69601302555150dddeda78",
+        "schema": [
+          [
+            "ps_partkey",
+            "int64"
+          ],
+          [
+            "value",
+            "decimal128(38, 2)"
+          ]
+        ],
+        "plan": "staged",
+        "winner": null,
+        "fragments": 9,
+        "node_count": 3
+      }
+    ],
+    "confirm_arrow_reference": [
+      {
+        "q": 12,
+        "seconds": 83.43177620200004,
+        "rows": 2,
+        "digest": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "schema": [
+          [
+            "l_shipmode",
+            "string"
+          ],
+          [
+            "high_line_count",
+            "decimal128(38, 0)"
+          ],
+          [
+            "low_line_count",
+            "decimal128(38, 0)"
+          ]
+        ]
+      }
+    ]
+  },
+  "repeat_checks": {
+    "duckdb16": [
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "duckdb",
+        "repetition": 1,
+        "seconds": 52.83640941500016,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66"
+      },
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "duckdb",
+        "repetition": 2,
+        "seconds": 44.40872690699962,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66"
+      },
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "duckdb",
+        "repetition": 3,
+        "seconds": 44.39613781499975,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66"
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "duckdb",
+        "repetition": 1,
+        "seconds": 82.17782221099992,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a"
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "duckdb",
+        "repetition": 2,
+        "seconds": 40.12729740300006,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a"
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "duckdb",
+        "repetition": 3,
+        "seconds": 39.84183639699995,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a"
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "duckdb",
+        "repetition": 1,
+        "seconds": 33.52844857399987,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1"
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "duckdb",
+        "repetition": 2,
+        "seconds": 23.03642291699998,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1"
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "duckdb",
+        "repetition": 3,
+        "seconds": 23.044141983999907,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1"
+      }
+    ],
+    "duckdb48": [
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "duckdb",
+        "repetition": 1,
+        "seconds": 22.252872914999898,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66"
+      },
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "duckdb",
+        "repetition": 2,
+        "seconds": 15.884588909000058,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66"
+      },
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "duckdb",
+        "repetition": 3,
+        "seconds": 15.877486686999873,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66"
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "duckdb",
+        "repetition": 1,
+        "seconds": 36.74877375599999,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a"
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "duckdb",
+        "repetition": 2,
+        "seconds": 9.360532675000059,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a"
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "duckdb",
+        "repetition": 3,
+        "seconds": 9.416821230999858,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a"
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "duckdb",
+        "repetition": 1,
+        "seconds": 23.17812826499994,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1"
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "duckdb",
+        "repetition": 2,
+        "seconds": 8.471986211000058,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1"
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "duckdb",
+        "repetition": 3,
+        "seconds": 8.471389273999876,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1"
+      }
+    ],
+    "hardcharger": [
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "hardcharger",
+        "repetition": 1,
+        "seconds": 17.877324759999965,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "hardcharger",
+        "repetition": 2,
+        "seconds": 15.430694510999956,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 1,
+        "sql_sha256": "8aefe77a1c97459bc69acbbcdaf3b8637d8ea22dfc3ac7be732d4446da83b69b",
+        "backend": "hardcharger",
+        "repetition": 3,
+        "seconds": 15.486405548999983,
+        "rows": 4,
+        "columns": [
+          "l_returnflag",
+          "l_linestatus",
+          "sum_qty",
+          "sum_base_price",
+          "sum_disc_price",
+          "sum_charge",
+          "avg_qty",
+          "avg_price",
+          "avg_disc",
+          "count_order"
+        ],
+        "types": [
+          "string",
+          "string",
+          "decimal128(38, 2)",
+          "decimal128(38, 2)",
+          "decimal128(38, 4)",
+          "decimal128(38, 6)",
+          "double",
+          "double",
+          "double",
+          "int64"
+        ],
+        "sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "ordered_sha256": "68db623c31efde2ec96bddeec28f58ab0c3f75801fd858355190bbf1c955db66",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "hardcharger",
+        "repetition": 1,
+        "seconds": 35.04558965900014,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "hardcharger",
+        "repetition": 2,
+        "seconds": 11.417602208999824,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 12,
+        "sql_sha256": "3814c9f4b7a476ee894c477d43cedb299603b1ed0f5315790d52839c8da355bf",
+        "backend": "hardcharger",
+        "repetition": 3,
+        "seconds": 11.386120549999987,
+        "rows": 2,
+        "columns": [
+          "l_shipmode",
+          "high_line_count",
+          "low_line_count"
+        ],
+        "types": [
+          "string",
+          "decimal128(38, 0)",
+          "decimal128(38, 0)"
+        ],
+        "sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "ordered_sha256": "24edf78a99c7d03da81593ea38f3771797ceff9d7750e1aa85456f91295e7a3a",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "hardcharger",
+        "repetition": 1,
+        "seconds": 12.304596049999873,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "hardcharger",
+        "repetition": 2,
+        "seconds": 7.214972657999851,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "plan": "fragments",
+        "winner": null
+      },
+      {
+        "suite": "tpch",
+        "query": 6,
+        "sql_sha256": "3638535fb92a6026b3359a2ad9e6ed7da9ad9080152513e6fd3818d1a853c29f",
+        "backend": "hardcharger",
+        "repetition": 3,
+        "seconds": 7.188884412999869,
+        "rows": 1,
+        "columns": [
+          "revenue"
+        ],
+        "types": [
+          "decimal128(38, 4)"
+        ],
+        "sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "ordered_sha256": "33a80aa6eaead9289746f59bea3db437d5a661fc544d8a985327b0ec79e84fd1",
+        "plan": "fragments",
+        "winner": null
+      }
+    ]
+  },
+  "bloom_probe_sample": [
+    {
+      "input": "customer_bucket",
+      "bytes": 4194304,
+      "build_seconds": 0.247837,
+      "probe_seconds": 0.0315339,
+      "probe_rows": 57358391,
+      "true_members": 19117751,
+      "false_positives": 34402745,
+      "false_negatives": 0
+    },
+    {
+      "input": "customer_bucket",
+      "bytes": 16777216,
+      "build_seconds": 0.525761,
+      "probe_seconds": 0.0515085,
+      "probe_rows": 57358391,
+      "true_members": 19117751,
+      "false_positives": 10690264,
+      "false_negatives": 0
+    },
+    {
+      "input": "customer_bucket",
+      "bytes": 67108864,
+      "build_seconds": 1.57818,
+      "probe_seconds": 0.155595,
+      "probe_rows": 57358391,
+      "true_members": 19117751,
+      "false_positives": 1246278,
+      "false_negatives": 0
+    },
+    {
+      "input": "date_orders",
+      "bytes": 4194304,
+      "build_seconds": 0.255754,
+      "probe_seconds": 0.0205841,
+      "probe_rows": 25049388,
+      "true_members": 1944272,
+      "false_positives": 21589166,
+      "false_negatives": 0
+    },
+    {
+      "input": "date_orders",
+      "bytes": 16777216,
+      "build_seconds": 0.518399,
+      "probe_seconds": 0.0341458,
+      "probe_rows": 25049388,
+      "true_members": 1944272,
+      "false_positives": 7700747,
+      "false_negatives": 0
+    },
+    {
+      "input": "date_orders",
+      "bytes": 67108864,
+      "build_seconds": 1.53292,
+      "probe_seconds": 0.137402,
+      "probe_rows": 25049388,
+      "true_members": 1944272,
+      "false_positives": 948624,
+      "false_negatives": 0
+    }
+  ],
+  "bloom_exchange_sample": [
+    {
+      "mode": "off",
+      "files": 12,
+      "seconds": 7.792917254000258,
+      "result": [
+        "1944272",
+        "70559629310.7523"
+      ],
+      "plan": "staged",
+      "stage_rows_and_bytes": {
+        "1": [
+          25049388,
+          2874392499
+        ],
+        "2": [
+          57358391,
+          688300692
+        ],
+        "final": [
+          3,
+          72
+        ]
+      }
+    },
+    {
+      "mode": "4",
+      "files": 12,
+      "seconds": 8.296787604999736,
+      "result": [
+        "1944272",
+        "70559629310.7523"
+      ],
+      "plan": "staged",
+      "stage_rows_and_bytes": {
+        "1": [
+          3,
+          12582960
+        ],
+        "2": [
+          0,
+          0
+        ],
+        "3": [
+          57358391,
+          688300692
+        ],
+        "final": [
+          3,
+          72
+        ]
+      }
+    },
+    {
+      "mode": "64",
+      "files": 12,
+      "seconds": 8.251059176000126,
+      "result": [
+        "1944272",
+        "70559629310.7523"
+      ],
+      "plan": "staged",
+      "stage_rows_and_bytes": {
+        "1": [
+          3,
+          201326640
+        ],
+        "2": [
+          2892896,
+          331958430
+        ],
+        "3": [
+          57358391,
+          688300692
+        ],
+        "final": [
+          3,
+          72
+        ]
+      }
+    },
+    {
+      "mode": "16",
+      "files": 12,
+      "seconds": 7.536383479000051,
+      "result": [
+        "1944272",
+        "70559629310.7523"
+      ],
+      "plan": "staged",
+      "stage_rows_and_bytes": {
+        "1": [
+          3,
+          50331696
+        ],
+        "2": [
+          9645019,
+          1106759073
+        ],
+        "3": [
+          57358391,
+          688300692
+        ],
+        "final": [
+          3,
+          72
+        ]
+      }
+    }
+  ],
+  "q10_final_hash_reducer_counters": {
+    "final_arrow_bytes": 11412,
+    "final_rows": 60,
+    "fragment_arrow_bytes": 9065523178,
+    "fragment_rows": 47662156,
+    "fragments": 6,
+    "plan": "staged",
+    "spill_bytes": 0,
+    "worker_nodes": 3
+  },
+  "tpch_fragment_counters": {
+    "1": {
+      "final_arrow_bytes": 1944,
+      "final_rows": 12,
+      "fragment_arrow_bytes": 1944,
+      "fragment_rows": 12,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 18171,
+      "min_final_fragment_duration_ms": 17129,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 648,
+          "duration_ms": 17129,
+          "read_ms": 17129,
+          "rows": 4,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 648,
+          "duration_ms": 17894,
+          "read_ms": 17893,
+          "rows": 4,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 648,
+          "duration_ms": 18171,
+          "read_ms": 18170,
+          "rows": 4,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "2": {
+      "final_arrow_bytes": 54311,
+      "final_rows": 300,
+      "fragment_arrow_bytes": 54311,
+      "fragment_rows": 300,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 10884,
+      "min_final_fragment_duration_ms": 10167,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 18109,
+          "duration_ms": 10884,
+          "read_ms": 10884,
+          "rows": 100,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 17991,
+          "duration_ms": 10452,
+          "read_ms": 10451,
+          "rows": 100,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 18211,
+          "duration_ms": 10167,
+          "read_ms": 10166,
+          "rows": 100,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "3": {
+      "final_arrow_bytes": 362448192,
+      "final_rows": 11326506,
+      "fragment_arrow_bytes": 362448192,
+      "fragment_rows": 11326506,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 46790,
+      "min_final_fragment_duration_ms": 41024,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 120902656,
+          "duration_ms": 41024,
+          "read_ms": 39711,
+          "rows": 3778208,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 120809152,
+          "duration_ms": 46790,
+          "read_ms": 43129,
+          "rows": 3775286,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 120736384,
+          "duration_ms": 44515,
+          "read_ms": 42579,
+          "rows": 3773012,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "4": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 0,
+      "fragment_rows": 0,
+      "fragments": 0,
+      "plan": "local",
+      "spill_bytes": 0,
+      "worker_fragments": [],
+      "worker_nodes": 0
+    },
+    "5": {
+      "final_arrow_bytes": 453,
+      "final_rows": 15,
+      "fragment_arrow_bytes": 453,
+      "fragment_rows": 15,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 32206,
+      "min_final_fragment_duration_ms": 31662,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 151,
+          "duration_ms": 32206,
+          "read_ms": 32206,
+          "rows": 5,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 151,
+          "duration_ms": 32152,
+          "read_ms": 32152,
+          "rows": 5,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 151,
+          "duration_ms": 31662,
+          "read_ms": 31661,
+          "rows": 5,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "6": {
+      "final_arrow_bytes": 48,
+      "final_rows": 3,
+      "fragment_arrow_bytes": 48,
+      "fragment_rows": 3,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 11305,
+      "min_final_fragment_duration_ms": 10986,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 11305,
+          "read_ms": 11305,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 10986,
+          "read_ms": 10985,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 11106,
+          "read_ms": 11105,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "7": {
+      "final_arrow_bytes": 636,
+      "final_rows": 12,
+      "fragment_arrow_bytes": 636,
+      "fragment_rows": 12,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 31606,
+      "min_final_fragment_duration_ms": 30875,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 212,
+          "duration_ms": 31315,
+          "read_ms": 31315,
+          "rows": 4,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 212,
+          "duration_ms": 31606,
+          "read_ms": 31605,
+          "rows": 4,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 212,
+          "duration_ms": 30875,
+          "read_ms": 30874,
+          "rows": 4,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "8": {
+      "final_arrow_bytes": 240,
+      "final_rows": 6,
+      "fragment_arrow_bytes": 240,
+      "fragment_rows": 6,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 33681,
+      "min_final_fragment_duration_ms": 33424,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 80,
+          "duration_ms": 33424,
+          "read_ms": 33424,
+          "rows": 2,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 80,
+          "duration_ms": 33681,
+          "read_ms": 33680,
+          "rows": 2,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 80,
+          "duration_ms": 33565,
+          "read_ms": 33564,
+          "rows": 2,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "9": {
+      "final_arrow_bytes": 18609,
+      "final_rows": 525,
+      "fragment_arrow_bytes": 18609,
+      "fragment_rows": 525,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 47303,
+      "min_final_fragment_duration_ms": 46846,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 6203,
+          "duration_ms": 46846,
+          "read_ms": 46845,
+          "rows": 175,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 6203,
+          "duration_ms": 47204,
+          "read_ms": 47204,
+          "rows": 175,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 6203,
+          "duration_ms": 47303,
+          "read_ms": 47303,
+          "rows": 175,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "10": {
+      "final_arrow_bytes": 11412,
+      "final_rows": 60,
+      "fragment_arrow_bytes": 9065523188,
+      "fragment_rows": 47662156,
+      "fragments": 6,
+      "max_final_fragment_duration_ms": 57847,
+      "min_final_fragment_duration_ms": 55960,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 3021487818,
+          "duration_ms": 45641,
+          "read_ms": 42754,
+          "rows": 15885487,
+          "spill_bytes": 0,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 3022440868,
+          "duration_ms": 46858,
+          "read_ms": 44009,
+          "rows": 15891491,
+          "spill_bytes": 0,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 3021583090,
+          "duration_ms": 47022,
+          "read_ms": 44045,
+          "rows": 15885118,
+          "spill_bytes": 0,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 3845,
+          "duration_ms": 55960,
+          "read_ms": 55960,
+          "rows": 20,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 3946,
+          "duration_ms": 56695,
+          "read_ms": 56695,
+          "rows": 20,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 3621,
+          "duration_ms": 57847,
+          "read_ms": 57847,
+          "rows": 20,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "11": {
+      "final_arrow_bytes": 723096504,
+      "final_rows": 30129021,
+      "fragment_arrow_bytes": 723096552,
+      "fragment_rows": 30129024,
+      "fragments": 6,
+      "max_final_fragment_duration_ms": 24235,
+      "min_final_fragment_duration_ms": 21448,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 5403,
+          "read_ms": 5403,
+          "rows": 1,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 5067,
+          "read_ms": 5067,
+          "rows": 1,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 4636,
+          "read_ms": 4636,
+          "rows": 1,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 242310840,
+          "duration_ms": 21448,
+          "read_ms": 1457,
+          "rows": 10096285,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 242191440,
+          "duration_ms": 24117,
+          "read_ms": 1480,
+          "rows": 10091310,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 238594224,
+          "duration_ms": 24235,
+          "read_ms": 1504,
+          "rows": 9941426,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "12": {
+      "final_arrow_bytes": 264,
+      "final_rows": 6,
+      "fragment_arrow_bytes": 264,
+      "fragment_rows": 6,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 34770,
+      "min_final_fragment_duration_ms": 34444,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 88,
+          "duration_ms": 34444,
+          "read_ms": 34444,
+          "rows": 2,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 88,
+          "duration_ms": 34770,
+          "read_ms": 34770,
+          "rows": 2,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 88,
+          "duration_ms": 34630,
+          "read_ms": 34630,
+          "rows": 2,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "13": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 2400000000,
+      "fragment_rows": 150000000,
+      "fragments": 3,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 819855360,
+          "duration_ms": 43971,
+          "read_ms": 31566,
+          "rows": 51240960,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 790364160,
+          "duration_ms": 43909,
+          "read_ms": 31733,
+          "rows": 49397760,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 789780480,
+          "duration_ms": 40371,
+          "read_ms": 31428,
+          "rows": 49361280,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "14": {
+      "final_arrow_bytes": 96,
+      "final_rows": 3,
+      "fragment_arrow_bytes": 96,
+      "fragment_rows": 3,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 24440,
+      "min_final_fragment_duration_ms": 23125,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 32,
+          "duration_ms": 24440,
+          "read_ms": 24440,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 32,
+          "duration_ms": 23416,
+          "read_ms": 23416,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 32,
+          "duration_ms": 23125,
+          "read_ms": 23125,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "15": {
+      "final_arrow_bytes": 93,
+      "final_rows": 1,
+      "fragment_arrow_bytes": 718516917,
+      "fragment_rows": 29938202,
+      "fragments": 6,
+      "max_final_fragment_duration_ms": 375,
+      "min_final_fragment_duration_ms": 0,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 239506200,
+          "duration_ms": 34314,
+          "read_ms": 16605,
+          "rows": 9979425,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 239502384,
+          "duration_ms": 37149,
+          "read_ms": 16950,
+          "rows": 9979266,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 239508240,
+          "duration_ms": 39598,
+          "read_ms": 16775,
+          "rows": 9979510,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 93,
+          "duration_ms": 0,
+          "read_ms": 0,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 0,
+          "duration_ms": 375,
+          "read_ms": 374,
+          "rows": 0,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 0,
+          "duration_ms": 371,
+          "read_ms": 371,
+          "rows": 0,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "16": {
+      "final_arrow_bytes": 5767699271,
+      "final_rows": 118711492,
+      "fragment_arrow_bytes": 5767738455,
+      "fragment_rows": 118716390,
+      "fragments": 6,
+      "max_final_fragment_duration_ms": 15756,
+      "min_final_fragment_duration_ms": 14683,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 13024,
+          "duration_ms": 123,
+          "read_ms": 123,
+          "rows": 1628,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 13112,
+          "duration_ms": 76,
+          "read_ms": 76,
+          "rows": 1639,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 13048,
+          "duration_ms": 67,
+          "read_ms": 67,
+          "rows": 1631,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 1932096347,
+          "duration_ms": 14734,
+          "read_ms": 6455,
+          "rows": 39767167,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 1932542093,
+          "duration_ms": 15756,
+          "read_ms": 6541,
+          "rows": 39775537,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 1903060831,
+          "duration_ms": 14683,
+          "read_ms": 6469,
+          "rows": 39168788,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "17": {
+      "final_arrow_bytes": 48,
+      "final_rows": 3,
+      "fragment_arrow_bytes": 48,
+      "fragment_rows": 3,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 52140,
+      "min_final_fragment_duration_ms": 51323,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 52140,
+          "read_ms": 52139,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 51382,
+          "read_ms": 51382,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 51323,
+          "read_ms": 51323,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "18": {
+      "final_arrow_bytes": 19812,
+      "final_rows": 300,
+      "fragment_arrow_bytes": 19812,
+      "fragment_rows": 300,
+      "fragments": 6,
+      "max_final_fragment_duration_ms": 22259,
+      "min_final_fragment_duration_ms": 22238,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "stage": 1,
+          "state": "running",
+          "worker": 2
+        },
+        {
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 6604,
+          "duration_ms": 22239,
+          "read_ms": 22239,
+          "rows": 100,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 6604,
+          "duration_ms": 22238,
+          "read_ms": 22238,
+          "rows": 100,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 6604,
+          "duration_ms": 22259,
+          "read_ms": 22259,
+          "rows": 100,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "19": {
+      "final_arrow_bytes": 48,
+      "final_rows": 3,
+      "fragment_arrow_bytes": 48,
+      "fragment_rows": 3,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 28955,
+      "min_final_fragment_duration_ms": 28353,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 28955,
+          "read_ms": 28953,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 28353,
+          "read_ms": 28351,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 16,
+          "duration_ms": 28554,
+          "read_ms": 28552,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "20": {
+      "final_arrow_bytes": 5716083,
+      "final_rows": 112013,
+      "fragment_arrow_bytes": 49407851,
+      "fragment_rows": 5573484,
+      "fragments": 9,
+      "max_final_fragment_duration_ms": 185,
+      "min_final_fragment_duration_ms": 110,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 8805048,
+          "duration_ms": 70811,
+          "read_ms": 70811,
+          "rows": 1100631,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 8831896,
+          "duration_ms": 69925,
+          "read_ms": 69925,
+          "rows": 1103987,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 8676496,
+          "duration_ms": 71589,
+          "read_ms": 71589,
+          "rows": 1084562,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 5726200,
+          "duration_ms": 602,
+          "read_ms": 594,
+          "rows": 715775,
+          "stage": 2,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 5927896,
+          "duration_ms": 631,
+          "read_ms": 629,
+          "rows": 740987,
+          "stage": 2,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 5724232,
+          "duration_ms": 664,
+          "read_ms": 662,
+          "rows": 715529,
+          "stage": 2,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 1898294,
+          "duration_ms": 110,
+          "read_ms": 110,
+          "rows": 37202,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 1936346,
+          "duration_ms": 183,
+          "read_ms": 183,
+          "rows": 37908,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 1881443,
+          "duration_ms": 185,
+          "read_ms": 184,
+          "rows": 36903,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "21": {
+      "final_arrow_bytes": 33567762,
+      "final_rows": 1118919,
+      "fragment_arrow_bytes": 33567762,
+      "fragment_rows": 1118919,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 216576,
+      "min_final_fragment_duration_ms": 185563,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 11183314,
+          "duration_ms": 216576,
+          "read_ms": 216575,
+          "rows": 372775,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 11196634,
+          "duration_ms": 187010,
+          "read_ms": 187009,
+          "rows": 373219,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 11187814,
+          "duration_ms": 185563,
+          "read_ms": 185562,
+          "rows": 372925,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "22": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 0,
+      "fragment_rows": 0,
+      "fragments": 0,
+      "plan": "local",
+      "spill_bytes": 0,
+      "worker_fragments": [],
+      "worker_nodes": 0
+    },
+    "27": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 19112200,
+      "fragment_rows": 378450,
+      "fragments": 3,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 6441682,
+          "duration_ms": 27828,
+          "read_ms": 27828,
+          "rows": 127555,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 6308470,
+          "duration_ms": 26750,
+          "read_ms": 26750,
+          "rows": 124917,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 6362048,
+          "duration_ms": 26694,
+          "read_ms": 26694,
+          "rows": 125978,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "33": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 920499,
+      "fragment_rows": 97661,
+      "fragments": 12,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 11846,
+          "read_ms": 11845,
+          "rows": 1000,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 11748,
+          "read_ms": 11746,
+          "rows": 1000,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 11745,
+          "read_ms": 11744,
+          "rows": 1000,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 242833,
+          "duration_ms": 115,
+          "read_ms": 115,
+          "rows": 29887,
+          "stage": 2,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 469,
+          "read_ms": 469,
+          "rows": 1000,
+          "stage": 3,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 833,
+          "read_ms": 833,
+          "rows": 1000,
+          "stage": 3,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 0,
+          "duration_ms": 187,
+          "read_ms": 187,
+          "rows": 0,
+          "stage": 3,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 242833,
+          "duration_ms": 1,
+          "read_ms": 1,
+          "rows": 29887,
+          "stage": 4,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 6190,
+          "read_ms": 6188,
+          "rows": 1000,
+          "stage": 5,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 6559,
+          "read_ms": 6558,
+          "rows": 1000,
+          "stage": 5,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 6188,
+          "read_ms": 6188,
+          "rows": 1000,
+          "stage": 5,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 242833,
+          "duration_ms": 0,
+          "read_ms": 0,
+          "rows": 29887,
+          "stage": 6,
+          "state": "succeeded",
+          "worker": 1
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "42": {
+      "final_arrow_bytes": 1578,
+      "final_rows": 36,
+      "fragment_arrow_bytes": 1578,
+      "fragment_rows": 36,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 11815,
+      "min_final_fragment_duration_ms": 10973,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 526,
+          "duration_ms": 11215,
+          "read_ms": 11215,
+          "rows": 12,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 526,
+          "duration_ms": 11815,
+          "read_ms": 11815,
+          "rows": 12,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 526,
+          "duration_ms": 10973,
+          "read_ms": 10972,
+          "rows": 12,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "55": {
+      "final_arrow_bytes": 90732,
+      "final_rows": 2049,
+      "fragment_arrow_bytes": 90732,
+      "fragment_rows": 2049,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 11681,
+      "min_final_fragment_duration_ms": 11431,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 30244,
+          "duration_ms": 11681,
+          "read_ms": 11681,
+          "rows": 683,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 30244,
+          "duration_ms": 11636,
+          "read_ms": 11635,
+          "rows": 683,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 30244,
+          "duration_ms": 11431,
+          "read_ms": 11430,
+          "rows": 683,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "72": {
+      "final_arrow_bytes": 1131972740,
+      "final_rows": 6564669,
+      "fragment_arrow_bytes": 1131972740,
+      "fragment_rows": 6564669,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 21266,
+      "min_final_fragment_duration_ms": 18820,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 317161423,
+          "duration_ms": 18820,
+          "read_ms": 13506,
+          "rows": 1839643,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 358384013,
+          "duration_ms": 21266,
+          "read_ms": 13478,
+          "rows": 2078570,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 456427304,
+          "duration_ms": 20932,
+          "read_ms": 13611,
+          "rows": 2646456,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "96": {
+      "final_arrow_bytes": 24,
+      "final_rows": 3,
+      "fragment_arrow_bytes": 24,
+      "fragment_rows": 3,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 7891,
+      "min_final_fragment_duration_ms": 4403,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 8,
+          "duration_ms": 7891,
+          "read_ms": 7891,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 8,
+          "duration_ms": 4403,
+          "read_ms": 4402,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 8,
+          "duration_ms": 7873,
+          "read_ms": 7873,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "98": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 0,
+      "fragment_rows": 0,
+      "fragments": 0,
+      "plan": "local",
+      "spill_bytes": 0,
+      "worker_fragments": [],
+      "worker_nodes": 0
+    }
+  },
+  "tpcds_fragment_counters": {
+    "3": {
+      "final_arrow_bytes": 134697,
+      "final_rows": 2586,
+      "fragment_arrow_bytes": 134697,
+      "fragment_rows": 2586,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 21874,
+      "min_final_fragment_duration_ms": 21538,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 44899,
+          "duration_ms": 21874,
+          "read_ms": 21874,
+          "rows": 862,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 44899,
+          "duration_ms": 21693,
+          "read_ms": 21693,
+          "rows": 862,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 44899,
+          "duration_ms": 21538,
+          "read_ms": 21538,
+          "rows": 862,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "7": {
+      "final_arrow_bytes": 52200076,
+      "final_rows": 449999,
+      "fragment_arrow_bytes": 52200076,
+      "fragment_rows": 449999,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 20129,
+      "min_final_fragment_duration_ms": 19239,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 17400064,
+          "duration_ms": 20129,
+          "read_ms": 19149,
+          "rows": 150000,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 17399948,
+          "duration_ms": 19239,
+          "read_ms": 19057,
+          "rows": 149999,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 17400064,
+          "duration_ms": 19683,
+          "read_ms": 19067,
+          "rows": 150000,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "15": {
+      "final_arrow_bytes": 98283,
+      "final_rows": 3923,
+      "fragment_arrow_bytes": 98283,
+      "fragment_rows": 3923,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 1910,
+      "min_final_fragment_duration_ms": 1426,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 37621,
+          "duration_ms": 1910,
+          "read_ms": 1910,
+          "rows": 1502,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 34995,
+          "duration_ms": 1700,
+          "read_ms": 1700,
+          "rows": 1397,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 25667,
+          "duration_ms": 1426,
+          "read_ms": 1426,
+          "rows": 1024,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "21": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 13405987,
+      "fragment_rows": 187560,
+      "fragments": 3,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 0,
+          "duration_ms": 280,
+          "read_ms": 280,
+          "rows": 0,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 13405987,
+          "duration_ms": 899,
+          "read_ms": 899,
+          "rows": 187560,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 0,
+          "duration_ms": 267,
+          "read_ms": 267,
+          "rows": 0,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "27": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 19112184,
+      "fragment_rows": 378450,
+      "fragments": 3,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 6441674,
+          "duration_ms": 42639,
+          "read_ms": 42639,
+          "rows": 127555,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 6308462,
+          "duration_ms": 42471,
+          "read_ms": 42470,
+          "rows": 124917,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 6362048,
+          "duration_ms": 42902,
+          "read_ms": 42902,
+          "rows": 125978,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "33": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 920499,
+      "fragment_rows": 97661,
+      "fragments": 12,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 12426,
+          "read_ms": 12426,
+          "rows": 1000,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 12381,
+          "read_ms": 12381,
+          "rows": 1000,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 12444,
+          "read_ms": 12444,
+          "rows": 1000,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 242833,
+          "duration_ms": 116,
+          "read_ms": 116,
+          "rows": 29887,
+          "stage": 2,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 508,
+          "read_ms": 508,
+          "rows": 1000,
+          "stage": 3,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 969,
+          "read_ms": 969,
+          "rows": 1000,
+          "stage": 3,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 0,
+          "duration_ms": 208,
+          "read_ms": 208,
+          "rows": 0,
+          "stage": 3,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 242833,
+          "duration_ms": 1,
+          "read_ms": 1,
+          "rows": 29887,
+          "stage": 4,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 6508,
+          "read_ms": 6508,
+          "rows": 1000,
+          "stage": 5,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 7011,
+          "read_ms": 7010,
+          "rows": 1000,
+          "stage": 5,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 24000,
+          "duration_ms": 6263,
+          "read_ms": 6263,
+          "rows": 1000,
+          "stage": 5,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 242833,
+          "duration_ms": 0,
+          "read_ms": 0,
+          "rows": 29887,
+          "stage": 6,
+          "state": "succeeded",
+          "worker": 1
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "42": {
+      "final_arrow_bytes": 1578,
+      "final_rows": 36,
+      "fragment_arrow_bytes": 1578,
+      "fragment_rows": 36,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 12651,
+      "min_final_fragment_duration_ms": 11959,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 526,
+          "duration_ms": 12383,
+          "read_ms": 12382,
+          "rows": 12,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 526,
+          "duration_ms": 12651,
+          "read_ms": 12651,
+          "rows": 12,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 526,
+          "duration_ms": 11959,
+          "read_ms": 11959,
+          "rows": 12,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "55": {
+      "final_arrow_bytes": 90732,
+      "final_rows": 2049,
+      "fragment_arrow_bytes": 90732,
+      "fragment_rows": 2049,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 11576,
+      "min_final_fragment_duration_ms": 11534,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 30244,
+          "duration_ms": 11534,
+          "read_ms": 11534,
+          "rows": 683,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 30244,
+          "duration_ms": 11576,
+          "read_ms": 11575,
+          "rows": 683,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 30244,
+          "duration_ms": 11558,
+          "read_ms": 11558,
+          "rows": 683,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "72": {
+      "final_arrow_bytes": 1131974378,
+      "final_rows": 6564669,
+      "fragment_arrow_bytes": 1131974378,
+      "fragment_rows": 6564669,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 23643,
+      "min_final_fragment_duration_ms": 19392,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 317161423,
+          "duration_ms": 19392,
+          "read_ms": 15350,
+          "rows": 1839643,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 358385855,
+          "duration_ms": 22841,
+          "read_ms": 15388,
+          "rows": 2078570,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 456427100,
+          "duration_ms": 23643,
+          "read_ms": 15852,
+          "rows": 2646456,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "96": {
+      "final_arrow_bytes": 24,
+      "final_rows": 3,
+      "fragment_arrow_bytes": 24,
+      "fragment_rows": 3,
+      "fragments": 3,
+      "max_final_fragment_duration_ms": 9558,
+      "min_final_fragment_duration_ms": 5473,
+      "plan": "fragments",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 8,
+          "duration_ms": 9281,
+          "read_ms": 9281,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 8,
+          "duration_ms": 5473,
+          "read_ms": 5473,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 8,
+          "duration_ms": 9558,
+          "read_ms": 9558,
+          "rows": 1,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 3
+        }
+      ],
+      "worker_nodes": 3
+    },
+    "98": {
+      "final_arrow_bytes": 0,
+      "final_rows": 0,
+      "fragment_arrow_bytes": 0,
+      "fragment_rows": 0,
+      "fragments": 0,
+      "plan": "local",
+      "spill_bytes": 0,
+      "worker_fragments": [],
+      "worker_nodes": 0
+    },
+    "1": {
+      "final_arrow_bytes": 2004,
+      "final_rows": 100,
+      "fragment_arrow_bytes": 1768676328,
+      "fragment_rows": 54662681,
+      "fragments": 4,
+      "max_final_fragment_duration_ms": 2428,
+      "min_final_fragment_duration_ms": 2428,
+      "plan": "staged",
+      "spill_bytes": 0,
+      "worker_fragments": [
+        {
+          "arrow_bytes": 573835844,
+          "duration_ms": 32863,
+          "read_ms": 3296,
+          "rows": 17733348,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 1
+        },
+        {
+          "arrow_bytes": 621280246,
+          "duration_ms": 38083,
+          "read_ms": 3483,
+          "rows": 19204493,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 2
+        },
+        {
+          "arrow_bytes": 573558234,
+          "duration_ms": 41211,
+          "read_ms": 3321,
+          "rows": 17724740,
+          "stage": 1,
+          "state": "succeeded",
+          "worker": 3
+        },
+        {
+          "arrow_bytes": 2004,
+          "duration_ms": 2428,
+          "read_ms": 2427,
+          "rows": 100,
+          "stage": "final",
+          "state": "succeeded",
+          "worker": 1
+        }
+      ],
+      "worker_nodes": 3
+    }
+  }
+}

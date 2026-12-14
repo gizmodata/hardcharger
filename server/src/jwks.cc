@@ -18,8 +18,8 @@ namespace {
 // unknown kid must not become a burst of requests to the provider.
 constexpr auto kMinRefetch = std::chrono::seconds(5);
 
-json::object Document(const std::string& url) {
-  const HttpResponse response = HttpGet(url);
+json::object Document(const std::string& url, const std::string& ca_file) {
+  const HttpResponse response = HttpGet(url, {.ca_file = ca_file});
   if (response.status != 200) {
     throw std::runtime_error("GET " + url + " returned HTTP " + std::to_string(response.status));
   }
@@ -36,18 +36,19 @@ std::string Text(const json::object& object, std::string_view key) {
 
 }  // namespace
 
-OidcEndpoints DiscoverOidc(const std::string& issuer) {
+OidcEndpoints DiscoverOidc(const std::string& issuer, const std::string& ca_file) {
   std::string base = issuer;
   while (!base.empty() && base.back() == '/') base.pop_back();
   const std::string url = base + "/.well-known/openid-configuration";
-  const json::object document = Document(url);
+  const json::object document = Document(url, ca_file);
   OidcEndpoints endpoints{Text(document, "jwks_uri"), Text(document, "authorization_endpoint"),
                           Text(document, "token_endpoint")};
   if (endpoints.jwks_uri.empty()) throw std::runtime_error("the OpenID configuration at " + url + " has no jwks_uri");
   return endpoints;
 }
 
-Jwks::Jwks(std::string uri, std::chrono::minutes ttl) : uri_(std::move(uri)), ttl_(ttl) {}
+Jwks::Jwks(std::string uri, std::chrono::minutes ttl, std::string ca_file)
+    : uri_(std::move(uri)), ttl_(ttl), ca_file_(std::move(ca_file)) {}
 
 std::unordered_map<std::string, Jwks::Key> Jwks::Parse(const std::string& document) {
   boost::system::error_code ec;
@@ -83,7 +84,7 @@ Jwks::Key Jwks::Find(const std::string& kid) {
   const bool fresh = fetched_ && now - fetched_at_ < ttl_;
   if (auto it = keys_.find(kid); fresh && it != keys_.end()) return it->second;
   if (!fetched_ || now - fetched_at_ >= kMinRefetch) {
-    const HttpResponse response = HttpGet(uri_);
+    const HttpResponse response = HttpGet(uri_, {.ca_file = ca_file_});
     if (response.status != 200) {
       throw std::runtime_error("GET " + uri_ + " returned HTTP " + std::to_string(response.status));
     }

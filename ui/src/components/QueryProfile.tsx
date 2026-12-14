@@ -4,9 +4,11 @@ import { useEffect, useMemo, useState } from "react";
 import { useAdminConnection } from "../lib/adminConnection";
 import { saveFile } from "../lib/download";
 import { prettyJson } from "../lib/prettyJson";
-import { parseProfile, profileMetricText, profileSql, type ProfileMetric } from "../lib/queryProfile";
+import { onProfileWorker, parseProfile, profileMetricText, profileSql, type ProfileMetric } from "../lib/queryProfile";
 import { errorMessage, useSession } from "../session";
 
+import type { Distribution } from "../lib/sqlMonitor";
+import { DistributedProfilePlan } from "./DistributedProfilePlan";
 import { ProfilePlan } from "./ProfilePlan";
 
 function Metrics({ metrics }: { metrics: ProfileMetric[] }) {
@@ -23,7 +25,19 @@ function Metrics({ metrics }: { metrics: ProfileMetric[] }) {
 }
 
 /** Fetch only the selected execution's stored profile. No EXPLAIN or replay. */
-export function QueryProfile({ executionId, server = "" }: { executionId: string; server?: string }) {
+export function QueryProfile({
+  executionId,
+  server = "",
+  worker,
+  distribution,
+  onInspectWorkers,
+}: {
+  executionId: string;
+  server?: string;
+  worker?: string;
+  distribution?: Distribution;
+  onInspectWorkers?: () => void;
+}) {
   const session = useSession();
   const { connection, error: connectionError } = useAdminConnection("sql-monitor", server);
   const [raw, setRaw] = useState<string>();
@@ -36,19 +50,25 @@ export function QueryProfile({ executionId, server = "" }: { executionId: string
     if (!connection) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const query = (sql: string) => connection.query(worker ? onProfileWorker(worker, sql) : sql);
     const load = async () => {
       try {
-        const location = await connection.query(
-          "SELECT HARDCHARGER_INSTRUMENTATION_CATALOG() AS catalog, HARDCHARGER_INSTRUMENTATION_SCHEMA() AS schema",
+        const location = await query(
+          "SELECT HARDCHARGER_INSTRUMENTATION_CATALOG() AS catalog, HARDCHARGER_INSTRUMENTATION_SCHEMA() AS schema, HARDCHARGER_INSTRUMENTATION_ENABLED() AS enabled",
         );
         if (!live) return;
-        const at = location.get(0)!.toJSON() as { catalog: string; schema: string };
-        const settings = await connection.query(
+        const at = location.get(0)?.toJSON() as { catalog: string; schema: string; enabled?: boolean } | undefined;
+        if (!at || at.enabled === false) {
+          setMode("off");
+          setState("unavailable");
+          return;
+        }
+        const settings = await query(
           "SELECT global_value FROM hardcharger_server_settings() WHERE name = 'hardcharger.capture_query_profile'",
         );
         if (!live) return;
         setMode(settings.getChildAt(0)?.get(0) as string | undefined);
-        const definitions = await connection.query("SELECT metric_name, unit FROM duckdb_available_metrics()");
+        const definitions = await query("SELECT metric_name, unit FROM duckdb_available_metrics()");
         if (!live) return;
         setUnits(
           new Map(
@@ -58,16 +78,17 @@ export function QueryProfile({ executionId, server = "" }: { executionId: string
             }),
           ),
         );
+        let polls = 0;
         const poll = async () => {
           try {
-            const result = await connection.query(profileSql(at.catalog, at.schema, executionId));
+            const result = await connection.query(profileSql(at.catalog, at.schema, executionId, worker));
             if (!live) return;
             const row = result.get(0)?.toJSON() as { profile: string | null; finished: boolean } | undefined;
             setError(undefined);
             if (row?.profile) {
               setRaw(row.profile);
               setState("ready");
-            } else if (row?.finished) setState("unavailable");
+            } else if (row?.finished || (worker && !row && ++polls >= 5)) setState("unavailable");
             else {
               setState("pending");
               timer = setTimeout(() => void poll(), 2000);
@@ -86,7 +107,7 @@ export function QueryProfile({ executionId, server = "" }: { executionId: string
       live = false;
       clearTimeout(timer);
     };
-  }, [connection, session, executionId, refresh, server]);
+  }, [connection, session, executionId, refresh, server, worker]);
   const parsed = useMemo(() => {
     if (!raw) return undefined;
     try {
@@ -113,7 +134,7 @@ export function QueryProfile({ executionId, server = "" }: { executionId: string
   return (
     <section className="query-profile" aria-label="Captured query profile">
       <div className="page-head">
-        <h3>Captured query profile</h3>
+        <h3>{worker ? `Worker profile · ${worker}` : "Captured query profile"}</h3>
         {raw && (
           <button
             type="button"
@@ -152,13 +173,27 @@ export function QueryProfile({ executionId, server = "" }: { executionId: string
           <Metrics metrics={summary} />
         </div>
       )}
+      {distribution?.fragments.length ? (
+        <DistributedProfilePlan
+          distribution={distribution}
+          connection={connection}
+          coordinator={(compareFinal) =>
+            parsed?.profile ? (
+              <ProfilePlan profile={parsed.profile} onInspectWorkers={onInspectWorkers} onCompareFinal={compareFinal} />
+            ) : (
+              <p>No coordinator operator tree available.</p>
+            )
+          }
+        />
+      ) : (
+        parsed?.profile && <ProfilePlan profile={parsed.profile} onInspectWorkers={onInspectWorkers} />
+      )}
       {parsed?.profile && (
         <>
-          <ProfilePlan key={executionId} profile={parsed.profile} />
           {parsed.profile.operatorsTruncated && (
             <p>Showing the first 5,000 operators. Download the full profile to inspect the remainder.</p>
           )}
-          <h4>Captured metrics</h4>
+          <h4>{distribution?.fragments.length ? "Coordinator metrics" : "Captured metrics"}</h4>
           {parsed.profile.groups.map((group) => (
             <details className="profile-group" key={group.name} open={["query", "system", "io"].includes(group.name)}>
               <summary>{group.name.replaceAll("_", " ")}</summary>

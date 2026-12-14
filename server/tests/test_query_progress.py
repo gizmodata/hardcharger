@@ -2,6 +2,7 @@
 import time
 
 from conftest import PERF_SCALE, TIMEOUT_SCALE
+from test_cluster import alive_names, eventually, pki, two_nodes  # noqa: F401
 
 
 def samples(session, sql, parameters=None):
@@ -29,6 +30,20 @@ def test_duckdb_progress_is_enabled_without_printing(launcher):
     estimates = [d["progress"]["fraction"] for d in seen if "fraction" in d.get("progress", {})]
     assert estimates, seen[:3]
     assert all(0 <= f <= 1 for f in estimates)
+
+
+def test_workers_report_independent_completion_before_the_query_finishes(launcher, pki):
+    _, a, b = two_nodes(launcher, pki)
+    assert eventually(check=lambda: alive_names(a) == {"node-a", "node-b"})
+    session = a.running.admin()
+    session.execute(sql="SET hardcharger.distribution='off'")
+    fragment = "SELECT sum(hash(i)) AS n FROM range(CASE WHEN hardcharger_cluster_node()='node-a' THEN 1000 ELSE 500000000 END) t(i)"
+    seen, final = samples(session=session, sql="SELECT * FROM hardcharger_cluster_fragments(?)", parameters=[fragment])
+    distributions = [d["distribution"] for d in seen if "distribution" in d]
+    assert any(any(f["node"] == "node-a" and f["state"] == "succeeded" for f in d["fragments"]) and
+               any(f["node"] == "node-b" and f["state"] in ("running", "queued") for f in d["fragments"])
+               for d in distributions), distributions[:3]
+    assert all(f["state"] == "succeeded" for f in final["distribution"]["fragments"])
 
 
 def test_no_estimate_before_progress_bar_time_and_a_long_statement_gets_one(launcher):

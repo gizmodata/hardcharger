@@ -111,6 +111,9 @@ jobs:
     env:
       DESKTOP_SIGNED: ${{ needs.plan.outputs.sign }}
       TARGET: ${{ matrix.target }}
+      # The app's floor (tauri.conf.json's minimumSystemVersion), set rather than left to the
+      # runner's SDK; empty, so unused, on Windows. check-macos-minimum.py checks the bundle.
+      MACOSX_DEPLOYMENT_TARGET: ${{ startsWith(matrix.name, 'macos') && '15.0' || '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

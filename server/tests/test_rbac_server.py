@@ -3,10 +3,12 @@ ending when a user is disabled, the store requirements, and two servers
 (replicas) on one store."""
 
 import time
+import urllib.parse
 
 import httpx
 import pytest
 
+from conftest import TIMEOUT_SCALE
 from rbac import (ADMIN, ChargewireError, expect_allowed, mint, rbac_env, redact,
                   start_rbac_server)
 
@@ -159,7 +161,9 @@ def test_access_control_statements_need_the_store(launcher):
 
 def test_an_unreachable_store_stops_the_server_without_leaking_its_password(launcher):
     uri = "postgresql://hardcharger:very-secret-pw@127.0.0.1:1/nowhere"
-    running = launcher.start(env=rbac_env(store_uri=uri), expect_up=False)
+    # One attempt (test_rbac_store_startup_retry.py waits for a store that comes up late).
+    running = launcher.start(env=rbac_env(store_uri=uri, HARDCHARGER_RBAC_STORE_STARTUP_TIMEOUT_SECONDS="0"),
+                             expect_up=False)
     assert running.process.wait(timeout=60) == 1
     log = running.log()
     assert "could not connect to the PostgreSQL store" in log, log
@@ -238,6 +242,125 @@ def test_disabling_a_user_on_another_replica_ends_sessions_here(cluster):
     assert eventually(check=lambda: error(client=otto, sql="SELECT 1") != ""), \
         "the session survived a DISABLE made on another replica"
     assert "is disabled" in error(client=otto, sql="SELECT 1")
+
+
+def test_a_password_change_on_another_replica_ends_and_unlists_sessions_here(cluster):
+    """Issue #103 across replicas: once this replica sees a password changed elsewhere, the
+    user's sessions here leave its listing, and their client can still close them."""
+    here, elsewhere = cluster
+    admin_here, admin_elsewhere = here.admin(), elsewhere.admin()
+    expect_allowed(client=admin_elsewhere, sql="CREATE USER pam WITH PASSWORD 'pw-1'")
+
+    def signs_in() -> bool:
+        try:
+            here.password_token(user="pam", password="pw-1")
+            return True
+        except ChargewireError:
+            return False
+
+    assert eventually(check=signs_in, timeout=10 * TIMEOUT_SCALE), "the new user never reached this replica"
+    pam = here.user(name="pam", password="pw-1")
+
+    def listed() -> bool:
+        rows = admin_here.run(sql="SELECT session_id FROM hardcharger_sessions()").to_pylist()
+        return pam.session_id in {row["session_id"] for row in rows}
+
+    assert listed()
+    expect_allowed(client=admin_elsewhere, sql="ALTER USER pam WITH PASSWORD 'pw-2'")
+    assert eventually(check=lambda: not listed(), timeout=10 * TIMEOUT_SCALE), \
+        "the session stayed listed after a password change made on another replica"
+    closed = pam.http.delete(url=pam.url, headers=pam.headers())
+    assert closed.status_code == 204, closed.text
+
+
+@pytest.mark.test_hooks
+def test_a_session_end_from_the_store_while_a_start_fails_late_reaches_the_servers_before_they_go(
+        launcher, pg_store, tmp_path):
+    """A start that fails after the server has answered clients unwinds while the store's poller
+    still runs. A session end the poller asks for then (held by a hook until the unwinding is
+    under way) must reach the servers before they go, never after."""
+    uri = pg_store.new_database()
+    fail_start = tmp_path / "fail-start"
+    here = start_rbac_server(launcher=launcher, store_uri=uri, env={
+        "HARDCHARGER_TEST_FAIL_START_ON_FILE": str(fail_start),
+        "HARDCHARGER_TEST_SESSION_ENDER_DELAY_MS": str(int(3000 * TIMEOUT_SCALE))})
+    elsewhere = start_rbac_server(launcher=launcher, store_uri=uri)
+    admin_elsewhere = elsewhere.admin()
+    expect_allowed(client=admin_elsewhere, sql="CREATE USER rita WITH PASSWORD 'pw-1'")
+
+    def signs_in() -> bool:
+        try:
+            here.password_token(user="rita", password="pw-1")
+            return True
+        except ChargewireError:
+            return False
+
+    assert eventually(check=signs_in, timeout=10 * TIMEOUT_SCALE), "the new user never reached this replica"
+    rita = here.user(name="rita", password="pw-1")
+    expect_allowed(client=rita, sql="SELECT 1")
+    expect_allowed(client=admin_elsewhere, sql="ALTER USER rita WITH PASSWORD 'pw-2'")
+    assert eventually(check=lambda: "test hook: holding a session end" in here.log(), timeout=10 * TIMEOUT_SCALE), \
+        "this replica never ended the session after the password change"
+    fail_start.touch()
+    exit_code = here.running.process.wait(timeout=60 * TIMEOUT_SCALE)
+    log = here.log()
+    tail = "\n".join(log.splitlines()[-30:])
+    assert "the start failed after the server answered" in log, tail
+    assert exit_code == 1, f"exit code {exit_code}\n{tail}"
+    assert "after the servers stopped" not in log, tail
+    killed = [line for line in log.splitlines() if "session killed" in line and rita.session_id in line]
+    assert killed, f"the session end never reached the servers\n{tail}"
+
+
+STORE_VERSIONS = "SELECT rbac_store_schema_version, rbac_store_data_version, rbac_loaded_data_version, " \
+                 "rbac_store_type FROM hardcharger_server_info()"
+
+
+def test_server_info_shows_the_store_versions_and_a_replica_catching_up(cluster):
+    """Issue #85: the store's format and data version, and the data version this server
+    enforces, to the unrestricted administrator; a replica trails the store until it polls."""
+    here, elsewhere = cluster
+    admin_here, admin_elsewhere = here.admin(), elsewhere.admin()
+    before = admin_here.run(sql=STORE_VERSIONS).to_pylist()[0]
+    assert before["rbac_store_schema_version"] == "2.0" and before["rbac_store_type"] == "postgresql", before
+    assert before["rbac_store_data_version"] >= before["rbac_loaded_data_version"] > 0, before
+    expect_allowed(client=admin_elsewhere, sql="CREATE USER vera WITH PASSWORD 'pw-1'")
+    changed = admin_elsewhere.run(sql=STORE_VERSIONS).to_pylist()[0]
+    # The writer enforces what it wrote; this replica reads the store's new version at once.
+    assert changed["rbac_loaded_data_version"] == changed["rbac_store_data_version"], changed
+    assert changed["rbac_store_data_version"] > before["rbac_store_data_version"], (before, changed)
+    now = admin_here.run(sql=STORE_VERSIONS).to_pylist()[0]
+    assert now["rbac_store_data_version"] == changed["rbac_store_data_version"], (changed, now)
+
+    def caught_up() -> bool:
+        row = admin_here.run(sql=STORE_VERSIONS).to_pylist()[0]
+        return row["rbac_loaded_data_version"] == changed["rbac_store_data_version"]
+
+    assert eventually(check=caught_up, timeout=10 * TIMEOUT_SCALE), "this replica never loaded the change"
+    # Everyone else: NULL, not an error.
+    vera = here.user(name="vera", password="pw-1")
+    assert vera.run(sql=STORE_VERSIONS).to_pylist()[0] == {
+        "rbac_store_schema_version": None, "rbac_store_data_version": None, "rbac_loaded_data_version": None,
+        "rbac_store_type": None}
+
+
+def test_server_info_says_null_for_the_data_version_of_a_store_that_does_not_answer(launcher, pg_store):
+    from test_rbac_store_startup_retry import LateProxy, through
+    uri = pg_store.new_database()
+    parts = urllib.parse.urlsplit(uri)
+    proxy = LateProxy(target=(parts.hostname, parts.port))
+    proxy.open()
+    try:
+        server = start_rbac_server(launcher=launcher, store_uri=through(uri=uri, port=proxy.port),
+                                   env={"HARDCHARGER_RBAC_STORE_TIMEOUT_SECONDS": "2"})
+        admin = server.admin()
+        up = admin.run(sql=STORE_VERSIONS).to_pylist()[0]
+        assert up["rbac_store_data_version"] is not None, up
+        proxy.cut()
+        down = admin.run(sql=STORE_VERSIONS).to_pylist()[0]
+        assert down == up | {"rbac_store_data_version": None}, (up, down)
+    finally:
+        proxy.close()
 
 
 def test_a_revoke_on_another_replica_stops_a_statement_running_here(cluster):

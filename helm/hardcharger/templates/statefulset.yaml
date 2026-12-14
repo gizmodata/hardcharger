@@ -1,0 +1,199 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "hardcharger.fullname" . }}
+  labels:
+    {{- include "hardcharger.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "hardcharger.headless" . }}
+  replicas: {{ .Values.cluster.nodes }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "hardcharger.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hardcharger.selectorLabels" . | nindent 8 }}
+      annotations:
+        # New certificates or credentials restart the nodes.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if .Values.cluster.regenerateCertificates }}
+        certificates/regenerated: {{ .Release.Revision | quote }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: hardcharger
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: chargewire
+              containerPort: {{ .Values.server.port }}
+            - name: health
+              containerPort: {{ .Values.server.healthPort }}
+            - name: cluster
+              containerPort: {{ .Values.cluster.port }}
+            - name: exchange
+              containerPort: {{ .Values.cluster.exchangePort }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HARDCHARGER_HOST
+              value: "0.0.0.0"
+            - name: HARDCHARGER_PORT
+              value: {{ .Values.server.port | int64 | quote }}
+            - name: HARDCHARGER_HEALTH_PORT
+              value: {{ .Values.server.healthPort | int64 | quote }}
+            - name: HARDCHARGER_DATABASE
+              value: {{ .Values.server.database | quote }}
+            - name: HARDCHARGER_INIT_SQL_COMMANDS_FILE
+              value: /etc/hardcharger/init.sql
+            - name: HARDCHARGER_WEB_UI
+              value: {{ .Values.server.webUi | quote }}
+            - name: HARDCHARGER_LOG_FORMAT
+              value: {{ .Values.server.logFormat | quote }}
+            - name: HARDCHARGER_ENABLE_INSTRUMENTATION
+              value: {{ .Values.server.enableInstrumentation | quote }}
+            - name: HARDCHARGER_ADMIN_USERNAME
+              value: {{ .Values.auth.adminUsername | quote }}
+            - name: HARDCHARGER_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default (printf "%s-auth" (include "hardcharger.fullname" .)) }}
+                  key: HARDCHARGER_ADMIN_PASSWORD
+            - name: HARDCHARGER_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default (printf "%s-auth" (include "hardcharger.fullname" .)) }}
+                  key: HARDCHARGER_SECRET_KEY
+            {{- if or .Values.rbacStore.uri .Values.rbacStore.existingSecret }}
+            - name: HARDCHARGER_RBAC_STORE_URI
+              {{- if .Values.rbacStore.existingSecret }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.rbacStore.existingSecret }}
+                  key: HARDCHARGER_RBAC_STORE_URI
+              {{- else }}
+              value: {{ .Values.rbacStore.uri | quote }}
+              {{- end }}
+            - name: HARDCHARGER_RBAC_STORE_SHARED
+              value: {{ .Values.rbacStore.shared | quote }}
+            {{- end }}
+            # The cluster: this pod is the node named after it, reached under its stable name.
+            - name: HARDCHARGER_CLUSTER_ID
+              value: {{ include "hardcharger.clusterId" . | quote }}
+            - name: HARDCHARGER_CLUSTER_NODE_NAME
+              value: "$(POD_NAME)"
+            - name: HARDCHARGER_CLUSTER_PORT
+              value: {{ .Values.cluster.port | int64 | quote }}
+            - name: HARDCHARGER_CLUSTER_EXCHANGE_PORT
+              value: {{ .Values.cluster.exchangePort | int64 | quote }}
+            - name: HARDCHARGER_CLUSTER_ADVERTISE_URL
+              value: "https://$(POD_NAME).{{ include "hardcharger.headless" . }}.{{ .Release.Namespace }}.svc:{{ .Values.cluster.port }}"
+            {{- if .Values.cluster.clientUrl }}
+            - name: HARDCHARGER_CLUSTER_CLIENT_URL
+              value: {{ .Values.cluster.clientUrl | quote }}
+            {{- end }}
+            - name: HARDCHARGER_CLUSTER_CA_CERT
+              value: /etc/hardcharger/cluster/cluster-ca.pem
+            - name: HARDCHARGER_CLUSTER_CERT
+              value: "/etc/hardcharger/cluster/$(POD_NAME).pem"
+            - name: HARDCHARGER_CLUSTER_KEY
+              value: "/etc/hardcharger/cluster/$(POD_NAME).key"
+            - name: HARDCHARGER_CLUSTER_IDENTITY_SOURCE
+              value: {{ ternary "subject_cn" "san_uri" (eq .Values.cluster.certificates "generated") | quote }}
+            - name: HARDCHARGER_CLUSTER_ROLE
+              value: {{ .Values.cluster.role | quote }}
+            - name: HARDCHARGER_CLUSTER_DISTRIBUTION
+              value: {{ .Values.cluster.distribution | quote }}
+            - name: HARDCHARGER_CLUSTER_EXCHANGE_BLOOM_MAX_BYTES
+              value: {{ .Values.cluster.exchangeBloomMaxBytes | int64 | quote }}
+            - name: HARDCHARGER_CLUSTER_STAGE_MEMORY_BYTES
+              value: {{ .Values.cluster.stageMemoryBytes | int64 | quote }}
+            - name: HARDCHARGER_CLUSTER_HEARTBEAT_SECONDS
+              value: {{ .Values.cluster.heartbeatSeconds | int64 | quote }}
+            {{- if not (or .Values.rbacStore.uri .Values.rbacStore.existingSecret) }}
+            - name: HARDCHARGER_CLUSTER_PEERS
+              value: {{ include "hardcharger.peers" . | quote }}
+            {{- end }}
+            {{- range $name, $value := .Values.server.extraEnv }}
+            - name: HARDCHARGER_{{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: init-sql
+              mountPath: /etc/hardcharger/init.sql
+              subPath: init.sql
+            - name: cluster-certs
+              mountPath: /etc/hardcharger/cluster
+              readOnly: true
+            {{- if .Values.server.scratchVolume.enabled }}
+            - name: scratch
+              mountPath: /tmp
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /health
+              port: health
+            periodSeconds: 2
+            failureThreshold: 150
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: health
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: health
+            periodSeconds: 10
+            failureThreshold: 6
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: init-sql
+          configMap:
+            name: {{ include "hardcharger.fullname" . }}-init
+        - name: cluster-certs
+          secret:
+            secretName: {{ ternary (printf "%s-cluster-certs" (include "hardcharger.fullname" .)) .Values.cluster.certificatesSecret (eq .Values.cluster.certificates "generated") }}
+            defaultMode: 0440  # root-owned; the pod's fsGroup reads them
+        {{- if .Values.server.scratchVolume.enabled }}
+        - name: scratch
+          {{- with .Values.server.scratchVolume.sizeLimit }}
+          emptyDir:
+            sizeLimit: {{ . | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

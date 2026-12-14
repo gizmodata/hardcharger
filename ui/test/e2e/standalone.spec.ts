@@ -4,7 +4,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import type { Page } from "@playwright/test";
 
-import { cleanEnvironment, freePort } from "./harness.ts";
+import { cleanEnvironment, freePort, startOwnServer } from "./harness.ts";
 import { activeTab, editorFocused, expect, gridRows, runDone, setSql, test } from "./fixtures.ts";
 
 let ui: ChildProcess | undefined;
@@ -186,4 +186,41 @@ test("an existing tab switches connections while preserving SQL and protecting a
     "Analytics",
   );
   await expect(activeTab(page).locator(".monaco-editor")).toContainText("ORDER BY id;");
+});
+
+test("Cluster monitors a remote node while there is no local server", async ({ page }) => {
+  const port = await freePort();
+  const node = await startOwnServer(
+    [
+      "--enable-instrumentation",
+      "--cluster-id",
+      "5f4a3a1e-7f0e-4c9f-9a7e-2f0c7a5a1d11",
+      "--cluster-node-name",
+      "remote-desktop-node",
+      "--cluster-port",
+      String(port),
+      "--cluster-advertise-url",
+      `http://127.0.0.1:${port}`,
+      "--cluster-insecure-peers",
+    ],
+    { HARDCHARGER_SECRET_KEY: "synthetic-standalone-cluster-test-key" },
+  );
+  try {
+    await open(page);
+    await page.getByRole("button", { name: "Cluster", exact: true }).click();
+    await page.getByRole("button", { name: "Connect to a cluster", exact: true }).click();
+    const dialog = page.getByTestId("add-server-dialog");
+    await dialog.getByLabel("Display name", { exact: true }).fill("My remote cluster");
+    await dialog.getByLabel("Host", { exact: true }).fill(node.url);
+    await dialog.getByLabel("Username", { exact: true }).fill(node.admin.username);
+    await dialog.getByLabel("Password", { exact: true }).fill(node.admin.password);
+    await dialog.getByTestId("add-server-connect").click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText("Connected node:")).toContainText("remote-desktop-node");
+    await expect(page.getByTestId("cluster-nodes-table").locator("tbody tr")).toHaveCount(1);
+    await page.screenshot({ path: "../desktop/artifacts/cluster-remote.png", fullPage: true });
+  } finally {
+    await page.goto("about:blank");
+    await node.stop();
+  }
 });

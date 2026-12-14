@@ -18,7 +18,7 @@ inputs:
     default: ""
   build:
     description: the command that builds it (it gets the dependency's name as its last argument)
-    required: true
+    default: server/scripts/build-deps.sh
   lookup-only:
     description: only check that the entry exists (download nothing); build and save it when it doesn't
     default: "false"
@@ -37,6 +37,11 @@ runs:
         DEPCACHE_EXTRA: ${{ inputs.extra-recipes }}
       run: |
         read -r -a extra <<< "$DEPCACHE_EXTRA"
+        if [[ "$DEPCACHE_DEP" == duckdb && "$DEPCACHE_PLATFORM" == linux-arm64-tsan ]]; then
+          # Keep this key distinct from older local builds and SDKs cached without inspection.
+          DEPCACHE_TOOLCHAIN+=" release-sdk"
+          extra+=(server/scripts/check-tsan-engine-sdk.sh)
+        fi
         key=$(server/scripts/ci-deps-key.sh "$DEPCACHE_DEP" "$DEPCACHE_PLATFORM" "$DEPCACHE_TOOLCHAIN" "${extra[@]}")
         echo "$key"
         echo "key=$key" >> "$GITHUB_OUTPUT"
@@ -61,6 +66,12 @@ runs:
       env:
         SDK_PLATFORM: ${{ inputs.platform }}
       run: python3 server/scripts/install-engine-sdk.py "$SDK_PLATFORM" server/.deps
+    - name: Inspect the released ThreadSanitizer SDK
+      if: >-
+        inputs.dependency == 'duckdb' && inputs.platform == 'linux-arm64-tsan' &&
+        (steps.restore.outputs.cache-hit != 'true' || inputs.lookup-only != 'true')
+      shell: bash
+      run: server/scripts/check-tsan-engine-sdk.sh server/.deps/duckdb-install
     # Tags can restore their own caches on a retry. Save before the tests so a failed
     # gate does not throw away a dependency build; main still supplies other refs.
     - if: steps.restore.outputs.cache-hit != 'true'

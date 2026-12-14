@@ -1,4 +1,5 @@
 #include "tokens.hpp"
+#include "cluster_admission.hpp"
 
 #include <jwt-cpp/jwt.h>
 #include <jwt-cpp/traits/boost-json/traits.h>
@@ -79,10 +80,27 @@ chargewire::TokenService::Issued JwtTokenService::Issue(const chargewire::Princi
                    .set_payload_claim("instance_id", jwt::basic_claim<Traits>(instance_id_));
   // Claims access control reads: the password fingerprint
   // a store user signed in with, a scoped token's record, the identity provider's groups.
-  for (const char* claim : {"catalog_access", "credential", "scope_id", "idp"}) {
+  // cluster_node: a cluster node's own token (cluster.hpp), so a node is known as one wherever
+  // its token goes (a forwarded KILL SESSION must not be forwarded again).
+  // hardcharger_exchange_stage: a coordinator's signed stage claim (exchange_stage.hpp), checked again (its own
+  // HMAC under the cluster key) where the session opens; hardcharger_write_claim: a distributed
+  // write's signed claim on one file (engine.cc), likewise.
+  // hardcharger_coordinator: the node (and process) whose work a session on another node does (sessions.hpp
+  // kCoordinatorClaim): that session ends when the node is gone. hardcharger_active_role: the role a session
+  // that said SET ROLE acts with (sessions.hpp kActiveRoleClaim): its work on the nodes acts with it alone.
+  // hardcharger_origin_session: the client's session whose statement a node's session works for
+  // (sessions.hpp kOriginSessionClaim). hardcharger_cluster_replay: a node's replay of a cluster object as
+  // the user who made it (sessions.hpp kClusterReplayClaim).
+  for (const char* claim : {"catalog_access", "credential", "scope_id", "idp", "cluster_node",
+                            "hardcharger_exchange_stage", "hardcharger_write_claim", "hardcharger_coordinator",
+                            "hardcharger_admission", "hardcharger_active_role", "hardcharger_origin_session", "hardcharger_cluster_replay"}) {
     if (const auto* value = principal.claims.if_contains(claim)) {
       token.set_payload_claim(claim, jwt::basic_claim<Traits>(*value));
     }
+  }
+  // A token for the nodes' own work names the cluster it is for (Verify requires it).
+  if (!cluster_id_.empty() && ForClusterWork(principal)) {
+    token.set_payload_claim("cluster_id", jwt::basic_claim<Traits>(cluster_id_));
   }
   // Bound to a client certificate (RFC 8705 §3): the SDK checks every request's
   // connection presents it.
@@ -123,7 +141,17 @@ std::string JwtTokenService::IssueScoped(const std::string& user_name, const std
   return token.sign(jwt::algorithm::hs256{secret_key_});
 }
 
-chargewire::Principal JwtTokenService::Validate(std::string_view token) {
+chargewire::Principal JwtTokenService::Validate(std::string_view token) { return Verify(token, false); }
+
+std::optional<chargewire::Principal> JwtTokenService::ValidateToEndSession(std::string_view token) {
+  try {
+    return Verify(token, true);
+  } catch (const Error&) {
+    return std::nullopt;
+  }
+}
+
+chargewire::Principal JwtTokenService::Verify(std::string_view token, bool ending_session) {
   auto invalid = [](std::string_view why) {
     return Error(ErrorCode::kInvalidToken, std::string(why));
   };
@@ -173,9 +201,25 @@ chargewire::Principal JwtTokenService::Validate(std::string_view token) {
   if (decoded.has_payload_claim("auth_method")) {
     principal.auth_method = decoded.get_payload_claim("auth_method").as_string();
   }
-  for (const char* claim : {"catalog_access", "credential", "scope_id", "idp"}) {
+  for (const char* claim : {"catalog_access", "credential", "scope_id", "idp", "cluster_node",
+                            "hardcharger_exchange_stage", "hardcharger_write_claim", "hardcharger_coordinator",
+                            "hardcharger_admission", "hardcharger_active_role", "hardcharger_origin_session", "hardcharger_cluster_replay"}) {
     if (decoded.has_payload_claim(claim)) {
       principal.claims[claim] = decoded.get_payload_claim(claim).to_json();
+    }
+  }
+  // A token for the nodes' own work is valid only on a node of the cluster it names: one without a
+  // cluster id, or another cluster's, is refused (fails closed), as is any on a server in no cluster.
+  if (ForClusterWork(principal)) {
+    std::string for_cluster;
+    if (decoded.has_payload_claim("cluster_id")) {
+      try {
+        for_cluster = decoded.get_payload_claim("cluster_id").as_string();
+      } catch (const std::exception&) {
+      }
+    }
+    if (cluster_id_.empty() || for_cluster != cluster_id_) {
+      throw invalid("this token is not for this cluster");
     }
   }
   if (decoded.has_payload_claim("cnf")) {
@@ -204,7 +248,7 @@ chargewire::Principal JwtTokenService::Validate(std::string_view token) {
                                            decoded.get_expires_at().time_since_epoch())
                                            .count();
     }
-    standing = access_->CheckToken(IdentityOf(principal));
+    standing = access_->CheckToken(IdentityOf(principal), ending_session);
   }
   // Handles belong to the name and this (Chargewire §9.2): computed from the claims and the
   // store, never carried in a token.
@@ -230,6 +274,36 @@ void JwtTokenService::Accepted(std::string_view token, const chargewire::Princip
   }
   LogAt(log_level_, first_use ? LogLevel::kInfo : LogLevel::kDebug, "Bearer Token was validated successfully",
         {{"user", principal.name}, {"role", principal.role}, {"first_use", first_use ? "true" : "false"}});
+}
+
+bool JwtTokenService::ForClusterWork(const chargewire::Principal& principal) {
+  for (const char* claim : {"cluster_node", "hardcharger_coordinator", "hardcharger_exchange_stage", "hardcharger_write_claim",
+                            "hardcharger_admission", "hardcharger_active_role", "hardcharger_origin_session", "hardcharger_cluster_replay"}) {
+    if (principal.claims.contains(claim)) return true;
+  }
+  return false;
+}
+
+bool PortTokens::AcceptOnListener(chargewire::Principal& principal) const {
+  const bool cluster_work = JwtTokenService::ForClusterWork(principal);
+  if (listener_ == Listener::kClient) return !cluster_work;
+  // A user can sign into this listener directly. A coordinator running here
+  // occupies an engine thread while it acquires the statement's reservations.
+  // This local marker is never serialized into a token (Issue's allowlist).
+  principal.claims[kDirectClusterSession] = true;
+  return true;
+}
+
+chargewire::Principal PortTokens::Validate(std::string_view token) {
+  chargewire::Principal principal = inner_->Validate(token);
+  if (!AcceptOnListener(principal)) throw Error(ErrorCode::kInvalidToken, "this token is taken on the cluster port only");
+  return principal;
+}
+
+std::optional<chargewire::Principal> PortTokens::ValidateToEndSession(std::string_view token) {
+  auto principal = inner_->ValidateToEndSession(token);
+  if (principal && !AcceptOnListener(*principal)) return std::nullopt;
+  return principal;
 }
 
 }  // namespace hardcharger

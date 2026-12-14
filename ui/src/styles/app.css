@@ -340,6 +340,31 @@ select {
   color: var(--accent);
   font-weight: 600;
 }
+/* A cluster member's header pill (ClusterPill): a link to the Cluster page. The dot repeats
+   what the words say (the count, "of M"), never the only signal. */
+.chip-cluster {
+  color: var(--text);
+  text-decoration: none;
+}
+.chip-cluster:hover {
+  background: var(--hover);
+}
+.chip-cluster-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+.chip-cluster-ok .chip-cluster-dot {
+  background: #1f9d55;
+}
+.chip-cluster-degraded {
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+.chip-cluster-degraded .chip-cluster-dot {
+  background: var(--warn);
+}
 /* A session acting as System Admin (SET ROLE SYSTEM ADMIN): the header and the tab say so. */
 .chip-system-admin {
   border-color: var(--danger);
@@ -969,6 +994,43 @@ select {
   margin-top: 8px;
   font-size: 18px;
 }
+.cluster-nodes {
+  margin: 18px 0 6px;
+}
+.cluster-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.cluster-nodes h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.cluster-nodes .page-head {
+  margin-bottom: 8px;
+}
+.cluster-this-node {
+  color: var(--muted);
+  font-size: 12px;
+}
+.cluster-state-alive {
+  color: var(--ok, #2e7d32);
+}
+.cluster-state-down {
+  color: var(--danger, #c62828);
+  font-weight: 600;
+}
+.monitor-distribution {
+  white-space: nowrap;
+}
 .monitor-controls {
   display: flex;
   align-items: center;
@@ -1288,6 +1350,19 @@ th[aria-sort] .monitor-sort {
 .nav-item:disabled {
   opacity: 0.5;
   cursor: default;
+}
+/* A cluster member's header carries a Cluster tab and the pill: keep each label on one line,
+   a little tighter on narrower screens (a server on its own keeps the header it had). */
+.app-header-cluster .nav-label {
+  white-space: nowrap;
+}
+@media (min-width: 761px) and (max-width: 1500px) {
+  .app-header-cluster .nav-item {
+    padding: 0 7px;
+  }
+  .app-header-cluster .header-right {
+    gap: 6px;
+  }
 }
 @media (min-width: 761px) and (max-width: 1250px) {
   .header-title {
@@ -2041,6 +2116,50 @@ th[aria-sort] .monitor-sort {
   line-height: 1.45;
 }
 
+.internal-sql {
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+}
+.internal-sql summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.internal-sql-entry {
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+}
+.execution-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.monitor-detail > .page-head > .execution-indicator {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text);
+  font-weight: 600;
+}
+.cluster-visibility {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+/* The local cluster's controls on the Cluster page (--local-cluster). */
+.local-cluster {
+  margin: 16px 0;
+}
+.local-cluster .monitor-controls {
+  margin-top: 10px;
+}
+
 .sql-text-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2083,6 +2202,19 @@ th[aria-sort] .monitor-sort {
   --vscode-scrollbarSlider-activeBackground: var(--muted);
 }
 
+.internal-sql-parameters {
+  margin: 8px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.internal-sql-parameters > summary {
+  cursor: pointer;
+}
+.internal-sql-parameter {
+  margin-top: 12px;
+}
+
 .profile-controls {
   display: flex;
   align-items: center;
@@ -2115,7 +2247,8 @@ th[aria-sort] .monitor-sort {
   overflow: hidden;
   pointer-events: none;
 }
-.profile-time-track > span {
+.profile-time-track > span,
+.worker-overlay .worker-track i {
   display: block;
   height: 100%;
   background: linear-gradient(
@@ -2222,4 +2355,265 @@ th[aria-sort] .monitor-sort {
 }
 .server-readonly .server-hint {
   margin-left: 23px;
+}
+
+.worker-comparison fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.9rem;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.worker-comparison legend {
+  font-weight: 600;
+  margin-bottom: 0.35rem;
+}
+.worker-comparison [data-color="0"] {
+  --worker-color: #377ad6;
+}
+.worker-comparison [data-color="1"] {
+  --worker-color: #158779;
+}
+.worker-comparison [data-color="2"] {
+  --worker-color: #9662bb;
+}
+.worker-comparison [data-color="3"] {
+  --worker-color: #bd7523;
+}
+.worker-comparison [data-color="4"] {
+  --worker-color: #d25a78;
+}
+.worker-comparison [data-color="5"] {
+  --worker-color: #748e38;
+}
+.worker-swatch {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.35rem;
+  border-radius: 1px;
+  background: var(--worker-color);
+}
+.worker-root {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.7rem;
+}
+.worker-coordinator {
+  margin: 0.35rem 0 0.6rem;
+}
+.worker-coordinator > summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.worker-stage {
+  margin-inline-start: 0.25rem;
+  padding-inline-start: 0.7rem;
+  border-inline-start: 2px solid var(--border);
+}
+.worker-stage > .worker-step {
+  background: var(--accent-soft);
+}
+.worker-stage + .worker-stage {
+  margin-top: 0.5rem;
+}
+.worker-step {
+  border-bottom: 1px solid var(--border);
+}
+.worker-step > summary {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(7rem, 22%);
+  gap: 0.75rem;
+  align-items: center;
+  padding: 0.4rem;
+  cursor: pointer;
+  list-style: none;
+}
+.worker-step > summary::-webkit-details-marker {
+  display: none;
+}
+.worker-step-name {
+  display: flex;
+  gap: 0.35rem;
+  align-items: baseline;
+  overflow-wrap: anywhere;
+  font-size: 0.82rem;
+}
+.worker-step-name::before {
+  content: "▸";
+  color: var(--muted);
+}
+.worker-step[open] > summary .worker-step-name::before {
+  content: "▾";
+}
+.worker-step-name small {
+  display: block;
+  color: var(--muted);
+}
+.worker-bars {
+  display: grid;
+  gap: 2px;
+}
+.worker-track {
+  height: 4px;
+  border-radius: 1px;
+}
+.worker-track i {
+  display: block;
+  height: 100%;
+  background: var(--worker-color);
+  border-radius: inherit;
+}
+/* A small vertical offset exposes the worker colors even when endpoints coincide. */
+.worker-overlay {
+  height: 18px;
+  align-items: center;
+  overflow: hidden;
+}
+.worker-overlay .worker-track {
+  grid-area: 1 / 1;
+  height: 11px;
+  background: transparent;
+  pointer-events: none;
+}
+.worker-overlay .worker-track i {
+  --profile-time-color: var(--worker-color);
+  pointer-events: auto;
+}
+.worker-overlay .worker-track i[data-empty="true"] {
+  visibility: hidden;
+}
+.worker-range,
+.worker-values {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8rem;
+}
+.worker-range {
+  text-align: end;
+}
+.worker-comparison dl.worker-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.3rem;
+  padding: 0.5rem 1rem;
+  margin: 0;
+}
+.worker-values div {
+  display: grid;
+  gap: 2px;
+}
+.worker-values dt {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+.worker-values dd {
+  margin: 0;
+}
+@media (max-width: 650px) {
+  .worker-step > summary {
+    grid-template-columns: minmax(0, 1fr) minmax(4.5rem, 30%);
+    gap: 0.25rem;
+  }
+  .worker-range {
+    grid-column: 2;
+  }
+  .worker-step-name {
+    grid-row: span 2;
+  }
+}
+
+.query-timeline {
+  margin-block: 1rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+}
+.query-timeline h4 {
+  margin: 0 0 0.4rem;
+}
+.query-timeline strong {
+  display: block;
+  margin-top: 0.65rem;
+}
+.timeline-row {
+  display: grid;
+  grid-template-columns: minmax(125px, 1fr) minmax(200px, 2fr) 80px;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 475px;
+  padding: 0.22rem 0;
+}
+.timeline-row > :last-child {
+  text-align: right;
+}
+.timeline-axis {
+  border-bottom: 1px solid var(--border);
+  font-size: 0.8rem;
+}
+.timeline-axis > div {
+  display: flex;
+  justify-content: space-between;
+}
+.timeline-label {
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+}
+.timeline-track {
+  position: relative;
+  height: 16px;
+  border-inline: 1px solid var(--border);
+  background: repeating-linear-gradient(
+    to right,
+    transparent 0,
+    transparent calc(25% - 1px),
+    var(--border-soft) calc(25% - 1px),
+    var(--border-soft) 25%
+  );
+}
+.timeline-bar {
+  position: absolute;
+  height: 14px;
+  top: 1px;
+  min-width: 2px;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  padding: 0;
+  background: color-mix(in srgb, currentColor 38%, transparent);
+}
+button.timeline-bar {
+  cursor: pointer;
+}
+.timeline-bar.coordinator {
+  color: #3b79cc;
+}
+.timeline-bar.worker {
+  color: #258776;
+}
+.timeline-bar.producer {
+  color: #9a64bb;
+}
+.timeline-bar.operator {
+  color: #bf842e;
+}
+.timeline-bar.stage {
+  color: #5a6b8c;
+}
+.timeline-bar.stage.filter {
+  color: #b0516a;
+}
+.timeline-stages .timeline-label {
+  cursor: default;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.timeline-operator {
+  font-size: 0.85em;
 }

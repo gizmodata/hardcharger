@@ -31,14 +31,22 @@ final class ScreenshotTests: XCTestCase {
 
     private func open(_ tab: String) {
         let inBar = app.tabBars.buttons[tab]
-        if inBar.exists { inBar.tap() } else { app.buttons[tab].firstMatch.tap() }
+        if inBar.exists { inBar.tap(); return }
+        let button = app.buttons[tab].firstMatch
+        if button.exists { button.tap(); return }
+        // iPadOS can collapse the sidebar's extra tabs into the More menu.
+        app.buttons["More"].firstMatch.tap()
+        // With one visible extra tab, More opens its screen directly.
+        if app.navigationBars[tab].waitForExistence(timeout: 2) { return }
+        let item = app.descendants(matching: .any)["tab.\(tab.lowercased())"].firstMatch
+        if item.exists { item.tap() } else { app.buttons[tab].firstMatch.tap() }
     }
 
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
 
     func testScreens() throws {
         // The splash, as it shows while the server starts.
-        app.launchArguments = ["-HCResetState", "YES", "-HCSplashOnly", "YES"]
+        app.launchArguments = ["-HCResetState", "YES", "-HCPort", "0", "-HCSplashOnly", "YES"]
         app.launch()
         XCTAssertTrue(app.descendants(matching: .any)["splash"].firstMatch.waitForExistence(timeout: 10))
         Thread.sleep(forTimeInterval: 2.5)
@@ -46,7 +54,7 @@ final class ScreenshotTests: XCTestCase {
         app.terminate()
 
         // Sample data through the console, then the console itself.
-        app.launchArguments = ["-HCSplashMinimum", "0.3", "-HCInitialTab", "console"]
+        app.launchArguments = ["-HCPort", "0", "-HCSplashMinimum", "0.3", "-HCInitialTab", "console"]
         app.launch()
         waitForApp()
         let input = app.textViews["sqlconsole.input"]

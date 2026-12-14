@@ -10,11 +10,13 @@ The tag's Linux arm64 server must also pass the performance budgets against earl
 releases and upstream DuckDB. The GitHub Release includes the checksummed performance baseline
 archive. See [the benchmark workloads and thresholds](benchmarks.md#comparing).
 
-The ThreadSanitizer job uses an unshipped DuckDB fixture with its optional extensions
-compiled with TSan and linked in (`server/scripts/build-tsan-duckdb.sh`). Public extension
+The ThreadSanitizer shards use the pinned `linux-arm64-tsan` engine release SDK with its optional
+extensions compiled with TSan and linked in. The dependency cache verifies the SDK provenance,
+TPC-DS instrumentation, OpenSSL linkage and allocator configuration. The server links the same
+instrumented OpenSSL archives shipped in the SDK. Public extension
 modules are not instrumented, so their atomic synchronization is invisible to TSan. Native
 release builds and ASan retain runtime loading, including signed-module repository replacement
-tests; only those two runtime replacement tests are omitted from the TSan fixture. All
+tests; only those two runtime replacement tests are omitted from the TSan job. All
 extension workloads still run there, and any unsuppressed sanitizer report fails the job.
 
 ## Versions

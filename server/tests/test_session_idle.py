@@ -5,6 +5,8 @@ session_idle_timeout through a live server. A status request waiting on a statem
 counts as activity until the response ends. An evicted session returns 404 session_not_found.
 """
 
+import signal
+import sys
 import time
 
 import pytest
@@ -59,3 +61,25 @@ def test_in_flight_sql_not_idle(server):
     doc = session.execute(sql="SELECT sleep_ms(9000)")
     assert doc["state"] == "succeeded", doc
     assert alive(session=session), "a session running SQL past its idle timeout must not be ended"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="suspends the server with SIGSTOP")
+def test_time_the_server_was_suspended_is_not_idleness(launcher):
+    """A server suspended for longer than the idle timeout (its host asleep, as a laptop's lid
+    closed; the process stopped; a paused virtual machine) is not reaped of every session when it
+    resumes: its clients were not idle meanwhile. A cluster test's sessions all ended "idle" at
+    once that way, when the laptop slept 16 minutes during a run (timeout 15 minutes), and the
+    next statement found no session. The sessions still end once idle for the timeout after."""
+    server = launcher.start(env={"HARDCHARGER_SESSION_IDLE_TIMEOUT": "8"})
+    session = server.admin()
+    assert session.scalar(sql="SELECT 1") == 1
+    server.process.send_signal(signal.SIGSTOP)
+    try:
+        time.sleep(20)
+    finally:
+        server.process.send_signal(signal.SIGCONT)
+    time.sleep(1)  # the sweep that was due while it was stopped runs first
+    assert session.scalar(sql="SELECT 1") == 1
+    time.sleep(8 + SWEEP + 1)
+    problem(response=session.http.get(url=session.url, headers=session.headers()), status=404, code="session_not_found")
+

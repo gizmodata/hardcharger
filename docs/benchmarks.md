@@ -1,5 +1,9 @@
 # Benchmarks
 
+Distributed query at scale factor 1000 (queries derived from TPC-H, eight AWS nodes against
+one node and against DuckDB on one larger machine) is in the
+[distributed query guide](distributed.md#performance).
+
 The workloads here are derived from TPC-H: the 22 queries' text (`tpch_queries()`) and the
 data (`dbgen`, scale factor 1 or 10; `lineitem` alone for the transfer and load runs) come from
 DuckDB's `tpch` extension. They deviate from the TPC-H specification throughout: no refresh
@@ -1101,8 +1105,8 @@ Host classes are `aws-<instance type>`, `gha-<runner label>` or `<os>-<arch>-loc
   runs alternate which goes first. The upstream interval resamples matched pairs of starts to
   account for variation in runner speed over the course of the job. The upstream overhead budget applies to the total time to execute and
   fetch the 22 warm TPC-H queries and to the median latency of each many-pipelines statement. These
-  timings exclude answer validation. For 2.14 releases (2.14.0, its patch releases and their release
-  candidates), the budget is 25% per workload. The default for other releases is 5%. The lower bound of the 95% interval
+  timings exclude answer validation. The per-workload budgets for 2.14 and 2.15 are 25% and 10%, respectively,
+  including patch releases and release candidates. The default for other releases is 5%. The lower bound of the 95% interval
   must exceed the applicable budget to block.
   A wrong answer, statement error, missing required comparison or confirmed regression blocks release
   publication. Weekly and manual comparisons report changes against prior Hardcharger releases.

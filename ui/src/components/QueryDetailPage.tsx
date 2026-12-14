@@ -9,12 +9,14 @@ import { Wordmark } from "./Brand";
 import { StatementDetails } from "./StatementDetails";
 import { useServers } from "../lib/servers";
 import { requestWindowClose } from "../lib/pageExit";
+import { useClusterConnection } from "../lib/useClusterConnection";
 
 /** An independent observer: its execution remains selected when the monitor's
  * filters change, its history window moves on, or the original workspace closes. */
 export default function QueryDetailPage({ theme }: { theme: Theme }) {
   const session = useSession();
   const server = new URLSearchParams(window.location.search).get("server") ?? "";
+  const cluster = useClusterConnection(server);
   const snapshot = useServers(session.servers);
   const remote = snapshot.servers.find((entry) => entry.saved.id === server);
   const { connection, error: connectionError, allowed } = useAdminConnection("sql-monitor", server);
@@ -119,7 +121,14 @@ export default function QueryDetailPage({ theme }: { theme: Theme }) {
                   : "Waiting for instrumentation; the history may have been removed or belong to another instance."}
               </p>
             )}
-            {query && <StatementDetails query={query} now={updated ?? query.execution_start_time} server={server} />}
+            {query && (
+              <StatementDetails
+                query={query}
+                now={updated ?? query.execution_start_time}
+                server={server}
+                cluster={!!cluster}
+              />
+            )}
           </>
         )}
       </main>

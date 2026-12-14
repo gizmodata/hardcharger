@@ -189,6 +189,10 @@ struct Describe {
     return fields;
   }
   Fields operator()(const ShowTenantsCommand&) const { return {}; }
+  Fields operator()(const NameHoldersCommand& c) const {
+    if (!c.release) return {};
+    return {{"object", c.target.ToString()}};
+  }
   Fields operator()(const SetRoleCommand& c) const {
     Fields fields;
     if (c.system_admin) {

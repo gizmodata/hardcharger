@@ -64,6 +64,6 @@ arrow::Result<duckdb::unique_ptr<duckdb::ParsedExpression>> PreparePolicyExpress
 void ApplyPolicies(duckdb::ClientContext& context, const std::shared_ptr<const Snapshot>& snapshot,
                    const Principal& principal, duckdb::unique_ptr<duckdb::LogicalOperator>& plan,
                    const TriggerBodies& trigger_bodies, bool body = false,
-                   std::set<std::string>* exemptions_used = nullptr);
+                   std::set<std::string>* exemptions_used = nullptr, bool* applied = nullptr);
 
 }  // namespace hardcharger::authz
