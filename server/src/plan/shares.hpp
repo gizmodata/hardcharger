@@ -29,9 +29,9 @@ struct ScanFile {
 // with a `filename` column.
 std::optional<std::vector<ScanFile>> BoundFiles(duckdb::LogicalGet& get);
 
-// Whole files over `tasks`: the biggest first, each to the task with the least so far (by
-// bytes when sizes are known, else by count). The first task also takes every row of a
-// file that is not listed (a DuckLake's inlined rows have no data file), so no row is lost.
+// Whole files over `tasks`: greedy by bytes (or file count), or for a large list with
+// comparable balance, by binary path ranges. Every possible path belongs to one
+// task, including unlisted paths. The first task also takes rows with NULL filenames.
 // A file listed more than once is one task's, with all its copies. Nothing with fewer than
 // two different files. `balance`: how even the shares are (untouched when there are none).
 struct FileBalance {

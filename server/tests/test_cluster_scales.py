@@ -3,6 +3,7 @@ type, outer joins across the nodes and row-range splits of big Parquet files."""
 
 import json
 import re
+import shutil
 import time
 import uuid
 
@@ -249,6 +250,38 @@ def test_one_big_file_is_split_by_row_groups(three, tmp_path):
     client.execute(sql=BY_ROWS)
     assert "shared out by row numbers" in explain(client=client, sql=numbered)["placement"]
     assert same_as_one_node(client=client, sql=numbered, settings=BY_ROWS).get("distribution")
+
+
+def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path):
+    nodes, client = three
+    source = tmp_path / "source.parquet"
+    write_parquet(path=source, rows=100)
+    files = tmp_path / "many"
+    files.mkdir()
+    for i in range(1056):
+        prefix = "Z" if i % 2 else "a"
+        shutil.copyfile(src=source, dst=files / f"{prefix}'{i:04d}.parquet")
+    sql = f"SELECT g, sum(i) AS s, count(*) AS n FROM read_parquet('{files}/*.parquet') GROUP BY g ORDER BY g"
+    sessions = [node.running.admin() for node in nodes]
+    try:
+        for session in sessions:
+            session.execute(sql="SET GLOBAL default_collation='nocase'; SET hardcharger.distribution='off'")
+        client.execute(sql=BY_ROWS)
+        plan = explain(client=client, sql=sql)
+        fragment = plan["fragment_sql"]
+        assert plan["would_distribute"] == "true"
+        assert "collate" in fragment.lower() and "filename in (" not in fragment.lower()
+        assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+        for session in sessions:
+            profile = session.rows(sql="EXPLAIN ANALYZE " + fragment)
+            text = "\n".join(str(v) for row in profile for v in row.values())
+            read = re.findall(pattern=r"Total Files Read:\s*(\d+)", string=text)
+            # A reader can open the first file for its schema as well as its 352 assigned files.
+            assert len(read) == 1 and 352 <= int(read[0]) <= 353, read
+    finally:
+        for session in sessions:
+            session.close()
+            session.client.close()
 
 
 def test_equal_row_cuts_are_reported_for_each_scan(three, tmp_path):

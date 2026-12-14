@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <numeric>
 
 namespace hardcharger::plan {
 
@@ -72,6 +73,52 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
     const auto least = std::min_element(weight.begin(), weight.end()) - weight.begin();
     shares[least].push_back(file);
     weight[least] += sized ? std::max<int64_t>(file->bytes, 1) : 1;
+  }
+  // DuckDB evaluates a filename filter against each candidate file before opening
+  // it. A long IN list makes even an idle reader copy and evaluate that whole
+  // expression per file. Try one contiguous path range per node for large lists,
+  // retaining the greedy split if the ranges would unbalance the bytes.
+  const size_t count = static_cast<size_t>(tasks);
+  if (order.size() > 1024 && order.size() > 2 * count) {
+    std::sort(order.begin(), order.end(), [](const ScanFile* a, const ScanFile* b) { return a->path < b->path; });
+    const int64_t total = std::accumulate(weight.begin(), weight.end(), int64_t{0});
+    std::vector<int64_t> prefix{0};
+    prefix.reserve(order.size() + 1);
+    for (const auto* file : order) prefix.push_back(prefix.back() + (sized ? std::max<int64_t>(file->bytes, 1) : 1));
+    std::vector<size_t> cuts{0};
+    for (size_t i = 1; i < count; ++i) {
+      // Nearest cumulative weight, leaving at least one distinct path for every node.
+      const double target = static_cast<double>(total) * i / count;
+      const size_t first = cuts.back() + 1;
+      const size_t last = order.size() - (count - i);
+      size_t cut = std::lower_bound(prefix.begin() + first, prefix.begin() + last, target) - prefix.begin();
+      if (cut > first && target - prefix[cut - 1] <= prefix[cut] - target) --cut;
+      cuts.push_back(cut);
+    }
+    cuts.push_back(order.size());
+    int64_t most = 0;
+    for (size_t i = 0; i < count; ++i) most = std::max(most, prefix[cuts[i + 1]] - prefix[cuts[i]]);
+    if (most <= 1.10 * *std::max_element(weight.begin(), weight.end())) {
+      // Match std::string's byte ordering even under a non-binary default
+      // collation. Open ends cover unlisted paths; task zero takes NULLs too.
+      const std::string path = "filename COLLATE \"binary\"";
+      auto bound = [&](size_t i) { return "'" + dd::StringUtil::Replace(order[cuts[i]]->path, "'", "''") + "'"; };
+      ScanSplit split;
+      for (size_t i = 0; i < count; ++i) {
+        split.share.counts.push_back(cuts[i + 1] - cuts[i]);
+        if (i == 0) split.predicates.push_back("(filename IS NULL OR " + path + " < " + bound(1) + ")");
+        else {
+          std::string predicate = path + " >= " + bound(i);
+          if (i + 1 < count) predicate += " AND " + path + " < " + bound(i + 1);
+          split.predicates.push_back(std::move(predicate));
+        }
+      }
+      if (balance) {
+        balance->heaviest = static_cast<double>(most) / static_cast<double>(total);
+        balance->idle = 0;
+      }
+      return split;
+    }
   }
   if (balance) {
     int64_t all = 0;

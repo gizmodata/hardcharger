@@ -110,6 +110,40 @@ TEST_F(FileSharing, AFileListedMoreThanOnceIsReadAsOftenByOneTask) {
   EXPECT_FALSE(FileShares({{a, 10}, {a, 10}, {a, 10}}, 3).has_value());
 }
 
+TEST_F(FileSharing, CompactRangesCoverEveryFilenameOnceWithBinaryOrdering) {
+  std::vector<ScanFile> files;
+  for (int i = 0; i < 1200; ++i) {
+    files.push_back({std::string(i % 2 ? "Z'" : "a'") + std::to_string(10000 + i), 10});
+  }
+  const auto split = FileShares(files, 3);
+  ASSERT_TRUE(split);
+  ASSERT_EQ(split->share.counts, (std::vector<size_t>{400, 400, 400}));
+  Must(connection_, "SET default_collation='nocase'");
+  std::string matches;
+  for (const auto& predicate : split->predicates) {
+    ASSERT_NE(predicate.find("COLLATE \"binary\""), std::string::npos);
+    ASSERT_LT(predicate.size(), 140u);
+    matches += (matches.empty() ? "" : " + ") + std::string("CASE WHEN ") + predicate + " THEN 1 ELSE 0 END";
+  }
+  // Both exact cut points, unlisted paths, repeated names and NULL.
+  const auto rows = Query(connection_, "SELECT * FROM (VALUES (NULL), (''), ('A'), ('Z''10801'), ('Z''10801'), "
+                                       "('a''10400'), ('zz')) t(filename) WHERE " + matches + " <> 1");
+  ASSERT_TRUE(rows.error.empty()) << rows.error;
+  EXPECT_TRUE(rows.rows.empty());
+  std::reverse(files.begin(), files.end());
+  EXPECT_EQ(FileShares(files, 3)->predicates, split->predicates);
+}
+
+TEST(FileRanges, KeepGreedyAssignmentsIfPathRangesWouldBeSkewed) {
+  std::vector<ScanFile> files;
+  for (int i = 0; i < 1200; ++i) files.push_back({std::to_string(10000 + i), i == 599 || i == 600 ? 750 : 1});
+  FileBalance balance;
+  const auto split = FileShares(files, 3, &balance);
+  ASSERT_TRUE(split);
+  EXPECT_NE(split->predicates[1].find("filename IN ("), std::string::npos);
+  EXPECT_LT(balance.heaviest, 0.34);
+}
+
 TEST_F(FileSharing, AFileReadersPathsStayLiterals) {
   // Where a task's statement runs, the paths it reads are checked against the caller's rights, and
   // only a path written as a literal can be: a cast around one makes it a computed value.
