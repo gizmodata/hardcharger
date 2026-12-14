@@ -1711,21 +1711,43 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
     if (t.user_id == user->id && IdentifiersEqual(t.name, c.name)) existing = &t;
   }
 
+  // The command can race a user drop or a parent revocation on another
+  // replica. Recheck the original identities inside every write attempt.
+  auto check_origin = [&](const Snapshot& now) -> arrow::Status {
+    ARROW_RETURN_NOT_OK(RequireStillSystemAdmin(now, actor, CommandKind(c)));
+    const auto* current = now.FindUserById(user->id);
+    if (!current) return AccessControlError("user " + user->name + " does not exist");
+    if (!actor.superuser && !current->enabled) return AccessControlError("user " + user->name + " is disabled");
+    if (actor.scope) {
+      if (auto reason = now.ScopeRefusal(actor.scope->id, current->id, NowSeconds())) {
+        return AccessControlError(*reason == "token_revoked" ? "this scoped token was revoked"
+                                                            : "this scoped token has expired");
+      }
+    }
+    return arrow::Status::OK();
+  };
+
   if (c.kind == ScopedTokenCommand::Kind::kDrop) {
     if (!existing) {
       return AccessControlError("user " + user->name + " has no scoped token named " + c.name);
     }
-    // The token and every token minted under it.
-    std::set<std::string> doomed{existing->id};
-    for (bool grew = true; grew;) {
-      grew = false;
-      for (const auto& t : snap->scoped_tokens()) {
-        if (!t.parent_id.empty() && doomed.count(t.parent_id) && doomed.insert(t.id).second)
-          grew = true;
-      }
-    }
+    size_t descendants = 0;
     ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& now) {
-      ARROW_RETURN_NOT_OK(RequireStillSystemAdmin(now, actor, CommandKind(c)));
+      ARROW_RETURN_NOT_OK(check_origin(now));
+      // A retry must include children minted since the previous snapshot,
+      // but never a replacement token with the same name.
+      if (!now.FindScopedToken(existing->id)) {
+        return AccessControlError("user " + user->name + " has no scoped token named " + c.name);
+      }
+      std::set<std::string> doomed{existing->id};
+      for (bool grew = true; grew;) {
+        grew = false;
+        for (const auto& t : now.scoped_tokens()) {
+          if (!t.parent_id.empty() && doomed.count(t.parent_id) && doomed.insert(t.id).second)
+            grew = true;
+        }
+      }
+      descendants = doomed.size() - 1;
       for (const auto& id : doomed) ARROW_RETURN_NOT_OK(txn.DeleteScopedToken(id));
       return arrow::Status::OK();
     }));
@@ -1734,8 +1756,8 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
       Publish(std::move(fresh));
     }
     return Message("Scoped token " + existing->name + " of user " + user->name + " revoked" +
-                   (doomed.size() > 1
-                        ? " with " + std::to_string(doomed.size() - 1) + " token(s) minted under it"
+                   (descendants > 0
+                        ? " with " + std::to_string(descendants) + " token(s) minted under it"
                         : ""));
   }
 
@@ -1795,7 +1817,7 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
     token.parent_id = parent.id;
   }
   ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& now) {
-    ARROW_RETURN_NOT_OK(RequireStillSystemAdmin(now, actor, CommandKind(c)));
+    ARROW_RETURN_NOT_OK(check_origin(now));
     for (const auto& t : now.scoped_tokens()) {
       if (t.user_id == user->id && IdentifiersEqual(t.name, c.name)) {
         return AccessControlError("user " + user->name + " already has a scoped token named " +

@@ -117,7 +117,9 @@ own changelog in `python/CHANGELOG.md`.
 - Access-control updates take the shared version row only after writing the
   changes and their journal entry. Other replicas can commit while a large
   catalog is being registered. A writer that loses a race rechecks permissions
-  against the new version. [#125](https://github.com/gizmodata/hardcharger/issues/125)
+  against the new version. Revoking a scoped token removes children created
+  concurrently, and a pending request to mint a child stops if its parent
+  was revoked. [#125](https://github.com/gizmodata/hardcharger/issues/125)
 - The release workflow assigns ThreadSanitizer test files consistently and
   runs the Windows serial and parallel suites on separate standard runners
   against the same binaries. Both suites must pass before signing.

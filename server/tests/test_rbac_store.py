@@ -15,6 +15,62 @@ from conftest import BASELINE_BUILT_IN, STOP_SIGNAL, TIMEOUT_SCALE, TSAN_EXTENSI
 from rbac import ChargewireError, expect_allowed, rbac_env, start_rbac_server
 
 
+@pytest.mark.parametrize(argnames="delayed", argvalues=["INSERT", "DELETE"])
+def test_scoped_token_retries_cannot_leave_an_orphan(launcher, pg_store, delayed):
+    uri = pg_store.new_database()
+    first = start_rbac_server(launcher=launcher, store_uri=uri)
+    first.admin().run(sql="CREATE USER ann")
+    ann = first.user(name="ann")
+    bot = first.client(token=ann.run(sql="CREATE SCOPED TOKEN parent ALLOW SELECT").to_pylist()[0]["token"])
+    other = start_rbac_server(launcher=launcher, store_uri=uri).admin()
+    mint = "CREATE SCOPED TOKEN child ALLOW SELECT"
+    revoke = "DROP SCOPED TOKEN parent FOR USER ann"
+
+    # Block just one row operation, after the replica has read its snapshot.
+    # The other replica then commits the opposing operation first.
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(conninfo=uri, autocommit=True) as db:
+        db.execute(query="""
+            CREATE FUNCTION delay_token() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(125);
+                IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+                RETURN NEW;
+            END $$
+        """)
+        db.execute(query=f"""CREATE TRIGGER delay_token BEFORE {delayed} ON hardcharger_rbac.scoped_tokens
+                             FOR EACH ROW EXECUTE FUNCTION delay_token()""")
+        with psycopg.connect(conninfo=uri) as blocker:
+            blocker.execute(query="SELECT pg_advisory_xact_lock(125)")
+            pending = (pool.submit(bot.run, sql=mint) if delayed == "INSERT"
+                       else pool.submit(other.run, sql=revoke))
+            deadline = time.monotonic() + 10 * TIMEOUT_SCALE
+            while not db.execute(query="""
+                SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    AND locktype = 'advisory' AND objid = 125 AND NOT granted)
+            """).fetchone()[0]:
+                assert not pending.done() and time.monotonic() < deadline
+                time.sleep(0.02)
+            version = db.execute(query="SELECT value::bigint FROM hardcharger_rbac.meta "
+                                       "WHERE key = 'data_version' FOR UPDATE NOWAIT").fetchone()[0]
+            if delayed == "INSERT":
+                other.run(sql=revoke)
+            else:
+                bot.run(sql=mint)
+        if delayed == "INSERT":
+            with pytest.raises(ChargewireError) as refused:
+                pending.result(timeout=10 * TIMEOUT_SCALE)
+            assert "revoked" in refused.value.detail
+        else:
+            pending.result(timeout=10 * TIMEOUT_SCALE)
+        assert db.execute(query="SELECT count(*) FROM hardcharger_rbac.scoped_tokens").fetchone() == (0,)
+        # A rejected mint must leave no change in the journal. A successful
+        # mint followed by revocation must have exactly two committed entries.
+        versions = db.execute(query="SELECT version FROM hardcharger_rbac.snapshot_changes "
+                                    "WHERE version > %s ORDER BY version", params=(version,)).fetchall()
+        assert versions == ([(version + 1,)] if delayed == "INSERT" else [(version + 1,), (version + 2,)])
+
+
 def test_a_slow_writer_allows_a_revoke_and_rechecks_its_authority(launcher, pg_store):
     uri = pg_store.new_database()
     first, second = (start_rbac_server(launcher=launcher, store_uri=uri) for _ in range(2))
