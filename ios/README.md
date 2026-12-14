@@ -61,6 +61,13 @@ free port; a Mac running Hardcharger may hold 31337, which the simulator shares)
 
 ## Test
 
+When the simulator job fails, start with the GitHub Actions job summary. It separates
+XCTest failures from test runner startup failures and lists simulator service crashes
+recorded during that run. An app failure still blocks release if a service also crashed.
+The **ios-test-results** artifact contains the original Xcode result bundle when available.
+The **ios-simulator-diagnostics** artifact keeps the summary and the selected simulator's
+diagnostic archive for seven days. Collection is best effort if the simulator itself exited.
+
 ```bash
 xcodebuild test -project ios/Hardcharger.xcodeproj -scheme Hardcharger \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro'

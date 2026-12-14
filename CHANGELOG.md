@@ -106,6 +106,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- Failed iOS simulator tests retain device diagnostics and report simulator
+  service crashes separately from XCTest failures. The original test failure
+  still blocks release. [#128](https://github.com/gizmodata/hardcharger/issues/128)
 - The desktop command access test now checks all five workspace commands in both
   debug and release builds, including rejections from other windows and origins.
   [#129](https://github.com/gizmodata/hardcharger/issues/129)

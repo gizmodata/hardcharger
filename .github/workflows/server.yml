@@ -276,6 +276,7 @@ jobs:
           python3 .github/scripts/test_versions_json.py
           python3 .github/scripts/test_codesign_retry.py
           python3 .github/scripts/test_already_tested.py
+          python3 .github/scripts/test_ios_test_failure.py
           sudo apt-get -o Acquire::Retries=5 install -y -q minisign > /dev/null
           python3 .github/scripts/test_updater_feed.py
           python3 .github/scripts/check_python_version.py
@@ -1915,6 +1916,7 @@ jobs:
       - name: Cross-build the server for the simulator, smoke-test it in one
         run: ios/scripts/build-server-ios.sh iphonesimulator
       - name: Unit and UI tests
+        id: ios-tests
         run: |
           ios/scripts/generate-project.sh
           # The hosted image also includes an iPhone Duo runtime. Use Apple's standard
@@ -1927,6 +1929,7 @@ jobs:
                       if d["name"] == "iPhone 18 Pro":
                           print(d["udid"]); sys.exit()')
           [ -n "$device" ] || { echo "::error::No available iPhone 18 Pro simulator"; exit 1; }
+          echo "device=$device" >> "$GITHUB_OUTPUT"
           echo "Running iOS tests on iPhone 18 Pro ($device)"
           # The keyboard's first-run "slide to type" introduction is modal system UI: on a
           # fresh simulator it covered the app during 2.7.0's gate, so typing landed late and
@@ -1940,12 +1943,47 @@ jobs:
           xcodebuild test -project ios/Hardcharger.xcodeproj -scheme Hardcharger \
             -destination "id=$device" -derivedDataPath ios/build/DerivedData \
             -resultBundlePath "$RUNNER_TEMP/ios-tests.xcresult"
+      # Keep the failing xcodebuild status. Neither reporting nor collecting
+      # simulator diagnostics retries a failed test or changes the release gate.
+      - name: Separate XCTest failures from simulator service crashes
+        if: failure() && steps.ios-tests.outcome == 'failure'
+        timeout-minutes: 3
+        run: |
+          result="$RUNNER_TEMP/ios-tests.xcresult"
+          output="$RUNNER_TEMP/ios-simulator-diagnostics"
+          mkdir -p "$output"
+          if [[ -d "$result" ]]; then
+            xcrun xcresulttool get test-results summary --path "$result" \
+              >"$RUNNER_TEMP/ios-summary.json" 2>/dev/null || echo "::warning::Incomplete XCTest summary"
+            xcrun xcresulttool export diagnostics --path "$result" --output-path "$RUNNER_TEMP/ios-export" \
+              >/dev/null 2>&1 || echo "::warning::Incomplete XCTest diagnostics"
+          fi
+          python3 .github/scripts/ios_test_failure.py "$RUNNER_TEMP/ios-summary.json" "$RUNNER_TEMP/ios-export" \
+            | tee "$output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Capture the failed simulator before teardown
+        if: failure() && steps.ios-tests.outcome == 'failure' && steps.ios-tests.outputs.device != ''
+        timeout-minutes: 3
+        env:
+          DEVICE: ${{ steps.ios-tests.outputs.device }}
+        run: |
+          # Scope diagnostics to this simulator. Never request app data containers.
+          output="$RUNNER_TEMP/ios-simulator-diagnostics"
+          mkdir -p "$output"
+          xcrun simctl diagnose -b --timeout=90 --udid="$DEVICE" --output="$output" \
+            >/dev/null 2>&1 || echo "::warning::simctl could not capture all diagnostics"
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: ios-test-results
           path: ${{ runner.temp }}/ios-tests.xcresult
           if-no-files-found: ignore
+      - if: failure() && steps.ios-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-simulator-diagnostics
+          path: ${{ runner.temp }}/ios-simulator-diagnostics
+          retention-days: 7
+          if-no-files-found: warn
 
   # The signed device build, on a v* tag only, after the simulator tests passed: an App
   # Store-signed .ipa as this run's artifact; ios-testflight uploads it once the release is out.
