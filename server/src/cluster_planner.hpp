@@ -130,13 +130,14 @@ struct DistributedPlan {
   std::map<std::string, int> part_slots;
   // Coordinator slots held so that a lost node's share of a gather can run again there, counted
   // apart from part_slots: one per peer and gather, which on many nodes can outnumber the plan's
-  // own parts. A plan that fits the part limit only without them runs with local_replacements
-  // false: a lost node then costs the statement its retry instead of the plan its distribution.
+  // own parts. At the part limit a streaming read can keep just one spare per gather.
+  // With local_replacements false a lost node costs the statement its retry.
   std::map<std::string, int> replacement_slots;
   int replacement_slots_per_peer = 0;  // one slot per concurrent gather reader
   bool local_replacements = true;
   bool merges_partial_aggregate = false;  // the coordinator consumes all shares before returning rows
   bool replaceable_gathers_only = false;  // missing nodes' shares can run in the coordinator's reserved slots
+  bool one_replacement_per_gather = false;  // capped by the part limit before admission
 };
 
 struct PlannerContext {

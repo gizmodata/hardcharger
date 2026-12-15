@@ -3,6 +3,7 @@ its estimate gate, a worker killed or frozen mid-statement (retried on another n
 snapshot), a cancelled statement and a dead coordinator (nothing left on any node)."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import shutil
 import signal
@@ -380,6 +381,65 @@ def test_streaming_gather_keeps_a_spare_for_one_missing_worker(launcher, tmp_pat
         grants = [(r["requested"], r["granted"]) for r in nodes[0].running.log_records()[offset:]
                   if "requested" in r and "granted" in r]
         assert grants == ([("3", "2")] if retries else [])
+    finally:
+        close_all(sessions=[client])
+
+
+@pytest.mark.test_hooks
+def test_a_wide_plan_can_replace_one_peer_across_all_its_gathers(launcher, tmp_path):
+    """22 readers on three nodes need 66 slots for full recovery. The limit is 64.
+    All 22 readers can still replace one missing worker, each from its own spare.
+    When only the original 22 slots fit, the plan can still run without spares."""
+    assert_test_hooks()
+    hold = tmp_path / "hold-stage"
+    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(object=hold), **h.PLAN_AS_LARGE},
+                         args=["--memory-limit", "2GiB"])
+    client = nodes[0].running.admin()
+    try:
+        files = files_of(tmp_path=tmp_path, rows=7500)
+        sql = "SELECT " + ", ".join(
+            f"(SELECT sum(i) FROM read_parquet('{files}') WHERE i % 37 = {i}) AS n{i}" for i in range(22))
+        expected = one_node(client=client, sql=sql)
+        client.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1; "
+                           "SET hardcharger.ndv_background=false; SET hardcharger.stage_retries=0; SET threads=1; "
+                           "SET memory_limit='6GiB'")
+        plan = explain(client=client, sql=sql)
+        capacity = json.loads(s=plan["worker_capacity"])["node-a"]
+        assert (capacity["base_slots"], capacity["replacement_slots"]) == (22, 22)
+
+        # 24 memory units cover the base plus reducer. No room for the 22 spares.
+        answer, doc = run_query(session=client, sql=sql)
+        assert answer.equals(other=expected)
+        grants = [(r["requested"], r["granted"]) for r in nodes[0].running.log_records()
+                  if r.get("message") == "admitted without local replacement slots"]
+        assert grants == [("44", "22")]
+        stages = {s["stage"].rsplit(sep="-", maxsplit=1)[-1] for s in doc["distribution"]["stages"]
+                  if s["kind"] == "gather"}
+        assert len(stages) == 22
+
+        # 48 units admit one spare per reader. Hold every share on node-c so
+        # losing it before any of its rows arrive is independent of stage order.
+        client.execute(sql="SET memory_limit='12GiB'")
+        hold.write_text(data="".join(f"node-c:{stage}:hold\n" for stage in stages))
+
+        def blocked():
+            return any(r.get("message") == "test hook: worker reached stage" and r.get("stage") in stages
+                       for r in nodes[2].running.log_records())
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            running = pool.submit(run_query, session=client, sql=sql)
+            try:
+                assert eventually(check=lambda: running.done() or blocked(), timeout=60)
+                assert blocked() and not running.done()
+                nodes[2].running.process.kill()
+                nodes[2].running.process.wait(timeout=10 * TIMEOUT_SCALE)
+            finally:
+                hold.unlink(missing_ok=True)
+            answer, doc = running.result(timeout=60 * TIMEOUT_SCALE)
+        assert answer.equals(other=expected)
+        replaced = [f for f in doc["distribution"]["fragments"] if f["node"] == "node-c"]
+        assert len(replaced) == 22
+        assert all(f["state"] == "succeeded" and f.get("retried_on") == "node-a" for f in replaced)
     finally:
         close_all(sessions=[client])
 

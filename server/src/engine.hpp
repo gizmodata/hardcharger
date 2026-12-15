@@ -424,7 +424,7 @@ class Session : public chargewire_duckdb::DuckDBSession {
   void ReleaseOrphanStages(const DistributedPlan& plan);
   // A plan that would hold more than kMaxStagePartsPerNode parts at once on a node is not run
   // across the nodes (`plan` becomes ineligible, saying why).
-  void RefuseTooManyParts(DistributedPlan& plan);
+  void RefuseTooManyParts(DistributedPlan& plan, bool write_source = false);
   // Lets the plan's stages go (declared or run) when the execution running now closes,
   // or now, outside one.
   void ReleaseStagesOnClose(const DistributedPlan& plan);

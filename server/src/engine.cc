@@ -3398,14 +3398,26 @@ PlannerContext Session::PlannerContextHere() {
   return context;
 }
 
-// Shapes the planning declared for stages the plan does not run (a nested plan that failed,
-// and was staged as written instead): let go at once.
-void Session::RefuseTooManyParts(DistributedPlan& plan) {
+void Session::RefuseTooManyParts(DistributedPlan& plan, bool write_source) {
   if (!plan.eligible || runtime_.cluster == nullptr) return;
   std::string node;
   int parts = StagePartsOnBusiestNode(plan, runtime_.cluster->options().node_name, &node);
   if (parts <= kMaxStagePartsPerNode) return;
   if (plan.local_replacements && !plan.replacement_slots.empty()) {
+    // Before dropping every spare, try covering one lost peer across all concurrent
+    // readers. The cap is per gather even when admission grants this request in full.
+    if (!write_source && plan.replaceable_gathers_only && !plan.merges_partial_aggregate &&
+        plan.replacement_slots_per_peer > 0) {
+      const auto& self = runtime_.cluster->options().node_name;
+      auto& slots = plan.replacement_slots.at(self);
+      const int full = slots;
+      slots = plan.replacement_slots_per_peer;
+      if (StagePartsOnBusiestNode(plan, self) <= kMaxStagePartsPerNode) {
+        plan.one_replacement_per_gather = true;
+        return;
+      }
+      slots = full;
+    }
     // Without the slots for running lost shares here, it may fit: distributed, a lost node
     // then retries the statement (as a stage that reads an exchange always does).
     plan.local_replacements = false;
@@ -3427,6 +3439,8 @@ void Session::RefuseTooManyParts(DistributedPlan& plan) {
   Log(LogLevel::kInfo, "not distributed", {{"session_id", id_}, {"user", principal_.name}, {"why", plan.reason}});
 }
 
+// Shapes the planning declared for stages the plan does not run (a nested plan that failed,
+// and was staged as written instead): let go at once.
 void Session::ReleaseOrphanStages(const DistributedPlan& plan) {
   for (const std::string& id : plan.declared) {
     const bool runs = std::any_of(plan.stages.begin(), plan.stages.end(), [&](const DistributedStage& s) { return s.id == id; });
@@ -3526,7 +3540,10 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   const auto owner = current_execution_.lock();
   if (!owner) throw Error(ErrorCode::kInternalError, "placed statement requires an active execution");
   const auto& self = runtime_.cluster->options().node_name;
-  auto parts = PlacedSlots(plan, self, true);
+  // A partitioned result uses no gather readers. Keep the previous base-only
+  // reservation for pass-through plans that exceed the all-peer part limit.
+  const bool reserve_replacements = plan.local_replacements && (!plan.one_replacement_per_gather || replace_missing);
+  auto parts = PlacedSlots(plan, self, reserve_replacements);
   const auto local = parts.at(self);
   for (const auto& [node, count] : parts) {
     if (count > kMaxStagePartsPerNode) throw Error(ErrorCode::kExecutionError, "placed statement exceeds the part limit on node " + node);
@@ -3536,10 +3553,13 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   // On pressure, a final aggregate can replay before producing its first row.
   // A streaming gather can already have returned other peers' rows. Keep
   // enough local sessions to replace one lost share per concurrent reader.
-  // The final attempt, writes and exchange plans never take this reduction.
-  if (replace_missing && can_retry && !plan.replacement_slots.empty()) {
+  // A plan already capped at one spare per gather used to keep none. Preserve
+  // its ability to run at base cost, even on its last attempt. Writes and
+  // exchanges never take this reduction.
+  const bool base_only = plan.merges_partial_aggregate || plan.one_replacement_per_gather;
+  if (replace_missing && (can_retry || plan.one_replacement_per_gather) && !plan.replacement_slots.empty()) {
     const int base = PlacedSlots(plan, self, false).at(self);
-    if (plan.merges_partial_aggregate) {
+    if (base_only) {
       recovery.required_slots = base;
     } else if (plan.replacement_slots_per_peer > 0) {
       recovery.required_slots = base + plan.replacement_slots_per_peer;
@@ -3580,15 +3600,15 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   json::object claim{{"node", runtime_.cluster->options().node_name}, {"id", std::move(id)}};
   if (!recovery.unavailable.empty()) claim["unavailable"] = json::value_from(recovery.unavailable);
   if (!recovery.reserved) {
-    Log(LogLevel::kInfo, plan.merges_partial_aggregate ? "admitted without local replacement slots"
-                                                      : "admitted with one replacement per gather",
+    Log(LogLevel::kInfo,
+        base_only ? "admitted without local replacement slots" : "admitted with one replacement per gather",
         {{"session_id", id_},
          {"requested", std::to_string(local)},
          {"granted", std::to_string(recovery.required_slots)}});
   }
-  if (!plan.local_replacements || (!recovery.reserved && plan.merges_partial_aggregate)) {
+  if (!reserve_replacements || (!recovery.reserved && base_only)) {
     claim["replacements"] = false;
-  } else if (!recovery.reserved) {
+  } else if (!recovery.reserved || plan.one_replacement_per_gather) {
     claim["one_replacement_per_gather"] = true;
   }
   owner->Reserve(std::move(claim), std::move(grants));
@@ -4645,7 +4665,7 @@ DistributedPlan Session::PlanWriteSource(PlannerContext context, const std::stri
   // its rows stage, in a session of that stage), so its stages may.
   if (!exchanges) context.exchange_statement.clear();
   DistributedPlan plan = PlanByPlacement(context, select, mode == 2);
-  RefuseTooManyParts(plan);
+  RefuseTooManyParts(plan, /*write_source=*/true);
   return plan;
 }
 

@@ -135,6 +135,10 @@ own changelog in `python/CHANGELOG.md`.
   one partial count per worker.
   [#126](https://github.com/gizmodata/hardcharger/issues/126)
 
+- When covering every worker failure would exceed the 64-slot limit, a
+  distributed read can reserve one spare per gather to replace a lost worker.
+  It can still run without spares when only its base work fits.
+
 - Distributed DuckLake and Parquet scans with more than 1,024 distinct files use compact filename
   ranges when their byte balance is close to the greedy file assignment.
   This avoids evaluating long lists of filenames before opening each file.
