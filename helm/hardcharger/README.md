@@ -22,6 +22,12 @@ statements, and its settings.
 From a checkout, install a three-node demo with its own PostgreSQL server
 and MinIO bucket. Use a disposable namespace with a default storage class.
 
+Use `helm install` and `helm upgrade` with cluster access for the quickstart.
+Offline rendering with `helm template`, client-side dry runs and GitOps renderers
+such as Argo CD cannot look up the existing Secret or check for leftover volumes.
+They generate fresh passwords on each render. Applying that output to an
+existing installation can lock the pods out of their storage.
+
 ```bash
 helm install lake ./helm/hardcharger --namespace hc-demo --create-namespace \
   --set quickstart.enabled=true --wait --timeout 6m

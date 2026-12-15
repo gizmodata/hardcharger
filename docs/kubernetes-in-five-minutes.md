@@ -19,6 +19,12 @@ at install time. If the quickstart Secret is absent, Helm needs permission
 to `get` the two named PersistentVolumeClaims in the release namespace.
 For the release below these are `data-lake-hc-pg-0` and `data-lake-hc-s3-0`.
 
+Use `helm install` and `helm upgrade` with cluster access for the quickstart.
+Offline rendering with `helm template`, client-side dry runs and GitOps renderers
+such as Argo CD cannot look up the existing Secret or check for leftover volumes.
+They generate fresh passwords on each render. Applying that output to an
+existing installation can lock the pods out of their storage.
+
 Run from the repository root. Check the current Kubernetes context first.
 
 ```bash
