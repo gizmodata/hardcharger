@@ -3199,7 +3199,7 @@ it keeps a node in the cluster while running its client queries locally by defau
   winner when both sides ran, and its statement document's `cluster_side` says how the
   cluster's side stood then: `won`, `running` (a measured loss, so the SQL races again) or `finished`.
   The planner checks the upper bound first. If scans would read more than
-  `hardcharger.race_max_rows` rows before filtering (default 2,000,000,000, `0` for
+  `hardcharger.race_max_rows` rows before filtering (default 1,000,000,000, `0` for
   no bound), it skips the race and plans across the nodes using distinct-count
   sketches (taken first if missing). If the estimated cost on one node is less
   than half the cluster cost, it runs locally and `reason` gives both estimates.

@@ -272,7 +272,7 @@ sides together and `-1` disables racing. Writes and statements in a transaction 
 
 For eligible queries with scan estimates, the planner checks two bounds in order.
 
-1. If scans would read more than `hardcharger.race_max_rows` (2,000,000,000) rows
+1. If scans would read more than `hardcharger.race_max_rows` (1,000,000,000) rows
    before filters, the planner skips the race and plans across the cluster. It can
    still choose one node if the estimated cost there is less than half the cluster
    cost. Set this bound to `0` to disable it.
@@ -649,7 +649,7 @@ variables. They take effect at startup.
 | `hardcharger.race_delay_ms` | `1000` | session | When the cluster joins a race (`0`: at once, `-1`: no race). |
 | `hardcharger.distribution_admission_timeout` | `cluster_distribution_admission_timeout` | session or global | Seconds to [wait for workers](#waiting-for-workers) across a statement's attempts. Default 300. Zero allows an unlimited wait. |
 | `hardcharger.race_min_rows` | `1000000` | session | Below this estimate after scan filters, run locally if the upper bound did not apply. |
-| `hardcharger.race_max_rows` | `2000000000` | session | Above this estimate before scan filters, skip the race and [compare costs](#racing-one-node-against-the-cluster). Zero disables the bound. |
+| `hardcharger.race_max_rows` | `1000000000` | session | Above this estimate before scan filters, skip the race and [compare costs](#racing-one-node-against-the-cluster). Zero disables the bound. |
 | `hardcharger.stage_retries` | `2` | session | How often a `SELECT` that lost a node runs again without it (0 to 10). |
 | `hardcharger.exchange_bloom` | `true` | session | Runtime filters on joins whose rows travel. |
 | `hardcharger.exchange_bloom_max_bytes` | `cluster_exchange_bloom_max_bytes` | session or global | The largest runtime filter. |

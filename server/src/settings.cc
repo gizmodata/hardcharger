@@ -335,9 +335,9 @@ std::vector<Setting> Build() {
       {.name = "race_max_rows",
        .scope = SettingScope::kSession,
        .input_type = "BIGINT",
-       .default_value = "2000000000",
-       .description = "A statement whose scans read more rows of their tables than this (whatever their filters "
-                      "keep) is planned across the cluster at once, with no race: one node can't win it (0: no bound).",
+       .default_value = number(kDefaultRaceMaxRows),
+       .description = "Above this estimated number of rows before scan filters, skip the race and compare "
+                      "distributed and single-node costs (0 disables the upper bound).",
        .get_session = [](const Session& x) -> O {
          auto v = x.settings().race_max_rows;
          return v ? O(std::to_string(*v)) : std::nullopt;

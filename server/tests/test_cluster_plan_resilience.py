@@ -661,6 +661,27 @@ def test_a_frozen_worker_is_given_up_after_the_node_timeout_and_its_share_runs_e
         os.kill(pid, signal.SIGCONT)
 
 
+def test_race_max_rows_default_override_and_reset(three):
+    _, client = three
+    # DuckDB estimates range exactly. EXPLAIN does not execute the billion-row scan.
+    sql = "SELECT sum(i) FROM range(1000000001) AS t(i)"
+
+    def check(*, expected):
+        rows = client.rows(sql="SELECT value, default_value FROM hardcharger_settings() "
+                               "WHERE name = 'hardcharger.race_max_rows'")
+        assert rows == [{"value": expected, "default_value": "1000000000"}]
+        return explain(client=client, sql=sql)["race"]
+
+    initial = check(expected="1000000000")
+    assert "more than hardcharger.race_max_rows (1000000000)" in initial
+    client.execute(sql="SET hardcharger.race_max_rows = 2000000000")
+    assert check(expected="2000000000").startswith("one node first")
+    client.execute(sql="SET hardcharger.race_max_rows = 0")
+    assert check(expected="0").startswith("one node first")
+    client.execute(sql="RESET hardcharger.race_max_rows")
+    assert check(expected="1000000000") == initial
+
+
 def test_the_race_is_skipped_by_the_plans_estimates(three, tmp_path):
     _, client = three
     files = files_of(tmp_path)  # 2.4M rows

@@ -2998,7 +2998,7 @@ bool Session::RaceCandidate(std::string_view sql, RaceSkip* skip) {
     // rows read for about 100 million kept by DuckDB's guess, raced and took 35 s on one node).
     if (const auto rows = PlanScanRows(context, sql)) {
       const int64_t min_rows = settings().race_min_rows.value_or(1000000);
-      const int64_t max_rows = settings().race_max_rows.value_or(2000000000);
+      const int64_t max_rows = settings().race_max_rows.value_or(kDefaultRaceMaxRows);
       const std::string about = "its scans read about " + std::to_string(static_cast<int64_t>(rows->kept)) + " rows by the plan's estimate";
       // First: however few rows the filters keep, reading this many is not one node's work.
       if (max_rows > 0 && rows->read > static_cast<double>(max_rows)) {

@@ -107,6 +107,10 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- In automatic distribution mode, scans estimated to read more than one
+  billion rows before filtering now skip the race between one node and the
+  cluster. The previous threshold was two billion. Set
+  `hardcharger.race_max_rows` to override it, or use `0` to disable the upper bound.
 - Retryable distributed scans and top-N queries can run alongside other
   work when reserving a fallback slot for every worker would block them.
   Under pressure, each eligible gather reader keeps one spare slot.
