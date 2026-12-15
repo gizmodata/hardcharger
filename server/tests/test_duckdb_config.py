@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -141,3 +142,36 @@ def test_local_cluster_splits_machine_settings_before_open(launcher, tmp_path):
     rows = session.rows(sql="SELECT node_name, preserve FROM hardcharger_cluster_query("
                             "'SELECT current_setting(''preserve_insertion_order'') AS preserve')")
     assert {r["node_name"]: r["preserve"] for r in rows} == {"node-1": False, "node-2": False}
+
+
+@pytest.mark.parametrize(argnames="source", argvalues=["absolute", "relative", "empty", "default"])
+def test_local_cluster_keeps_temp_directories_per_node(launcher, tmp_path, source):
+    local = tmp_path / "local"
+    base = tmp_path / "scratch space=1" / "nested"
+    args = ["--local-cluster", "2", "--local-cluster-directory", str(object=local)]
+    env = {}
+    if source == "absolute":
+        env["HARDCHARGER_DUCKDB_TEMP_DIRECTORY"] = "overridden"
+        args.extend(["--duckdb", f"TEMP_DIRECTORY={base}"])
+    elif source == "relative":
+        env["HARDCHARGER_DUCKDB_TEMP_DIRECTORY"] = str(object=base.relative_to(tmp_path))
+    elif source == "empty":
+        args.extend(["--duckdb", "temp_directory="])
+
+    session = launcher.start(args=args, env=env).admin()
+    assert eventually(check=lambda: len(alive(session=session)) == 2, timeout=30)
+    rows = session.rows(sql="SELECT node_name, spill_dir FROM hardcharger_cluster_query("
+                            "'SELECT current_setting(''temp_directory'') AS spill_dir')")
+    paths = {r["node_name"]: r["spill_dir"] for r in rows}
+    assert set(paths) == {"node-1", "node-2"}
+    if source == "empty":
+        # An explicit empty path disables spilling in DuckDB.
+        assert paths == {"node-1": "", "node-2": ""}
+    elif source == "default":
+        assert Path(paths["node-2"]) == local / "node-2" / "tmp"
+        assert paths["node-1"] != paths["node-2"]
+    else:
+        for name, path in paths.items():
+            assert Path(path).is_absolute()
+            assert Path(path).resolve() == base.resolve() / name
+        assert base.is_dir()

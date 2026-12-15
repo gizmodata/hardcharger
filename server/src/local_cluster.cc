@@ -1,5 +1,7 @@
 #include "local_cluster.hpp"
 
+#include <duckdb/common/file_system.hpp>
+
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
@@ -264,10 +266,31 @@ void PrepareLocalCluster(Loaded& loaded) {
   const std::vector<std::string> dns{"localhost"}, ips{"127.0.0.1"};
   const client::NodeFiles self = client::MintNodeCertificate(plan->cluster_id, plan->coordinator_name, ca.cert, ca.key,
                                                              dns, ips, 30, plan->pki, /*overwrite=*/true);
+  // Workers start in their own directories. Resolve a relative spill base
+  // once here, before they change directory. An explicit empty setting
+  // disables spilling, whereas an omitted setting keeps each node's default.
+  const auto temp = c.duckdb.find("temp_directory");
+  std::string spill_base;
+  if (temp != c.duckdb.end() && !temp->second.empty()) {
+    spill_base = duckdb::FileSystem::ExpandPath(temp->second, nullptr);
+    if (spill_base.find("://") == std::string::npos) {
+      const auto base = fs::absolute(PathFromUtf8(spill_base), ec);
+      // DuckDB creates only the last directory on first spill.
+      if (!ec) fs::create_directories(base, ec);
+      if (ec) throw std::invalid_argument("local_cluster: cannot prepare duckdb.temp_directory");
+      spill_base = Utf8Path(base);
+    }
+    if (!spill_base.ends_with('/')) spill_base += '/';
+    temp->second = spill_base + plan->coordinator_name;
+  }
   for (int64_t n = 2; n <= plan->nodes; ++n) {
     LocalClusterWorker worker;
     worker.name = NodeName(n);
     worker.directory = directory / worker.name;
+    if (temp == c.duckdb.end())
+      worker.temp_directory = Utf8Path(worker.directory / "tmp");
+    else if (!spill_base.empty())
+      worker.temp_directory = spill_base + worker.name;
     MakePrivateDirectory(worker.directory);
     const client::NodeFiles files =
         client::MintNodeCertificate(plan->cluster_id, worker.name, ca.cert, ca.key, dns, ips, 30, plan->pki, true);
@@ -302,7 +325,7 @@ void PrepareLocalCluster(Loaded& loaded) {
   c.memory_limit = std::to_string(plan->memory_per_node_bytes) + "B";
   if (c.duckdb.contains("memory_limit")) c.duckdb["memory_limit"] = c.memory_limit;
   for (const auto& [name, value] : c.duckdb) {
-    if (name == "memory_limit") continue;  // already passed by --memory-limit
+    if (name == "memory_limit" || name == "temp_directory") continue;  // passed per node
     std::string variable = "HARDCHARGER_DUCKDB_" + name;
     std::transform(variable.begin(), variable.end(), variable.begin(),
                    [](unsigned char ch) { return std::toupper(ch); });
@@ -504,10 +527,7 @@ void LocalCluster::Spawn(Process& process) {
 
   const std::vector<std::string>& dropped = p.option_variables;
   auto environment = p.duckdb_environment;
-  if (std::none_of(environment.begin(), environment.end(),
-                   [](const auto& entry) { return entry.starts_with("HARDCHARGER_DUCKDB_TEMP_DIRECTORY="); })) {
-    environment.push_back("HARDCHARGER_DUCKDB_TEMP_DIRECTORY=" + Utf8Path(w.directory / "tmp"));
-  }
+  environment.push_back("HARDCHARGER_DUCKDB_TEMP_DIRECTORY=" + w.temp_directory);
   // Secrets in the environment, never on a command line: the key every node shares, and an
   // administrator password nobody needs (nodes sign in to each other with certificates).
   environment.push_back("HARDCHARGER_SECRET_KEY=" + p.secret_key);

@@ -53,6 +53,7 @@ struct LocalClusterWorker {
   int64_t cluster_port = 0;  // 127.0.0.1
   int64_t exchange_port = 0;  // 127.0.0.1, unused for object_store
   std::filesystem::path directory;
+  std::string temp_directory;  // DuckDB spill path, empty to disable spilling
   std::string cert;
   std::string key;
 };
