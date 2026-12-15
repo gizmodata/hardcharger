@@ -6,6 +6,7 @@
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
 #include <duckdb/common/error_data.hpp>
 #include <duckdb/common/type_visitor.hpp>
+#include <duckdb/function/scalar/generic_functions.hpp>
 #include <duckdb/main/capi_v2/capi_v2_internal.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/settings.hpp>
@@ -15,7 +16,6 @@
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression/bound_window_expression.hpp>
-#include <duckdb/function/scalar/generic_functions.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/logical_operator_deep_copy.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
@@ -51,7 +51,8 @@ void CheckSetCollations(dd::LogicalOperator& op, dd::ClientContext& context, boo
     for (const auto& child : op.children) {
       for (const auto& type : child->types) {
         if (dd::TypeVisitor::Contains(type, [collated](const dd::LogicalType& field) {
-              return field.id() == dd::LogicalTypeId::VARCHAR && (collated || !dd::StringType::GetCollation(field).empty());
+              return field.id() == dd::LogicalTypeId::VARCHAR &&
+                     (collated || !dd::StringType::GetCollation(field).empty());
             })) {
           throw NotPlaced("a set operation with a text collation must run on one node");
         }

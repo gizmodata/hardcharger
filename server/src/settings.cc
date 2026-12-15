@@ -276,20 +276,24 @@ std::vector<Setting> Build() {
        .input_type = "INTEGER",
        .option = "cluster_distribution_admission_timeout",
        .default_value = number(kDefaults.cluster_distribution_admission_timeout),
-       .description = "Seconds a statement can wait for distributed capacity across all nodes and attempts (0: unlimited).",
+       .description =
+           "Seconds a statement can wait for distributed capacity across all nodes and attempts (0: unlimited).",
        .get_session = [](const Session& x) -> O {
          auto v = x.settings().distribution_admission_timeout;
          return v ? O(std::to_string(*v)) : std::nullopt;
        },
        .get_global = [](const Runtime& r) -> O { return std::to_string(r.distribution_admission_timeout.load()); },
-       .set_session = [](Session& x, const O& v) {
-         std::optional<int64_t> seconds;
-         if (v) seconds = AdmissionTimeout(v);
-         x.UpdateSettings([&](Session::Settings& s) { s.distribution_admission_timeout = seconds; });
-       },
-       .set_global = [](Runtime& r, const O& v) {
-         r.distribution_admission_timeout = v ? AdmissionTimeout(v) : r.config.cluster_distribution_admission_timeout;
-       }});
+       .set_session =
+           [](Session& x, const O& v) {
+             std::optional<int64_t> seconds;
+             if (v) seconds = AdmissionTimeout(v);
+             x.UpdateSettings([&](Session::Settings& s) { s.distribution_admission_timeout = seconds; });
+           },
+       .set_global =
+           [](Runtime& r, const O& v) {
+             r.distribution_admission_timeout =
+                 v ? AdmissionTimeout(v) : r.config.cluster_distribution_admission_timeout;
+           }});
   s.push_back(
       {.name = "race_delay_ms",
        .scope = SettingScope::kSession,
@@ -884,10 +888,9 @@ const std::vector<Setting>& Settings() {
 void CheckReadOnlySetting(const Session& session, const SettingCommand& command) {
   if (!session.read_only_session()) return;
   const bool local = command.scope != SettingCommand::Scope::kGlobal;
-  const bool allowed = command.name == "query_timeout" ||
-                       command.name == "distribution_admission_timeout" ||
-                       command.name == "idle_in_transaction_session_timeout" ||
-                       command.name == "session_tag" || command.name == "query_tag";
+  const bool allowed = command.name == "query_timeout" || command.name == "distribution_admission_timeout" ||
+                       command.name == "idle_in_transaction_session_timeout" || command.name == "session_tag" ||
+                       command.name == "query_tag";
   if (!local || !allowed) {
     throw Error(ErrorCode::kReadOnly,
                 "This Hardcharger setting is not allowed in a read-only session", "25006");

@@ -106,7 +106,8 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
       ScanSplit split;
       for (size_t i = 0; i < count; ++i) {
         split.share.counts.push_back(cuts[i + 1] - cuts[i]);
-        if (i == 0) split.predicates.push_back("(filename IS NULL OR " + path + " < " + bound(1) + ")");
+        if (i == 0)
+          split.predicates.push_back("(filename IS NULL OR " + path + " < " + bound(1) + ")");
         else {
           std::string predicate = path + " >= " + bound(i);
           if (i + 1 < count) predicate += " AND " + path + " < " + bound(i + 1);
@@ -145,8 +146,8 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
   return split;
 }
 
-std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks,
-                                            double* heaviest, std::vector<size_t>* touched) {
+std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks, double* heaviest,
+                                            std::vector<size_t>* touched) {
   if (tasks < 2 || files.empty()) return std::nullopt;
   const size_t count = static_cast<size_t>(tasks);
   std::vector<int64_t> rows;    // each file's

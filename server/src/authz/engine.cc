@@ -1721,7 +1721,7 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
     if (actor.scope) {
       if (auto reason = now.ScopeRefusal(actor.scope->id, current->id, NowSeconds())) {
         return AccessControlError(*reason == "token_revoked" ? "this scoped token was revoked"
-                                                            : "this scoped token has expired");
+                                                             : "this scoped token has expired");
       }
     }
     return arrow::Status::OK();
@@ -1743,8 +1743,7 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
       for (bool grew = true; grew;) {
         grew = false;
         for (const auto& t : now.scoped_tokens()) {
-          if (!t.parent_id.empty() && doomed.count(t.parent_id) && doomed.insert(t.id).second)
-            grew = true;
+          if (!t.parent_id.empty() && doomed.count(t.parent_id) && doomed.insert(t.id).second) grew = true;
         }
       }
       descendants = doomed.size() - 1;
@@ -1756,9 +1755,7 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
       Publish(std::move(fresh));
     }
     return Message("Scoped token " + existing->name + " of user " + user->name + " revoked" +
-                   (descendants > 0
-                        ? " with " + std::to_string(descendants) + " token(s) minted under it"
-                        : ""));
+                   (descendants > 0 ? " with " + std::to_string(descendants) + " token(s) minted under it" : ""));
   }
 
   // CREATE

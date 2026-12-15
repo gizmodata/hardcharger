@@ -176,14 +176,18 @@ TEST_F(SqlText, RetryPinsOnlyUnquotedCallsAfterBindingRangeBoundaries) {
       ",'hardcharger_cluster_node()', \"hardcharger_cluster_node()\", $q$hardcharger_cluster_node()$q$, "
       "prefix_hardcharger_cluster_node(), x.hardcharger_cluster_node() /* hardcharger_cluster_node() */ "
       "-- hardcharger_cluster_node()\n";
-  const auto bound = hardcharger::BindInternalSql(connection_.get(),
+  const auto bound = hardcharger::BindInternalSql(
+      connection_.get(),
       "SELECT HARDCHARGER_CLUSTER_NODE(), filename COLLATE \"binary\" < '雪''hardcharger_cluster_node()', "
-      "hardcharger_cluster_node(), filename COLLATE \"binary\" >= '雪''hardcharger_cluster_node()'" + untouched);
+      "hardcharger_cluster_node(), filename COLLATE \"binary\" >= '雪''hardcharger_cluster_node()'" +
+          untouched);
   ASSERT_TRUE(bound.parameters.is_object());
   ASSERT_EQ(bound.parameters.as_object().size(), 1);
   EXPECT_EQ(bound.parameters.as_object().at("hc_file_1").as_string(), "雪'hardcharger_cluster_node()");
-  EXPECT_EQ(bound.PinnedSql("it's-c"), "SELECT 'it''s-c', filename COLLATE \"binary\" < $hc_file_1, "
-                                      "'it''s-c', filename COLLATE \"binary\" >= $hc_file_1" + untouched);
+  EXPECT_EQ(bound.PinnedSql("it's-c"),
+            "SELECT 'it''s-c', filename COLLATE \"binary\" < $hc_file_1, "
+            "'it''s-c', filename COLLATE \"binary\" >= $hc_file_1" +
+                untouched);
   const auto literal = hardcharger::BindInternalSql(connection_.get(), "SELECT 1" + untouched);
   EXPECT_TRUE(literal.node_calls.empty());
   EXPECT_EQ(literal.PinnedSql("node-b"), literal.sql);

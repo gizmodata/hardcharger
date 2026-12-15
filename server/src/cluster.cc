@@ -338,7 +338,8 @@ class PartReservations {
       std::optional<AdmissionBlock> previous;
       auto last = AdmissionWait::Clock::now();
       auto check_wait = [&] {
-        if (stop.stop_requested()) throw Error(ErrorCode::kStatementCancelled, "distributed admission cancelled", "57014");
+        if (stop.stop_requested())
+          throw Error(ErrorCode::kStatementCancelled, "distributed admission cancelled", "57014");
         if (!previous) return;
         const auto now = AdmissionWait::Clock::now();
         wait.elapsed += now - last;
@@ -347,8 +348,10 @@ class PartReservations {
           const std::string ahead = previous->ahead > 0 ? ", " + std::to_string(previous->ahead) + " ahead" : "";
           throw Error(ErrorCode::kStatementTimeout,
                       "distributed admission timed out waiting on " + node + " (" + previous->resource + ahead +
-                          ", requested " + std::to_string(slots) + " slots, hardcharger.distribution_admission_timeout=" +
-                          std::to_string(wait.limit.count()) + "s)", "57014");
+                          ", requested " + std::to_string(slots) +
+                          " slots, hardcharger.distribution_admission_timeout=" + std::to_string(wait.limit.count()) +
+                          "s)",
+                      "57014");
         }
       };
       for (;;) {
@@ -497,7 +500,8 @@ std::shared_ptr<void> ClusterRegistry::Admit(const std::string& attempt, const s
     // stopped answering. Its lease will reclaim the grant and retain active
     // worker pins. Do not spend another peer timeout on cleanup before retry.
     if ((action == "release" || action == "cancel") &&
-        SilentFor(Link(target->second, node), false) >= options_.node_timeout) return -1;
+        SilentFor(Link(target->second, node), false) >= options_.node_timeout)
+      return -1;
     const auto reply = PeerControl(node, target->second, std::string(kAdmissionPath) + "/" + std::string(action) +
                                    "/" + attempt + "/" + std::to_string(slots));
     // An older listener's fallback response cannot authorize opening sessions.
@@ -524,7 +528,7 @@ std::shared_ptr<void> ClusterRegistry::Admit(const std::string& attempt, const s
 }
 
 std::shared_ptr<void> ClusterRegistry::PinForwardedSession(const chargewire::Principal& principal,
-                                                          std::stop_token& cancellation) {
+                                                           std::stop_token& cancellation) {
   const auto* claim = principal.claims.if_contains(kAdmissionClaim);
   if (claim && !(claim->is_string() && claim->as_string() == "forwarded")) {
     if (claim->is_object()) {
@@ -532,7 +536,8 @@ std::shared_ptr<void> ClusterRegistry::PinForwardedSession(const chargewire::Pri
       const auto* id = claim->as_object().if_contains("id");
       if (node && node->is_string() && id && id->is_string()) {
         if (auto pin = part_budget_.Pin({std::string(node->as_string()), std::string(id->as_string())},
-                                        ClusterPartBudget::Clock::now(), false, &cancellation)) return pin;
+                                        ClusterPartBudget::Clock::now(), false, &cancellation))
+          return pin;
       }
     }
     throw Error(ErrorCode::kExecutionError, "no reserved stage slot is available for this plan attempt");

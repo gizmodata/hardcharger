@@ -32,16 +32,16 @@
 #include "chargewire/errors.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <thread>
-#include <tuple>
 #include <map>
 #include <optional>
 #include <set>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 namespace hardcharger {
@@ -520,7 +520,8 @@ struct FileListings {
 // the caller's own file access: READ FILESYSTEM or their file grants): each file's identity is
 // its path, size and modification time, so a rewritten file is a new one.
 std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerContext& context, const NdvRequest& request,
-                                                              FileListings& listings, double* total_rows, std::string* why) {
+                                                              FileListings& listings, double* total_rows,
+                                                              std::string* why) {
   std::string paths;
   for (const auto& file : request.files) paths += (paths.empty() ? "" : ", ") + Literal(file.path);
   // All columns of the same file list need the same metadata. Keep the column
@@ -529,8 +530,10 @@ std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerConte
   if (found == listings.parquet.end()) {
     auto result = chargewire_duckdb::QueryText(
         context.connection,
-        "SELECT coalesce(string_agg(concat_ws(chr(1), b.filename, b.size::VARCHAR, epoch_us(b.last_modified)::VARCHAR, m.num_rows::VARCHAR), chr(2)), '') "
-        "|| chr(3) || count(*) FROM read_blob([" + paths + "]) b JOIN parquet_file_metadata([" + paths + "]) m ON m.file_name = b.filename");
+        "SELECT coalesce(string_agg(concat_ws(chr(1), b.filename, b.size::VARCHAR, epoch_us(b.last_modified)::VARCHAR, "
+        "m.num_rows::VARCHAR), chr(2)), '') "
+        "|| chr(3) || count(*) FROM read_blob([" +
+            paths + "]) b JOIN parquet_file_metadata([" + paths + "]) m ON m.file_name = b.filename");
     found = listings.parquet.emplace(std::move(paths), std::move(result)).first;
   }
   const auto& listing = found->second;
@@ -587,20 +590,24 @@ void ReadLakeColumns(const PlannerContext& context, const std::string& metadata,
   std::string values;
   for (const auto& other : wanted) {
     if (other.lake != request.lake || other.schema != request.schema || other.table != request.table ||
-        !columns.try_emplace(other.column).second) continue;
+        !columns.try_emplace(other.column).second)
+      continue;
     values += (values.empty() ? "(" : ", (") + std::to_string(names.size()) + ", " + Literal(other.column) + ")";
     names.push_back(other.column);
   }
   // Keep a single column a simple predicate on the catalog scan.
   const std::string ordinal = names.size() == 1 ? "'0'" : "x.i::VARCHAR";
-  const std::string match = names.size() == 1 ? " AND lower(c.column_name) = lower(" + Literal(names.front()) + ")"
-      : " JOIN (VALUES " + values + ") x(i, col) ON lower(c.column_name) = lower(x.col)";
+  const std::string match = names.size() == 1
+                                ? " AND lower(c.column_name) = lower(" + Literal(names.front()) + ")"
+                                : " JOIN (VALUES " + values + ") x(i, col) ON lower(c.column_name) = lower(x.col)";
   const auto rows = chargewire_duckdb::QueryText(
       context.connection,
-      "SELECT coalesce(string_agg(DISTINCT " + ordinal + " || '|' || t.table_id::VARCHAR || '|' || c.column_id::VARCHAR, ','), '') FROM " +
-          metadata + ".ducklake_table t JOIN " + metadata + ".ducklake_schema s ON s.schema_id = t.schema_id JOIN " + metadata +
-          ".ducklake_column c ON c.table_id = t.table_id" + match + " WHERE lower(t.table_name) = lower(" + Literal(request.table) +
-          ") AND lower(s.schema_name) = lower(" + Literal(request.schema) + ") AND c.parent_column IS NULL AND " + visible);
+      "SELECT coalesce(string_agg(DISTINCT " + ordinal +
+          " || '|' || t.table_id::VARCHAR || '|' || c.column_id::VARCHAR, ','), '') FROM " + metadata +
+          ".ducklake_table t JOIN " + metadata + ".ducklake_schema s ON s.schema_id = t.schema_id JOIN " + metadata +
+          ".ducklake_column c ON c.table_id = t.table_id" + match + " WHERE lower(t.table_name) = lower(" +
+          Literal(request.table) + ") AND lower(s.schema_name) = lower(" + Literal(request.schema) +
+          ") AND c.parent_column IS NULL AND " + visible);
   if (rows.empty() || rows.find_first_not_of("0123456789|,") != std::string::npos) return;
   std::set<size_t> seen;
   for (const auto& row : Fields(rows, ',')) {
@@ -614,8 +621,9 @@ void ReadLakeColumns(const PlannerContext& context, const std::string& metadata,
 }
 
 std::optional<std::map<std::string, Identity>> LakeIdentities(const PlannerContext& context, const NdvRequest& request,
-                                                              const std::vector<NdvRequest>& wanted, const std::string& snapshot,
-                                                              FileListings& listings, double* total_rows, std::string* why) {
+                                                              const std::vector<NdvRequest>& wanted,
+                                                              const std::string& snapshot, FileListings& listings,
+                                                              double* total_rows, std::string* why) {
   const std::string metadata = Ident("__ducklake_metadata_" + request.lake);
   auto at = [&snapshot](const std::string& alias) {
     return alias + ".begin_snapshot <= " + snapshot + " AND (" + alias + ".end_snapshot IS NULL OR " + alias + ".end_snapshot > " + snapshot + ")";
@@ -623,7 +631,8 @@ std::optional<std::map<std::string, Identity>> LakeIdentities(const PlannerConte
   std::string paths;
   for (const auto& file : request.files) paths += (paths.empty() ? "" : ", ") + Literal(file.path);
   auto& columns = listings.columns[{request.lake, snapshot, request.schema, request.table}];
-  if (!columns.contains(request.column)) ReadLakeColumns(context, metadata, request, wanted, at("t") + " AND " + at("c"), columns);
+  if (!columns.contains(request.column))
+    ReadLakeColumns(context, metadata, request, wanted, at("t") + " AND " + at("c"), columns);
   const auto& column = columns.at(request.column);
   if (column.table_id.empty() || column.column_id.empty()) {
     *why = "the lake's catalog has no single column for it";
@@ -632,12 +641,13 @@ std::optional<std::map<std::string, Identity>> LakeIdentities(const PlannerConte
   // Per listed file: the delete file it is read with at the snapshot (part of its identity),
   // and its rows less the deleted ones. One catalog row per file, or nothing.
   std::string sql =
-      "SELECT coalesce(string_agg(concat_ws(chr(1), file, del, n::VARCHAR, matches::VARCHAR), chr(2)), '') || chr(3) || count(*) FROM ("
+      "SELECT coalesce(string_agg(concat_ws(chr(1), file, del, n::VARCHAR, matches::VARCHAR), chr(2)), '') || chr(3) "
+      "|| count(*) FROM ("
       "SELECT l.file, coalesce(d.path, '-') AS del, coalesce(f.record_count, -1) - coalesce(d.delete_count, 0) AS n, "
       "count(*) OVER (PARTITION BY l.file) AS matches FROM (SELECT unnest([" +
-          paths + "]) AS file) l LEFT JOIN " + metadata + ".ducklake_data_file f ON f.table_id IN (" + column.table_id +
-          ") AND parse_filename(f.path) = parse_filename(l.file) AND ends_with(l.file, f.path) LEFT JOIN " + metadata +
-          ".ducklake_delete_file d ON d.data_file_id = f.data_file_id AND " + at("d") + ")";
+      paths + "]) AS file) l LEFT JOIN " + metadata + ".ducklake_data_file f ON f.table_id IN (" + column.table_id +
+      ") AND parse_filename(f.path) = parse_filename(l.file) AND ends_with(l.file, f.path) LEFT JOIN " + metadata +
+      ".ducklake_delete_file d ON d.data_file_id = f.data_file_id AND " + at("d") + ")";
   auto found = listings.lake_files.find(sql);
   if (found == listings.lake_files.end()) {
     auto result = chargewire_duckdb::QueryText(context.connection, sql);
@@ -653,21 +663,23 @@ std::optional<std::map<std::string, Identity>> LakeIdentities(const PlannerConte
   }
   for (const auto& entry : Fields(listing.substr(0, end), '\2')) {
     const auto fields = Fields(entry, '\1');
-    if (fields.size() != 4 || fields[3] != "1" || fields[2].empty() || fields[2][0] == '-' || identity.count(fields[0])) {
+    if (fields.size() != 4 || fields[3] != "1" || fields[2].empty() || fields[2][0] == '-' ||
+        identity.count(fields[0])) {
       *why = "a file of it is not in the lake's catalog once";
       return std::nullopt;
     }
     const double rows = std::stod(fields[2]);
     *total_rows += rows;
-    identity[fields[0]] = Identity{"ndv\n" + request.lake + "\n" + fields[0] + "\n" + fields[1] + "\n" + column.column_id + "\n" +
-                                      (request.whole ? "1" : "0"), rows};
+    identity[fields[0]] = Identity{"ndv\n" + request.lake + "\n" + fields[0] + "\n" + fields[1] + "\n" +
+                                       column.column_id + "\n" + (request.whole ? "1" : "0"),
+                                   rows};
   }
   return identity;
 }
 
 std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientContext& client, const NdvRequest& request,
-                                  const std::vector<NdvRequest>& wanted, const std::string& snapshot, const std::string& tag_suffix,
-                                  FileListings& listings, std::string* why) {
+                                  const std::vector<NdvRequest>& wanted, const std::string& snapshot,
+                                  const std::string& tag_suffix, FileListings& listings, std::string* why) {
   std::map<std::string, Identity> identity;
   double total_rows = 0;
   if (request.lake.empty()) {
@@ -1563,9 +1575,9 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
         info.shared = true;
         auto listed = plan::BoundFiles(get);
         if (!listed) return info;
-        const auto scan_name = get.GetTable() ? lake + "." + get.GetTable()->ParentSchema().name.GetIdentifierName() + "." +
-                                                   get.GetTable()->name.GetIdentifierName()
-                                             : get.function.GetName().GetIdentifierName() + "(...)";
+        const auto scan_name = get.GetTable() ? lake + "." + get.GetTable()->ParentSchema().name.GetIdentifierName() +
+                                                    "." + get.GetTable()->name.GetIdentifierName()
+                                              : get.function.GetName().GetIdentifierName() + "(...)";
         int64_t total = 0;
         for (const auto& file : *listed) total += file.bytes;
         if (static_cast<int64_t>(listed->size()) > files) {
@@ -1635,10 +1647,11 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
               std::string at;
               for (int64_t cut : *cuts) at += (at.empty() ? "" : ", ") + std::to_string(cut);
               info.split->share.counts = std::move(touched);
-              info.split->share.row_note =
-                  scan_name + ": " + std::to_string(request.files.size()) +
-                  (request.files.size() == 1 ? " file" : " files") + " shared out by row numbers cut at " + at + " (footers read to plan it: " +
-                  std::to_string(found->second->read) + ", kept from earlier plans: " + std::to_string(found->second->kept) + ")\n";
+              info.split->share.row_note = scan_name + ": " + std::to_string(request.files.size()) +
+                                           (request.files.size() == 1 ? " file" : " files") +
+                                           " shared out by row numbers cut at " + at +
+                                           " (footers read to plan it: " + std::to_string(found->second->read) +
+                                           ", kept from earlier plans: " + std::to_string(found->second->kept) + ")\n";
             }
           }
         }
@@ -1730,8 +1743,9 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
             }
             stats += "]";
           }
-          return "SELECT * FROM hardcharger_exchange_scan(" + Literal(context.exchange_statement) + ", " + std::to_string(input.stage) +
-                 ", " + std::to_string(static_cast<int64_t>(std::max(share, 1.0))) + stats + ")";
+          return "SELECT * FROM hardcharger_exchange_scan(" + Literal(context.exchange_statement) + ", " +
+                 std::to_string(input.stage) + ", " + std::to_string(static_cast<int64_t>(std::max(share, 1.0))) +
+                 stats + ")";
         }
         if (!producer.on_workers || producer.output != plan::Output::kGather || producer.task_sql.size() != 1 || input.task < 0) {
           throw plan::NotPlaced("a stage of the nodes is gathered on the asking node only");
@@ -1798,7 +1812,8 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
       std::string why;
       try {
         ndv_answers[request.id] =
-            FetchNdv(context, client, request, ndv_wanted, request.lake.empty() ? "" : snapshot->second, tag_suffix, file_listings, &why);
+            FetchNdv(context, client, request, ndv_wanted, request.lake.empty() ? "" : snapshot->second, tag_suffix,
+                     file_listings, &why);
       } catch (const std::exception& e) {
         // A sketch that cannot be had leaves DuckDB's estimate in place; the statement goes on.
         ndv_answers[request.id] = std::nullopt;
@@ -2055,8 +2070,8 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
       const bool rows = !share.row_note.empty();
       out.by_rows |= rows;
       out.placement += share.row_note;
-      out.placement += "scan " + share.source + " (stage " + std::to_string(stage.id) + ")" +
-                       (rows ? " row groups: " : " files: ");
+      out.placement +=
+          "scan " + share.source + " (stage " + std::to_string(stage.id) + ")" + (rows ? " row groups: " : " files: ");
       for (size_t i = 0; i < share.counts.size(); ++i) {
         out.placement += (i ? ", " : "") + context.nodes.at(i) + "=" + std::to_string(share.counts[i]);
       }

@@ -652,8 +652,12 @@ TEST(Exchange, ABroadcastGivesEveryReceiverEveryRowOnce) {
     // Estimates, even a severe underestimate, must never suppress rows or change DISTINCT.
     const std::string estimates = r == 1 ? "" : (r == 2 ? ", 200000" : ", 200000, [25, 0]");
     auto res = WithDeadline(
-        [&] { return nodes[r]->Query("SELECT count(*), count(DISTINCT c0), sum(c0), count(*) FILTER (c1 = 'r' || c0) "
-                                     "FROM hardcharger_exchange_scan('all-once', 1" + estimates + ")"); },
+        [&] {
+          return nodes[r]->Query(
+              "SELECT count(*), count(DISTINCT c0), sum(c0), count(*) FILTER (c1 = 'r' || c0) "
+              "FROM hardcharger_exchange_scan('all-once', 1" +
+              estimates + ")");
+        },
         60s);
     ASSERT_EQ(res.size(), 1u);
     EXPECT_EQ(res[0][0].GetValue<int64_t>(), n) << "receiver " << r;
@@ -753,11 +757,15 @@ TEST(Exchange, LowDistinctBroadcastKeyDoesNotLookUniqueToTheWorker) {
                            {dd::LogicalType::BIGINT, dd::LogicalType::BIGINT}, {"c0", "c1"});
   }
   auto explain = [&](const std::string& counts) {
-    const auto rows = Collect(planning, "EXPLAIN (FORMAT JSON) SELECT count(*) FROM "
+    const auto rows = Collect(
+        planning,
+        "EXPLAIN (FORMAT JSON) SELECT count(*) FROM "
         "hardcharger_exchange_scan('estimates', 0, 375000000) AS l(order_id, supplier_id) "
-        "JOIN hardcharger_exchange_scan('estimates', 1, 68579067" + counts + ") AS o(id, customer_nation) "
-        "ON l.order_id = o.id JOIN hardcharger_exchange_scan('estimates', 2, 10000000) AS s(sid, supplier_nation) "
-        "ON o.customer_nation = s.supplier_nation AND l.supplier_id = s.sid");
+        "JOIN hardcharger_exchange_scan('estimates', 1, 68579067" +
+            counts +
+            ") AS o(id, customer_nation) "
+            "ON l.order_id = o.id JOIN hardcharger_exchange_scan('estimates', 2, 10000000) AS s(sid, supplier_nation) "
+            "ON o.customer_nation = s.supplier_nation AND l.supplier_id = s.sid");
     return rows.at(0).back().ToString();
   };
   const auto normal = explain("");

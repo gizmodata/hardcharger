@@ -538,7 +538,8 @@ TEST_F(Placement, ASideOnlyTheAskingNodeHasIsBroadcast) {
 }
 
 TEST_F(Placement, BroadcastKeepsDistinctCountsInExportOrder) {
-  const std::string sql = "SELECT l.bonus, count(*), sum(f.v) FROM fact f JOIN local_only l ON f.d = l.d GROUP BY l.bonus";
+  const std::string sql =
+      "SELECT l.bonus, count(*), sum(f.v) FROM fact f JOIN local_only l ON f.d = l.d GROUP BY l.bonus";
   Sketch("fact", "d");
   Sketch("local_only", "d");
   auto plan = Plan(sql, 4, kHashed, kSplit);
@@ -1325,8 +1326,9 @@ TEST_F(Placement, UncountedGroupsOfALargeInputAreAggregatedWhereTheRowsAre) {
 // a group per row. Check both before changing how partial statistics are costed.
 TEST_F(Placement, SmallGroupKeyDoesNotBoundAnUncountedSecondKey) {
   cost_ = Scaled(1);  // real rows, including the fallback number of groups
-  Must(connection_, "CREATE TABLE flags AS SELECT i AS k, 'f' || (i % 3) AS f, 's' || (i % 2) AS s, "
-                    "i % 25000 AS c, (i % 101)::DECIMAL(12, 2) AS v FROM range(400000) r(i)");
+  Must(connection_,
+       "CREATE TABLE flags AS SELECT i AS k, 'f' || (i % 3) AS f, 's' || (i % 2) AS s, "
+       "i % 25000 AS c, (i % 101)::DECIMAL(12, 2) AS v FROM range(400000) r(i)");
   const std::map<std::string, TestTable> tables = {{"flags", {true, "k"}}};
   // Expressions hide the table's built-in distinct counts, as for a file scan.
   const std::string sql = "SELECT upper(f), upper(s), count(*), sum(v), avg(v) FROM flags GROUP BY 1, 2 ORDER BY 1, 2";

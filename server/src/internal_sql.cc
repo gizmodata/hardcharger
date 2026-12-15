@@ -29,7 +29,8 @@ InternalStatement BindInternalSql(duckdb_v2_connection_handle connection, std::s
   const auto& t = pieces[0].tokens;
   // Existing binds belong to the caller. Never collide with or partially rebind them.
   const bool already_bound = std::any_of(t.begin(), t.end(), [](const Token& token) {
-    return !token.Is(DUCKDB_V2_TOKEN_TYPE_STRING_LITERAL) && (token.text.starts_with('$') || token.text.starts_with('?'));
+    return !token.Is(DUCKDB_V2_TOKEN_TYPE_STRING_LITERAL) &&
+           (token.text.starts_with('$') || token.text.starts_with('?'));
   });
   std::map<std::size_t, std::string> selected;
   auto string = [&](std::size_t at) { return at < t.size() && t[at].Is(DUCKDB_V2_TOKEN_TYPE_STRING_LITERAL) &&

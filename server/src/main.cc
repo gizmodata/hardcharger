@@ -13,8 +13,8 @@
 #include <fcntl.h>
 #include <io.h>
 #elif defined(__linux__)
-#include <cerrno>
 #include <unistd.h>
+#include <cerrno>
 #endif
 
 #include <arrow/scalar.h>
@@ -1066,7 +1066,8 @@ int main(int argc, char** argv) {
           response.status = runtime.cluster->AdmissionRequest(std::string(node->as_string()), request.path, &blocked);
           // Older coordinators match the v1 response body byte for byte.
           if (response.status == 202)
-            response.headers.emplace_back("Hardcharger-Admission-Wait", blocked.resource + ":" + std::to_string(blocked.ahead));
+            response.headers.emplace_back("Hardcharger-Admission-Wait",
+                                          blocked.resource + ":" + std::to_string(blocked.ahead));
           response.body = R"({"admission":1})";
         }
         co_return response;

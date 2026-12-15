@@ -748,7 +748,8 @@ class Execution {
     if (running && part.at("state") != "running") {
       part["state"] = "running";
       changed = true;
-    } else if (!running && part.if_contains("plan") && part.at("plan") == "pass_through" && part.at("state") != "merging") {
+    } else if (!running && part.if_contains("plan") && part.at("plan") == "pass_through" &&
+               part.at("state") != "merging") {
       part["state"] = "merging";
       changed = true;
     }
@@ -879,8 +880,8 @@ namespace {
 #ifdef HARDCHARGER_TEST_HOOKS
 // A worker with this fixture holds the named plan stage until released, failed or cancelled.
 // The stage number is stable across equivalent statements. Their generated prefixes differ.
-void WaitForTestStage(const std::string& node, const std::string& query_tag, std::stop_token stop, bool streaming = false,
-                      ClusterRegistry* cluster = nullptr, const json::value* grant = nullptr) {
+void WaitForTestStage(const std::string& node, const std::string& query_tag, std::stop_token stop,
+                      bool streaming = false, ClusterRegistry* cluster = nullptr, const json::value* grant = nullptr) {
   const char* file = std::getenv("HARDCHARGER_TEST_STAGE_FILE");
   if (!file || query_tag.empty()) return;
   auto tag = json::parse(query_tag);
@@ -1347,7 +1348,8 @@ Backend::Backend(Runtime& runtime, std::shared_ptr<authz::AccessControl> access)
     chargewire_duckdb::Connection fresh;
     chargewire_duckdb::Call([&](auto* err) { return duckdb_v2_connection_create(instance(), fresh.out(), err); });
     for (const auto& [name, _] : runtime.config.duckdb) {
-      runtime.duckdb_startup[name] = chargewire_duckdb::QueryText(fresh.get(), "SELECT current_setting(" + SqlLiteral(name) + ")::VARCHAR");
+      runtime.duckdb_startup[name] =
+          chargewire_duckdb::QueryText(fresh.get(), "SELECT current_setting(" + SqlLiteral(name) + ")::VARCHAR");
     }
   }
   // Both after the init SQL, which may attach their catalogs.
@@ -1687,8 +1689,7 @@ chargewire::Principal WithoutStageClaim(chargewire::Principal principal) {
 }  // namespace
 
 Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb_v2_instance_handle instance,
-                 chargewire::Principal principal, std::string id, bool capped,
-                 authz::AccessControl* access)
+                 chargewire::Principal principal, std::string id, bool capped, authz::AccessControl* access)
     : DuckDBSession(instance, static_cast<std::size_t>(runtime.config.result_batch_rows)),
       runtime_(runtime),
       sensitive_paths_(sensitive_paths),
@@ -1700,9 +1701,8 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
       // plan check's per-statement work to an unrestricted session. One whose token
       // carries rules is held to them (as GizmoSQL 1.x does, whatever the role), so it is
       // bound. An RBAC administrator keeps its guard (it runs GRANT, CREATE USER, ...).
-      access_controlled_(access != nullptr &&
-                         !(access->catalog_rules_only() && principal_.role == "admin" &&
-                           !IdentityOf(principal_).catalog_access)),
+      access_controlled_(access != nullptr && !(access->catalog_rules_only() && principal_.role == "admin" &&
+                                                !IdentityOf(principal_).catalog_access)),
       rbac_(access != nullptr && !access->catalog_rules_only()),
       access_(access),
       instance_(instance),
@@ -2576,16 +2576,19 @@ chargewire::StatementOutcome Session::Track(StatementKind kind, const TrackedTex
   chargewire::StatementOutcome outcome;
   try {
 #ifdef HARDCHARGER_TEST_HOOKS
-    if (runtime_.cluster) WaitForTestStage(runtime_.cluster->options().node_name, request_query_tag_,
-                                           execution->fragment_cancellation.get_token(), false,
-                                           runtime_.cluster, admitted_worker ? grant : nullptr);
+    if (runtime_.cluster)
+      WaitForTestStage(runtime_.cluster->options().node_name, request_query_tag_,
+                       execution->fragment_cancellation.get_token(), false, runtime_.cluster,
+                       admitted_worker ? grant : nullptr);
 #endif
     outcome = work();
   } catch (const Error& error) {
     const std::string_view error_class = ClassifyStatementError(error.what());
     const std::string logged_error = text.Error(error.what());
-    execution->End(error.code() == ErrorCode::kStatementCancelled ? "cancelled" :
-                   error.code() == ErrorCode::kStatementTimeout ? "timeout" : "error", error_class, logged_error);
+    execution->End(error.code() == ErrorCode::kStatementCancelled ? "cancelled"
+                   : error.code() == ErrorCode::kStatementTimeout ? "timeout"
+                                                                  : "error",
+                   error_class, logged_error);
     LogFailed(id_fields, logged, logged_error);
     if (killed_) throw KilledError();
     if (read_only_function_refused_.exchange(false)) {
@@ -3528,7 +3531,8 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   }
   std::shared_ptr<void> grants;
   AdmissionWait wait;
-  wait.limit = std::chrono::seconds(settings().distribution_admission_timeout.value_or(runtime_.distribution_admission_timeout.load()));
+  wait.limit = std::chrono::seconds(
+      settings().distribution_admission_timeout.value_or(runtime_.distribution_admission_timeout.load()));
   wait.elapsed = owner->admission_elapsed;
   wait.report = [&](const std::string& node, int slots, const AdmissionBlock& blocked) {
     {
@@ -5182,7 +5186,8 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
         for (auto& worker : workers) worker.value().as_object()["engine_threads"] = nullptr;
         for (const auto& member : runtime_.cluster->Members()) {
           if (!member.threads || (member.source != "self" && !runtime_.cluster->Alive(member))) continue;
-          if (auto* worker = workers.if_contains(member.node_name)) worker->as_object()["engine_threads"] = *member.threads;
+          if (auto* worker = workers.if_contains(member.node_name))
+            worker->as_object()["engine_threads"] = *member.threads;
         }
       }
     }
@@ -5565,8 +5570,9 @@ NodeProgress TrackFragmentProgress(std::weak_ptr<Execution> execution, std::stri
   boost::json::array fragments;
   const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
   const auto parameters = InternalParameters(query);
-  for (const auto& node : nodes) fragments.push_back(boost::json::object{
-      {"node", node}, {"state", "queued"}, {"sql", sql}, {"parameters", parameters}});
+  for (const auto& node : nodes)
+    fragments.push_back(
+        boost::json::object{{"node", node}, {"state", "queued"}, {"sql", sql}, {"parameters", parameters}});
   if (auto current = execution.lock()) current->SetDistributionPart(stage,
       {{"plan", "fragments"}, {"nodes", static_cast<int64_t>(nodes.size())},
        {"state", "running"}, {"fragments", std::move(fragments)}});

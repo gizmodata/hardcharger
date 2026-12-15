@@ -126,8 +126,10 @@ TEST_F(FileSharing, CompactRangesCoverEveryFilenameOnceWithBinaryOrdering) {
     matches += (matches.empty() ? "" : " + ") + std::string("CASE WHEN ") + predicate + " THEN 1 ELSE 0 END";
   }
   // Both exact cut points, unlisted paths, repeated names and NULL.
-  const auto rows = Query(connection_, "SELECT * FROM (VALUES (NULL), (''), ('A'), ('Z''10801'), ('Z''10801'), "
-                                       "('a''10400'), ('zz')) t(filename) WHERE " + matches + " <> 1");
+  const auto rows = Query(connection_,
+                          "SELECT * FROM (VALUES (NULL), (''), ('A'), ('Z''10801'), ('Z''10801'), "
+                          "('a''10400'), ('zz')) t(filename) WHERE " +
+                              matches + " <> 1");
   ASSERT_TRUE(rows.error.empty()) << rows.error;
   EXPECT_TRUE(rows.rows.empty());
   std::reverse(files.begin(), files.end());

@@ -302,7 +302,8 @@ void PrepareLocalCluster(Loaded& loaded) {
   for (const auto& [name, value] : c.duckdb) {
     if (name == "memory_limit") continue;  // already passed by --memory-limit
     std::string variable = "HARDCHARGER_DUCKDB_" + name;
-    std::transform(variable.begin(), variable.end(), variable.begin(), [](unsigned char ch) { return std::toupper(ch); });
+    std::transform(variable.begin(), variable.end(), variable.begin(),
+                   [](unsigned char ch) { return std::toupper(ch); });
     plan->duckdb_environment.push_back(variable + "=" + value);
   }
   std::string init;
@@ -483,9 +484,8 @@ void LocalCluster::Spawn(Process& process) {
 
   const std::vector<std::string>& dropped = p.option_variables;
   auto environment = p.duckdb_environment;
-  if (std::none_of(environment.begin(), environment.end(), [](const auto& entry) {
-        return entry.starts_with("HARDCHARGER_DUCKDB_TEMP_DIRECTORY=");
-      })) {
+  if (std::none_of(environment.begin(), environment.end(),
+                   [](const auto& entry) { return entry.starts_with("HARDCHARGER_DUCKDB_TEMP_DIRECTORY="); })) {
     environment.push_back("HARDCHARGER_DUCKDB_TEMP_DIRECTORY=" + Utf8Path(w.directory / "tmp"));
   }
   // Secrets in the environment, never on a command line: the key every node shares, and an

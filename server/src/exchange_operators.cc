@@ -11,6 +11,7 @@
 #include <mutex>
 #include <stdexcept>
 
+#include <set>
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -19,18 +20,17 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
-#include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/storage/buffer_manager.hpp"
-#include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_extension_operator.hpp"
-#include "duckdb/main/client_context_state.hpp"
-#include <set>
+#include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
+#include "duckdb/storage/statistics/node_statistics.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 namespace hardcharger::exchange {
@@ -601,7 +601,8 @@ dd::unique_ptr<dd::LocalTableFunctionState> ScanInitLocal(dd::ExecutionContext&,
   return dd::make_uniq<ScanLocal>();
 }
 
-dd::unique_ptr<dd::BaseStatistics> ScanStatistics(dd::ClientContext&, const dd::FunctionData* data, dd::column_t column) {
+dd::unique_ptr<dd::BaseStatistics> ScanStatistics(dd::ClientContext&, const dd::FunctionData* data,
+                                                  dd::column_t column) {
   const auto& bind = data->Cast<ScanBind>();
   if (column >= bind.distinct.size() || bind.distinct[column] <= 0) return nullptr;
   // A sketch cannot rule out NULLs or values outside a sampled range.

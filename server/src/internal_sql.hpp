@@ -1,7 +1,7 @@
 // SQL generated for distributed execution, with large literal payloads carried as binds.
 #pragma once
-#include <boost/json.hpp>
 #include <duckdb_v2.h>
+#include <boost/json.hpp>
 #include <stop_token>
 #include <string>
 #include <string_view>

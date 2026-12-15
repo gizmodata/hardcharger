@@ -2,19 +2,19 @@
 
 #include "platform.hpp"
 
+#include <yaml-cpp/yaml.h>
 #include <boost/json.hpp>
 #include <duckdb/main/config.hpp>
-#include <yaml-cpp/yaml.h>
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
 #include <regex>
 #include <set>
-#include <fstream>
 #include <sstream>
 #include <stdexcept>
 
@@ -72,13 +72,16 @@ std::string DuckSettingName(std::string name) {
   if (option) name = option->name;
   // DuckDB uses max_memory internally. Keep the same spelling as Hardcharger.
   if (name == "max_memory") name = "memory_limit";
-  static const std::map<std::string, std::string> managed = {
-      {"access_mode", "read_only"}, {"storage_compatibility_version", "storage_version"},
-      {"max_expression_depth", "max_sql_nesting"}, {"allow_unsigned_extensions", "allow_unsigned_extensions"},
-      {"schema", "default_schema"}, {"search_path", "default_schema"},
-      {"allow_unredacted_secrets", "block_unredacted_secrets"},
-      {"profiling_mode", "capture_query_profile"}, {"enable_profiling", "capture_query_profile"},
-      {"profiling_output", "capture_query_profile"}};
+  static const std::map<std::string, std::string> managed = {{"access_mode", "read_only"},
+                                                             {"storage_compatibility_version", "storage_version"},
+                                                             {"max_expression_depth", "max_sql_nesting"},
+                                                             {"allow_unsigned_extensions", "allow_unsigned_extensions"},
+                                                             {"schema", "default_schema"},
+                                                             {"search_path", "default_schema"},
+                                                             {"allow_unredacted_secrets", "block_unredacted_secrets"},
+                                                             {"profiling_mode", "capture_query_profile"},
+                                                             {"enable_profiling", "capture_query_profile"},
+                                                             {"profiling_output", "capture_query_profile"}};
   if (auto it = managed.find(name); it != managed.end()) {
     throw std::invalid_argument("duckdb." + name + " is managed by Hardcharger. Use " + it->second + " instead");
   }
@@ -87,18 +90,18 @@ std::string DuckSettingName(std::string name) {
   static const std::set<std::string> reserved = {
       "hardcharger_require_extension_repository_opt_in", "hardcharger_delay_query_progress",
       "active_grammar_extensions", "allow_parser_override_extension", "current_dialect", "dialect_compatibility_mode",
-      "enable_external_access", "allowed_directories", "allowed_paths", "disabled_filesystems",
-      "allowed_configs", "lock_configuration", "home_directory", "file_search_path",
-      "allow_community_extensions", "allow_extension_repositories", "allow_extensions_metadata_mismatch",
-      "allow_extensions_metadata_query", "custom_extension_repository", "autoinstall_extension_repository",
-      "autoinstall_known_extensions", "autoload_known_extensions", "extension_directory", "extension_directories",
-      "extension_repository_directory", "allow_persistent_secrets",
-      "secret_directory", "default_secret_storage", "username", "password", "redact_http_logs",
+      "enable_external_access", "allowed_directories", "allowed_paths", "disabled_filesystems", "allowed_configs",
+      "lock_configuration", "home_directory", "file_search_path", "allow_community_extensions",
+      "allow_extension_repositories", "allow_extensions_metadata_mismatch", "allow_extensions_metadata_query",
+      "custom_extension_repository", "autoinstall_extension_repository", "autoinstall_known_extensions",
+      "autoload_known_extensions", "extension_directory", "extension_directories", "extension_repository_directory",
+      "allow_persistent_secrets", "secret_directory", "default_secret_storage", "username", "password",
+      "redact_http_logs",
       // Proxy URLs can include userinfo. Neither the URL nor its separate
       // credentials belong in Desktop's public list or the startup log.
-      "http_proxy", "http_proxy_username", "http_proxy_password",
-      "log_query_path", "logging_sink", "logging_storage", "enable_logging", "enable_progress_bar", "enable_progress_bar_print",
-      "enable_legacy_parser", "custom_profiling_settings", "enable_http_logging", "http_logging_output"};
+      "http_proxy", "http_proxy_username", "http_proxy_password", "log_query_path", "logging_sink", "logging_storage",
+      "enable_logging", "enable_progress_bar", "enable_progress_bar_print", "enable_legacy_parser",
+      "custom_profiling_settings", "enable_http_logging", "http_logging_output"};
   if (reserved.contains(name) || name.starts_with("debug_")) {
     throw std::invalid_argument("duckdb." + name + " is managed by Hardcharger and cannot be configured here");
   }
@@ -1405,9 +1408,8 @@ Loaded LoadConfig(int argc, char** argv) {
   if (loaded.config.config_file.empty()) {
     loaded.config.config_file = Env("HARDCHARGER_CONFIG").value_or("");
   }
-  const auto yaml = loaded.config.config_file.empty()
-                        ? std::map<std::string, std::string>{}
-                        : ReadYaml(loaded.config.config_file, loaded.config.duckdb);
+  const auto yaml = loaded.config.config_file.empty() ? std::map<std::string, std::string>{}
+                                                      : ReadYaml(loaded.config.config_file, loaded.config.duckdb);
 
   for (const auto& option : Options()) {
     std::optional<std::string> value;

@@ -3,23 +3,23 @@
 #include <duckdb/common/type_visitor.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/settings.hpp>
+#include <duckdb/parallel/task_scheduler.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/bound_expression_sql_exporter.hpp>
+#include <duckdb/planner/column_binding_map.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/expression/bound_cast_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression/bound_window_expression.hpp>
-#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/filter/conjunction_filter.hpp>
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/filter/optional_filter.hpp>
-#include <duckdb/planner/column_binding_map.hpp>
-#include <duckdb/storage/statistics/string_stats.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <duckdb/planner/operator/logical_cteref.hpp>
-#include <duckdb/parallel/task_scheduler.hpp>
 #include <duckdb/planner/operator/logical_distinct.hpp>
 #include <duckdb/planner/operator/logical_expression_get.hpp>
 #include <duckdb/planner/operator/logical_limit.hpp>
@@ -29,7 +29,7 @@
 #include <duckdb/planner/operator/logical_top_n.hpp>
 #include <duckdb/planner/operator/logical_window.hpp>
 #include <duckdb/planner/planner.hpp>
-#include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/storage/statistics/string_stats.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -1791,9 +1791,11 @@ std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct, bool align_dist
   // EXCEPT may need the DISTINCT rows on the same task as matching rows
   // from its other side. Repartition before dropping duplicates. Each task
   // then has every occurrence of a row, including any NULLs in that row.
-  const bool align = align_distinct && plain && On("local") &&
+  const bool align =
+      align_distinct && plain && On("local") &&
       std::all_of(distinct.distinct_targets.begin(), distinct.distinct_targets.end(), [](const auto& target) {
-        return target->GetExpressionClass() == dd::ExpressionClass::BOUND_COLUMN_REF && BinarySetColumn(target->GetReturnType());
+        return target->GetExpressionClass() == dd::ExpressionClass::BOUND_COLUMN_REF &&
+               BinarySetColumn(target->GetReturnType());
       });
   std::vector<Alt> alts;
   for (const auto& alt : Place(child)) {
@@ -1839,12 +1841,15 @@ std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct, bool align_dist
 }
 
 std::vector<Alt> Placer::Except(dd::LogicalOperator& op) {
-  if (!On("except") || op.Cast<dd::LogicalSetOperation>().setop_all || !On("colocated") || !On("hash") || !On("local") ||
-      op.children.size() != 2 || op.types.empty()) return AllSingle(op);
+  if (!On("except") || op.Cast<dd::LogicalSetOperation>().setop_all || !On("colocated") || !On("hash") ||
+      !On("local") || op.children.size() != 2 || op.types.empty())
+    return AllSingle(op);
   if (!dd::Settings::Get<dd::DefaultCollationSetting>(context_).empty() ||
-      !std::all_of(op.types.begin(), op.types.end(), BinarySetColumn)) return AllSingle(op);
+      !std::all_of(op.types.begin(), op.types.end(), BinarySetColumn))
+    return AllSingle(op);
   for (auto& child : op.children) {
-    if (child->types != op.types || !std::all_of(child->types.begin(), child->types.end(), BinarySetColumn)) return AllSingle(op);
+    if (child->types != op.types || !std::all_of(child->types.begin(), child->types.end(), BinarySetColumn))
+      return AllSingle(op);
   }
   // Plan each child once, even for a chain of EXCEPTs. Keep the asking
   // node's alternatives alongside the fully partitioned one.

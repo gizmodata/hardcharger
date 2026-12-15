@@ -56,8 +56,10 @@ class QueryProgress {
       } else if (const auto* wait = d.if_contains("admission"); wait && wait->is_object()) {
         const auto& detail = wait->as_object();
         const auto* resource = detail.if_contains("resource");
-        line << "Waiting for " << (resource && *resource == "memory" ? "memory" :
-                                   resource && *resource == "slots" ? "worker slots" : "capacity");
+        line << "Waiting for "
+             << (resource && *resource == "memory"  ? "memory"
+                 : resource && *resource == "slots" ? "worker slots"
+                                                    : "capacity");
         if (const auto* node = detail.if_contains("node"); node && node->is_string()) {
           line << " on ";
           for (unsigned char c : node->as_string()) line << (c >= 32 && c < 127 ? static_cast<char>(c) : '?');

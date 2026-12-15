@@ -1649,8 +1649,9 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
       // A concurrent commit invalidates the entire attempt, including any
       // decisions made from its old snapshot, even for disjoint writes.
       const auto meta = shared_by_servers() ? "hardcharger_rbac.meta" : T("meta");
-      std::string update = "UPDATE " + meta + " SET value = $1 WHERE key = 'data_version' "
-                                               "AND CAST(value AS BIGINT) = $2 RETURNING value";
+      std::string update = "UPDATE " + meta +
+                           " SET value = $1 WHERE key = 'data_version' "
+                           "AND CAST(value AS BIGINT) = $2 RETURNING value";
       if (shared_by_servers()) {
         // An attached UPDATE can count matched rows even when a PostgreSQL
         // trigger suppressed the change. Ask PostgreSQL what it wrote.
@@ -1687,8 +1688,7 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
       // can therefore fail before we reach the version update. Retry only
       // when another writer actually advanced the version.
       const bool duplicate = last.message().find("duplicate key value violates unique constraint") != std::string::npos;
-      if (!shared_by_servers() || !base || (!version_mismatch && !duplicate))
-        return last;
+      if (!shared_by_servers() || !base || (!version_mismatch && !duplicate)) return last;
       ARROW_ASSIGN_OR_RAISE(auto current, Redacted(VersionLocked()));
       if (current <= base) return last;
     }
