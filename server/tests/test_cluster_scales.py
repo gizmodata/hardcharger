@@ -372,6 +372,37 @@ def test_shared_join_ranges_need_two_eligible_sources(three, tmp_path):
     assert same_as_one_node(client=client, sql=joined, settings=BY_ROWS).get("distribution")
 
 
+def test_join_columns_share_a_footer_sample_but_keep_their_own_bounds(three, tmp_path):
+    _, client = three
+    # The last file has only NULLs in the second column. Its name also
+    # exercises SQL quoting and the delimiter used for packed bounds.
+    other = '"offset\'#value"'
+    with duckdb.connect() as writer:
+        for part in range(6):
+            writer.execute(query=f"COPY (SELECT range AS i, CASE WHEN range < 25000 THEN range + 50001 END AS {other} "
+                                 f"FROM range({part * 5000}, {(part + 1) * 5000})) "
+                                 f"TO '{tmp_path / f'part-{part}.parquet'}' (FORMAT PARQUET)")
+    source = f"read_parquet('{tmp_path / 'part-*.parquet'}')"
+    sql = (f"SELECT sum(a.i) FROM {source} a JOIN {source} b ON a.i=b.i "
+           f"JOIN {source} c ON a.{other}=c.{other}")
+    client.execute(sql=BY_ROWS)
+    placement = explain(client=client, sql=sql)["placement"]
+    assert placement.count("one sample of 6 Parquet footers requested for 2 join columns") == 1
+    assert ".i: 2 of 2 sources can be read in key ranges cut at 10000, 20000" in placement
+    assert ".offset'#value: 2 of 2 sources can be read in key ranges cut at 60001, 70001" in placement
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+    # A seventh file lacks the second column. Refuse that column alone.
+    with duckdb.connect() as writer:
+        writer.execute(query=f"COPY (SELECT range AS i FROM range(30000, 35000)) "
+                             f"TO '{tmp_path / 'part-6.parquet'}' (FORMAT PARQUET)")
+    sql = sql.replace(source, f"read_parquet('{tmp_path / 'part-*.parquet'}', union_by_name=true)")
+    placement = explain(client=client, sql=sql)["placement"]
+    assert "one sample of 7 Parquet footers requested for 2 join columns" in placement
+    assert ".i: 2 of 2 sources can be read in key ranges cut at 15000, 25000" in placement
+    assert ".offset'#value: no key ranges, fewer than two of its sources have every file's bounds of it (0 of 2)" in placement
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+
+
 def test_a_files_footer_is_read_once_for_its_plans(three, tmp_path):
     """The row groups a source is cut along come from its files' footers, read when the statement is planned.
     A footer read is kept under its file's path, size and modification time: the next plans of the file read

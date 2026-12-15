@@ -346,24 +346,55 @@ std::optional<std::vector<plan::KeyBound>> ParseBounds(const std::string& text) 
 // estimate what each node would open; rows are placed by the ranges' predicates, so a file
 // that is not listed, inlined rows, deletes and inexact bounds stay correct. Nothing when
 // any file's bounds are missing, ambiguous or not whole numbers.
-std::optional<std::vector<plan::KeyBound>> FetchBounds(const PlannerContext& context, const BoundsRequest& request) {
+using BoundsAnswers = std::map<std::string, std::optional<std::vector<plan::KeyBound>>>;
+
+// A scan may join on several columns. Open its sampled footers once, as the caller,
+// keeping a separate answer for each column. Only numbers and delimiters are returned.
+// A file of NULLs has no bounds. Missing statistics refuse just the affected column.
+void FetchParquetBounds(const PlannerContext& context, const std::vector<std::string>& paths,
+                        const std::vector<const BoundsRequest*>& requests, BoundsAnswers& answers) {
   try {
-    if (request.lake.empty()) {
-      // Parquet footers. A file of NULL keys only has no bounds; a row group without
-      // statistics refuses the source.
-      std::string files;
-      for (const auto& file : request.files) files += (files.empty() ? "" : ", ") + Literal(file.path);
-      const std::string text = chargewire_duckdb::QueryText(context.connection,
-          "SELECT coalesce(string_agg(CASE WHEN n = nlo AND n = nhi AND n = nnull THEN concat_ws(',', lo, hi, greatest(rows, 1), (nulls > 0)::INTEGER, 0) "
-          "WHEN nlo = 0 AND nhi = 0 AND n = nnull AND nulls = rows AND rows > 0 THEN concat_ws(',', 0, 0, rows, 1, 1) ELSE 'x' END, ';'), '') || '|' || count(*) "
-          "FROM (SELECT min(lo) AS lo, max(hi) AS hi, sum(row_group_num_rows)::BIGINT AS rows, coalesce(sum(stats_null_count), 0)::BIGINT AS nulls, "
-          "count(*) AS n, count(lo) AS nlo, count(hi) AS nhi, count(stats_null_count) AS nnull FROM ("
-          "SELECT try_cast(stats_min_value AS BIGINT) AS lo, try_cast(stats_max_value AS BIGINT) AS hi, file_name, row_group_num_rows, stats_null_count "
-          "FROM parquet_metadata([" + files + "]) WHERE path_in_schema = " + Literal(request.key) + ") GROUP BY file_name)");
-      const auto bar = text.rfind('|');
-      if (bar == std::string::npos || text.substr(bar + 1) != std::to_string(request.files.size())) return std::nullopt;
-      return ParseBounds(text.substr(0, bar));
+    std::string files, columns, aggregates;
+    for (const auto& path : paths) files += (files.empty() ? "" : ", ") + Literal(path);
+    for (const auto* request : requests) {
+      const std::string name = Literal(request->key);
+      columns += (columns.empty() ? "" : ", ") + name;
+      if (!aggregates.empty()) aggregates += ", ";
+      aggregates += "coalesce(string_agg(packed_bounds, ';')";
+      if (requests.size() > 1) aggregates += " FILTER (WHERE path_in_schema = " + name + ")";
+      aggregates += ", '')";
     }
+    const std::string by_column = requests.size() > 1 ? ", path_in_schema" : "";
+    const auto text = chargewire_duckdb::QueryText(
+        context.connection, "SELECT concat_ws('#', " + aggregates +
+                                ") FROM (SELECT CASE WHEN n = nlo AND n = nhi AND n = nnull THEN concat_ws(',', lo, "
+                                "hi, greatest(rows, 1), (nulls > 0)::INTEGER, 0) "
+                                "WHEN nlo = 0 AND nhi = 0 AND n = nnull AND nulls = rows AND rows > 0 THEN "
+                                "concat_ws(',', 0, 0, rows, 1, 1) ELSE 'x' END AS packed_bounds" +
+                                by_column +
+                                " FROM (SELECT min(lo) AS lo, max(hi) AS hi, sum(row_group_num_rows)::BIGINT AS rows, "
+                                "coalesce(sum(stats_null_count), 0)::BIGINT AS nulls, "
+                                "count(*) AS n, count(lo) AS nlo, count(hi) AS nhi, count(stats_null_count) AS nnull" +
+                                by_column +
+                                " FROM ("
+                                "SELECT try_cast(stats_min_value AS BIGINT) AS lo, try_cast(stats_max_value AS BIGINT) "
+                                "AS hi, file_name, row_group_num_rows, stats_null_count" +
+                                by_column + " FROM parquet_metadata([" + files + "]) WHERE path_in_schema IN (" +
+                                columns + ")) GROUP BY file_name" + by_column + "))");
+    const auto packed = Fields(text, '#');
+    if (packed.size() != requests.size()) return;
+    for (size_t i = 0; i < requests.size(); ++i) {
+      auto parsed = ParseBounds(packed[i]);
+      if (parsed && parsed->size() == paths.size()) answers[requests[i]->id] = std::move(parsed);
+    }
+  } catch (const std::exception&) {
+    // Optional placement hints. Read failures leave these columns unranged.
+  }
+}
+
+std::optional<std::vector<plan::KeyBound>> FetchLakeBounds(const PlannerContext& context,
+                                                           const BoundsRequest& request) {
+  try {
     // A DuckLake's catalog holds every data file's bounds: no file is opened. The table's
     // and the column's ids first: literal ids let the catalog database filter its own tables.
     const std::string metadata = "\"" + dd::StringUtil::Replace("__ducklake_metadata_" + request.lake, "\"", "\"\"") + "\"";
@@ -1206,8 +1237,9 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
     int family = 0;
   };
   std::map<uint64_t, std::vector<Ranged>> ranged;  // by the scan's table index, in this pass
-  std::map<std::string, std::optional<std::vector<plan::KeyBound>>> bounds;
+  BoundsAnswers bounds;
   std::vector<BoundsRequest> bounds_wanted;
+  std::string bounds_notes;  // for EXPLAIN: shared footer reads across all planning passes
   // A source of Parquet files (read_parquet, a DuckLake table) too few or too uneven to share
   // out whole is shared out by its rows' numbers in their files, cut by the files' row
   // groups: asked for between passes like the bounds, by the files' paths.
@@ -1851,17 +1883,29 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
       return;
     }
     const auto wanted = bounds_wanted;
+    std::map<std::vector<std::string>, std::vector<const BoundsRequest*>> parquet;
     for (const auto& request : wanted) {
-      if (bounds.count(request.id)) continue;
+      if (!bounds.emplace(request.id, std::nullopt).second) continue;
+      if (request.lake.empty()) {
+        std::vector<std::string> paths;
+        for (const auto& file : request.files) paths.push_back(file.path);
+        parquet[std::move(paths)].push_back(&request);
+        continue;
+      }
       // A lake's bounds are in its catalog's own tables, which are the server's to read, not
       // the caller's. What comes back is safe to show the caller: a bound of a key the
       // caller's checked statement reads (a join key: SELECT on it was required), of a table
       // no row or masking policy applies to for them (the planning stops before this
       // otherwise), so a value of a row they may read at this snapshot or an earlier one.
-      // A Parquet source's footers are read as the caller, who reads those files anyway.
-      std::optional<authz::RbacSessionState::BypassScope> own;
-      if (!request.lake.empty()) own.emplace(client);
-      bounds[request.id] = FetchBounds(context, request);
+      authz::RbacSessionState::BypassScope own(client);
+      bounds[request.id] = FetchLakeBounds(context, request);
+    }
+    for (const auto& [paths, requests] : parquet) {
+      if (requests.size() > 1) {
+        bounds_notes += "one sample of " + std::to_string(paths.size()) + " Parquet footers requested for " +
+                        std::to_string(requests.size()) + " join columns\n";
+      }
+      FetchParquetBounds(context, paths, requests, bounds);
     }
     // A lake still to pin is planned again anyway.
     if (lakes_to_pin.empty() && tables_to_pin.empty()) pass();
@@ -2087,7 +2131,7 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
   for (const auto& table : asked_node_tables)
     out.placement += table + ": an Iceberg table read AT a TIMESTAMP, by the asking node\n";
   for (const auto& [name, note] : iceberg_notes) out.placement += note;
-  out.placement += cte_notes + range_notes + ndv_notes;
+  out.placement += cte_notes + bounds_notes + range_notes + ndv_notes;
   for (const auto& stage : stages.stages) {
     if (!stage.filter) {
       out.fragment_sql = stage.task_sql[0];

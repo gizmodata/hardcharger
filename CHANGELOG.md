@@ -145,6 +145,8 @@ own changelog in `python/CHANGELOG.md`.
   the same plan and snapshot. Each column still has its own distinct count.
 - When only one source in a join can use matching ranges, the planner
   skips the Parquet footer or DuckLake catalog lookup for those ranges.
+  Join columns that need the same Parquet files share one footer sample.
+  `EXPLAIN DISTRIBUTED` shows how many columns shared each sample.
 - Startup checks ownership and name holders through PostgreSQL's object
   indexes while registering large catalogs. The [first-start benchmark](server/tests/bench_rbac_startup.py)
   measures startup and scan counts at 30,000 and one million names.
