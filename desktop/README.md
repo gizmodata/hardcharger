@@ -154,7 +154,9 @@ minimizes the dashboard, reopens the existing instance and verifies a clean shut
   sign the packages with the `TAURI_SIGNING_PRIVATE_KEY` secret (desktop.yml), and
   `.github/scripts/updater_feed.py` verifies them before the release job writes the feed.
   `HARDCHARGER_DESKTOP_UPDATE_FEED` points the app at another feed for testing; its packages
-  must still carry a valid signature.
+  must still carry a valid signature. On Linux, installing a signed `.deb`
+  updates system files. The updater requests administrator privileges with
+  `pkexec` and can fall back to `sudo`. Administrators manage CA trust separately.
 - Settings groups, option names, defaults, and descriptions come from the bundled server's
   `--print-options-json`. Custom values are type-checked before saving; the server performs
   semantic validation at its next start. Settings can change while the server is stopped.

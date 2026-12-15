@@ -43,7 +43,8 @@ for _ in {1..20}; do
     sleep 1
 done
 [[ -n $workspace ]] || { echo "SQL workspace did not open"; exit 1; }
-xdotool getwindowname "$workspace" | grep -q 'SQL Workspace'
+title=$(xdotool getwindowname "$workspace")
+[[ $title == *"SQL Workspace"* ]] || { echo "Unexpected workspace title"; exit 1; }
 xdotool windowactivate --sync "$workspace"
 sleep 2
 xdotool key --clearmodifiers ctrl+minus
@@ -70,7 +71,10 @@ fi
 # A second launch must reveal the first instance even without a tray.
 timeout 30 "$1" > "$work/second-launch.log" 2>&1
 # Activating a minimized window ourselves would hide a broken second launch.
-restored() { xdotool search --onlyvisible --name '^Hardcharger$' 2>/dev/null | grep -Fxq "$window"; }
+restored() {
+    # Drain the full list so a second match cannot give xdotool SIGPIPE under pipefail.
+    xdotool search --onlyvisible --name '^Hardcharger$' 2>/dev/null | grep -Fx "$window" >/dev/null
+}
 for _ in {1..30}; do
     if restored; then break; fi
     sleep 0.2
