@@ -11,7 +11,7 @@ own changelog in `python/CHANGELOG.md`.
 
 - **Hardcharger Desktop for Linux (Preview)** includes DEB and AppImage downloads
   for x86-64-v3 and Arm64, signed in-app updates, a dashboard that stays accessible
-  without a system tray, and an optional system trust prompt for local TLS.
+  without a system tray, and administrator-managed certificate trust for local TLS.
   Packaging tests open the SQL workspace and check zoom shortcuts in both windows.
   See the [Linux installation guide](docs/desktop-app.md#install-on-linux).
   [#82](https://github.com/gizmodata/hardcharger/issues/82)
@@ -113,9 +113,9 @@ own changelog in `python/CHANGELOG.md`.
   `hardcharger.race_max_rows` to override it, or use `0` to disable the upper bound.
 - Retryable distributed scans and top-N queries can run alongside other
   work when reserving a fallback slot for every worker would block them.
-  Under pressure, each eligible gather reader keeps one spare slot.
-  When covering every worker failure would exceed the 64-slot limit,
-  a read can still run without spares if only its base work fits.
+  Under pressure, each eligible streaming gather reader keeps one spare slot.
+  When full recovery would exceed 64 simultaneous parts per statement on
+  one node, a read can still run without spares if only its base work fits.
   [#136](https://github.com/gizmodata/hardcharger/issues/136)
 - For correlated aggregates over Parquet such as TPC-H Q17, the distributed
   planner can skip a redundant scan when both sides read the same unfiltered

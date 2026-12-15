@@ -15,7 +15,9 @@ You need Helm, kubectl, the Hardcharger CLI and a Kubernetes cluster with a
 default storage class. The pods need access to the image registries and
 DuckDB's signed extension repository. Allow 2 GiB for PostgreSQL and 10 GiB
 for MinIO, or set `quickstart.postgres.size` and `quickstart.minio.size`
-at install time.
+at install time. If the quickstart Secret is absent, Helm needs permission
+to `get` the two named PersistentVolumeClaims in the release namespace.
+For the release below these are `data-lake-hc-pg-0` and `data-lake-hc-s3-0`.
 
 Run from the repository root. Check the current Kubernetes context first.
 
@@ -71,8 +73,10 @@ credentials. Restrict access to the namespace's Secrets and Helm release
 records. Rendering the chart offline generates fresh credentials.
 
 The StatefulSets retain their volume claims after `helm uninstall`. Removing
-the release also removes the generated Secrets. Do not reinstall over old
-claims with fresh credentials. To discard the entire demo, including the
+the release also removes the generated Secrets. A new installation stops
+if it finds either old claim without the matching quickstart Secret.
+Restore that Secret to reuse the data or choose a new release name to
+start with fresh volumes. To discard the entire demo, including the
 data, stop the port forward and delete the dedicated namespace.
 
 ```bash

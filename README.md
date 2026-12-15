@@ -3320,10 +3320,11 @@ it keeps a node in the cluster while running its client queries locally by defau
   mints a throwaway cluster CA and node certificates at each start (keys 0600, the CA's key
   deleted once the certificates are made), and every worker listens on 127.0.0.1 only, on
   ports it picks. Each node gets a fair share of the threads and memory. The workers stop
-  when the server stops, crashes included. Unless you set a separate spill directory,
-  the cluster keeps its files in `--local-cluster-directory`
-  (default: `<database>-local-cluster` beside a database file): a folder and a log per
-  node, the certificates and the sample lakes. As an unrestricted administrator,
+  when the server stops, crashes included. The cluster keeps a folder and log per
+  node, the certificates and the sample lakes in `--local-cluster-directory`.
+  For a persistent database the default is `<database>-local-cluster` beside the
+  database file. An explicit `duckdb.temp_directory` changes only where the nodes
+  spill, with a separate subdirectory for each node. As an unrestricted administrator,
   `SELECT * FROM hardcharger_local_cluster()` lists the processes,
   `SELECT * FROM hardcharger_local_cluster_stop('node-3')` stops a worker (add `'kill'` to
   kill it as a crash would), `SELECT * FROM hardcharger_local_cluster_start('node-3')` starts
