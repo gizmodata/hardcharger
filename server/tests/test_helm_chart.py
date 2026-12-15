@@ -49,10 +49,13 @@ def test_duckdb_settings_are_passed_to_each_pod():
     assert env["HARDCHARGER_DUCKDB_PRESERVE_INSERTION_ORDER"] == "false"
 
 
-def test_duckdb_values_file_preserves_scalar_settings(tmp_path):
+def test_values_file_preserves_scalar_environment_settings(tmp_path):
     # Helm can load numbers from YAML as floats even when --set would give an integer.
     values = tmp_path / "settings.yaml"
     values.write_text(data="""server:
+  extraEnv:
+    MAX_INGEST_MESSAGE_BYTES: 134217728
+    MAX_SESSIONS: "000123"
   duckdb:
     ordered_aggregate_threshold: 1000000
     memory_limit: 107374182400
@@ -63,6 +66,10 @@ def test_duckdb_values_file_preserves_scalar_settings(tmp_path):
     out = helm("template", "demo", str(object=CHART), "--values", str(object=values),
                "--show-only", "templates/statefulset.yaml")
     env = env_of(statefulset=yaml.safe_load(stream=out))
+    ingest_limit = env["HARDCHARGER_MAX_INGEST_MESSAGE_BYTES"]
+    assert re.fullmatch(pattern=r"-?\d+", string=ingest_limit)
+    assert ingest_limit == "134217728"
+    assert env["HARDCHARGER_MAX_SESSIONS"] == "000123"
     assert env["HARDCHARGER_DUCKDB_ORDERED_AGGREGATE_THRESHOLD"] == "1000000"
     assert env["HARDCHARGER_DUCKDB_MEMORY_LIMIT"] == "107374182400"
     assert env["HARDCHARGER_DUCKDB_INDEX_SCAN_PERCENTAGE"] == "0.0025"

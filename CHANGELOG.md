@@ -189,7 +189,8 @@ own changelog in `python/CHANGELOG.md`.
 - Local clusters give each node a separate spill directory below an explicit
   `duckdb.temp_directory`. Startup errors retain file names and port numbers
   that contain digits used in DuckDB settings. [#113](https://github.com/gizmodata/hardcharger/issues/113)
-- The Helm chart renders whole DuckDB values as decimal integers. Quickstart
+- The Helm chart renders whole numbers in `server.duckdb` and `server.extraEnv`
+  as decimal integers so large byte limits pass startup validation. Quickstart
   stops with recovery instructions if an earlier installation left data
   volumes without their matching Secret. [#117](https://github.com/gizmodata/hardcharger/issues/117)
 - Local clusters choose exchange, client and cluster ports together. An

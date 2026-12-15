@@ -199,16 +199,12 @@ spec:
             {{- if hasKey $.Values.server.extraEnv $variable }}
             {{- fail (printf "set server.duckdb.%s or server.extraEnv.%s, not both" $name $variable) }}
             {{- end }}
-            {{- /* Values files can yield float64. Keep whole numbers in decimal without narrowing to int64. */}}
-            {{- if and (kindIs "float64" $value) (eq $value (floor $value)) }}
-            {{- $value = printf "%.0f" $value }}
-            {{- end }}
             - name: HARDCHARGER_{{ $variable }}
-              value: {{ $value | quote }}
+              value: {{ include "hardcharger.envValue" $value }}
             {{- end }}
             {{- range $name, $value := .Values.server.extraEnv }}
             - name: HARDCHARGER_{{ $name }}
-              value: {{ $value | quote }}
+              value: {{ include "hardcharger.envValue" $value }}
             {{- end }}
           volumeMounts:
             - name: init-sql

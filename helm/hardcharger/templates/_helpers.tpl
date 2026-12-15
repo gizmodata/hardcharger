@@ -1,3 +1,12 @@
+{{/* Values files may supply float64. Integer options reject exponential notation. */}}
+{{- define "hardcharger.envValue" -}}
+{{- if and (kindIs "float64" .) (eq . (floor .)) -}}
+{{- printf "%.0f" . | quote -}}
+{{- else -}}
+{{- . | quote -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "hardcharger.name" -}}
 {{- .Chart.Name -}}
 {{- end -}}

@@ -90,6 +90,9 @@ only adds the Kubernetes resources around them.
 | `extraVolumes`, `extraVolumeMounts` | `[]` | Mounted by every node (shared storage, credentials) |
 | `service.type` | `ClusterIP` | The clients' Service on `server.port`; sessions stick to a node |
 
+Quote integers larger than 2^53 in `server.duckdb` and `server.extraEnv` to preserve every
+digit. Helm can round unquoted values while reading a values file.
+
 Nodes exchange rows directly on `cluster.exchangePort` by default. To exchange them through
 object storage instead (nodes that can't reach each other, or in different zones), set the
 server options through `server.extraEnv`, and the storage's credentials as DuckDB secrets in
