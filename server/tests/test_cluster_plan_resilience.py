@@ -917,32 +917,58 @@ def tpch_three(launcher):
 def test_a_worker_killed_while_it_sends_through_a_hash_exchange_costs_a_retry(tpch_three):
     nodes, client = tpch_three
     # Every node sends its share of the lines by order (no node has all of an order's lines); the node that
-    # gets an order counts it whole. The lines are slow to make, so the sending stage runs for seconds.
+    # gets an order counts it whole. Slow the scan to leave time to observe the sending stage.
     sql = (f"SELECT l_orderkey, count(*) AS n, sum(l_quantity) AS q FROM lineitem WHERE {SLOW_LINES} "
            f"GROUP BY l_orderkey ORDER BY n DESC, q DESC, l_orderkey LIMIT 10")
-    expected = one_node(client, sql)
+    expected = one_node(client=client, sql=sql)
     client.execute(sql="SET hardcharger.distribution='force'")
-    placement = explain(client, sql)["placement"]
+    placement = explain(client=client, sql=sql)["placement"]
     assert "on every node -> hash" in placement.splitlines()[0], placement
     rows, doc = run_query(session=client, sql=sql)
     assert_same_result(expected=expected, actual=rows)
-    sending = [s["stage"] for s in doc["distribution"]["stages"] if s["kind"] == "exchange"][0]
-    ms = max(f["duration_ms"] for f in doc["distribution"]["fragments"] if f["stage"] == sending and f["node"] == "node-c")
-    # Killed half way through its share: what it sent is in the other nodes' partitions, the rest never comes.
-    killer = threading.Timer(ms / 2000, lambda: nodes[2].running.process.kill())
-    killer.start()
-    rows, doc = run_query(session=client, sql=sql + " -- after the kill")
-    killer.join()
-    assert_same_result(expected=expected, actual=rows)
-    assert lost_logs(nodes[0]), "the statement was not run again without node-c"
-    assert lost_logs(nodes[0])[-1]["lost"] == "node-c"
-    assert last_run_nodes(doc) == ["node-a", "node-b"], doc["distribution"]
-    workers = watchers(nodes[:2])
+    stage_on_worker(document=doc, kind="exchange")
+    # A timer based on the first run can fire after a faster repeat has finished.
+    # Watch node-c's live exchange instead. Its byte counter excludes heartbeats
+    # and control frames. The optional object-store harness buffers batches until
+    # commit, so watch for a pinned producer in an active stage in that mode.
+    watcher = nodes[2].running.admin()
     try:
-        assert eventually(check=lambda: all(not busy(w) and exchange_stages(w)[0] == 0 for w in workers), timeout=10 * TIMEOUT_SCALE), \
-            [(busy(w), exchange_stages(w)) for w in workers]
+        endpoint = "hardcharger_cluster_exchange_endpoint()"
+        assert eventually(check=lambda: exchange_stages(watcher=watcher)[0] == 0)
+        before = watcher.rows(sql=f"SELECT bytes_sent, endpoint = '' AS object_store FROM {endpoint}")[0]
+        if before["object_store"]:
+            producing = "(SELECT running_fragments > 0 FROM hardcharger_cluster_members() WHERE this_node)"
+        else:
+            assert before["bytes_sent"] > 0
+            producing = f"bytes_sent > {before['bytes_sent']}"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            repeat = pool.submit(run_query, session=client, sql=sql + " -- kill during exchange")
+            deadline = time.monotonic() + 60 * TIMEOUT_SCALE
+            while not repeat.done() and time.monotonic() < deadline:
+                if watcher.scalar(sql=f"SELECT stages > 0 AND {producing} FROM {endpoint}"):
+                    nodes[2].running.process.kill()
+                    nodes[2].running.process.wait(timeout=10 * TIMEOUT_SCALE)
+                    break
+                time.sleep(0.01)
+            else:
+                if repeat.done():
+                    repeat.result()  # surface an execution failure before diagnosing a missed stage
+                pytest.fail(reason="did not observe node-c producing the hash exchange")
+            rows, doc = repeat.result(timeout=180 * TIMEOUT_SCALE)
     finally:
-        close_all(workers)
+        close_all(sessions=[watcher])
+    assert_same_result(expected=expected, actual=rows)
+    retries = lost_logs(node=nodes[0])
+    assert [(r["lost"], r["attempt"]) for r in retries] == [("node-c", "1")]
+    assert any(stage.get("attempt") == 2 for stage in doc["distribution"]["stages"])
+    stage_on_worker(document=doc, kind="exchange")
+    assert last_run_nodes(doc=doc) == ["node-a", "node-b"]
+    workers = watchers(nodes=nodes[:2])
+    try:
+        assert eventually(check=lambda: all(not busy(watcher=w) and exchange_stages(watcher=w)[0] == 0 for w in workers),
+                          timeout=10 * TIMEOUT_SCALE), [(len(busy(watcher=w)), exchange_stages(watcher=w)) for w in workers]
+    finally:
+        close_all(sessions=workers)
 
 
 def test_a_limit_ends_the_stages_of_a_hash_exchange_on_every_node(tpch_three):

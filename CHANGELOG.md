@@ -157,6 +157,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- The hash exchange retry test now waits for a worker to send data before
+  stopping it. A faster repeat could previously finish before the timed
+  stop and report a missing retry.
 - SQL Monitor counts time waiting for workers as execution time. The local
   queue duration stays fixed once the statement starts, even while its
   status shows **Queued** for workers.
