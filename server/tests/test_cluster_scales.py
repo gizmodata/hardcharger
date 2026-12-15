@@ -292,7 +292,7 @@ def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path, launc
         assert sum("雪" in path for path in parameters.values()) == 2
         for session in sessions:
             profile = session.rows(sql="EXPLAIN ANALYZE " + actual["sql"], parameters=parameters)
-            text = "\n".join(str(v) for row in profile for v in row.values())
+            text = "\n".join(str(object=v) for row in profile for v in row.values())
             read = re.findall(pattern=r"Total Files Read:\s*(\d+)", string=text)
             if ducklake:
                 assert read == ["352"]

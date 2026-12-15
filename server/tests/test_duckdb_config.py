@@ -18,7 +18,7 @@ def test_setting_precedence_and_effective_values(launcher, tmp_path):
   temp_directory: scratch=space
   max_memory: 512MiB
 """, encoding="utf-8")
-    running = launcher.start(args=["--config", str(config), "--duckdb", "worker_threads=3",
+    running = launcher.start(args=["--config", str(object=config), "--duckdb", "worker_threads=3",
                                    "--duckdb=default_order=DESC", "--duckdb", "threads=4"],
                              env={"HARDCHARGER_DUCKDB_THREADS": "2",
                                   "HARDCHARGER_DUCKDB_PRESERVE_INSERTION_ORDER": "false"})
@@ -27,9 +27,9 @@ def test_setting_precedence_and_effective_values(launcher, tmp_path):
                 "memory_limit": "512.0 MiB", "default_order": "DESC"}
     rows = session.rows(sql="SELECT name, value, scope, settable, env_var, cli_flag FROM hardcharger_settings() "
                             "WHERE name LIKE 'hardcharger.duckdb.%'")
-    assert {r["name"].split(".")[-1]: r["value"] for r in rows} == expected
+    assert {r["name"].split(sep=".")[-1]: r["value"] for r in rows} == expected
     for row in rows:
-        name = row["name"].split(".")[-1]
+        name = row["name"].split(sep=".")[-1]
         assert row["scope"] == "STARTUP" and not row["settable"]
         assert row["env_var"] == "HARDCHARGER_DUCKDB_" + name.upper() and row["cli_flag"] == "--duckdb"
         assert session.scalar(sql=f"SELECT current_setting('{name}')::VARCHAR") == expected[name]
@@ -41,7 +41,7 @@ def test_setting_precedence_and_effective_values(launcher, tmp_path):
 def test_desktop_list_and_init_sql(launcher, tmp_path):
     config = tmp_path / "server.yaml"
     config.write_text(data=json.dumps(obj={"duckdb": ["threads=2", "preserve_insertion_order=false"]}), encoding="utf-8")
-    server = launcher.start(args=["--config", str(config), "--init-sql-commands", "SET GLOBAL threads=3"])
+    server = launcher.start(args=["--config", str(object=config), "--init-sql-commands", "SET GLOBAL threads=3"])
     assert server.admin().scalar(sql="SELECT value FROM hardcharger_settings() WHERE name='hardcharger.duckdb.threads'") == "3"
     schema = json.loads(s=subprocess.run(args=[str(object=BINARY), "--print-options-json"], check=True,
                                          capture_output=True, text=True, timeout=30).stdout)
@@ -107,7 +107,7 @@ def test_use_server_option(setting, option):
 def test_aliases_and_invalid_values_are_refused_without_echoing_values(tmp_path):
     config = tmp_path / "server.yaml"
     config.write_text(data="duckdb:\n  Profile_Output: private-canary\n", encoding="utf-8")
-    refused(args=["--config", str(config)],
+    refused(args=["--config", str(object=config)],
             message="duckdb.profiling_output is managed by Hardcharger. Use capture_query_profile instead")
     refused(args=[], env={"HARDCHARGER_DUCKDB_USER": "private-canary"},
             message="duckdb.username is managed by Hardcharger and cannot be configured here")
@@ -121,13 +121,13 @@ def test_aliases_and_invalid_values_are_refused_without_echoing_values(tmp_path)
         refused(args=["--duckdb", name + "=private-canary"], message="invalid value for duckdb." + name)
     refused(args=["--duckdb", "worker_threads=0"], message="invalid value for duckdb.threads")
     config.write_text(data="duckdb:\n  threads: [private-canary]\n", encoding="utf-8")
-    refused(args=["--config", str(config)], message="duckdb.threads needs a scalar value")
+    refused(args=["--config", str(object=config)], message="duckdb.threads needs a scalar value")
     config.write_text(data="duckdb:\n  threads: 2\n  worker_threads: private-canary\n", encoding="utf-8")
-    refused(args=["--config", str(config)], message="duplicate setting for duckdb.threads")
+    refused(args=["--config", str(object=config)], message="duplicate setting for duckdb.threads")
 
 
 def test_local_cluster_splits_machine_settings_before_open(launcher, tmp_path):
-    running = launcher.start(args=["--local-cluster", "2", "--local-cluster-directory", str(tmp_path / "local"),
+    running = launcher.start(args=["--local-cluster", "2", "--local-cluster-directory", str(object=tmp_path / "local"),
                                    "--duckdb", "threads=6", "--duckdb", "max_memory=2GiB",
                                    "--duckdb", "preserve_insertion_order=false"],
                              env={"HARDCHARGER_DUCKDB_WORKER_THREADS": "8",

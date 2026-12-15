@@ -202,7 +202,7 @@ def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path
     live, two optional) only if the second can give up its recovery slots."""
     assert_test_hooks()
     hold = tmp_path / "hold-stage"
-    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(hold), "HARDCHARGER_MEMORY_LIMIT": "2GiB"})
+    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(object=hold), "HARDCHARGER_MEMORY_LIMIT": "2GiB"})
     slow, fast = [nodes[0].running.admin() for _ in range(2)]
     try:
         files = files_of(tmp_path=tmp_path, rows=250_000)
@@ -253,7 +253,7 @@ def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path
 def test_replacing_a_range_preserves_node_call_text_in_paths(launcher, tmp_path):
     assert_test_hooks()
     hold = tmp_path / "hold-stage"
-    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(hold)})
+    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(object=hold)})
     client = nodes[0].running.admin()
     try:
         source = tmp_path / "source.parquet"
@@ -284,7 +284,7 @@ def test_a_gather_losing_a_worker_uses_only_the_recovery_it_reserved(launcher, t
     With no retries left the gather must keep the full grant and run alone."""
     assert_test_hooks()
     hold = tmp_path / "hold-stage"
-    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(hold)})
+    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(object=hold)})
     client = nodes[0].running.admin()
     try:
         files = files_of(tmp_path=tmp_path, rows=50_000)
@@ -587,7 +587,7 @@ def test_attempt_cancel_survives_worker_query_start(launcher, tmp_path):
     """Only the reservation cancel reaches node-c. No client cancel or session close can rescue it."""
     assert_test_hooks()
     control = tmp_path / "hold-stage"
-    nodes = plan_cluster(launcher=launcher, args=["--memory-limit", "512MiB"], env={STAGE_FILE: str(control)})
+    nodes = plan_cluster(launcher=launcher, args=["--memory-limit", "512MiB"], env={STAGE_FILE: str(object=control)})
     first, second = nodes[0].running.admin(), nodes[2].running.admin()
     monitors = watchers(nodes=nodes)
     try:
@@ -605,7 +605,7 @@ def test_attempt_cancel_survives_worker_query_start(launcher, tmp_path):
         done = first.wait_done(statement_id=statement, timeout=10 * TIMEOUT_SCALE)
         assert any(r.get("message") == "test hook: delivered attempt cancel" for r in nodes[2].running.log_records())
         assert done["state"] in ("failed", "cancelled"), done["state"]
-        assert "cancel" in str(done.get("error")).lower(), done.get("error")
+        assert "cancel" in str(object=done.get("error")).lower(), done.get("error")
         control.unlink()
         actual, replacement = run_query(session=second, sql=small)
         assert time.monotonic() - start < 5 * TIMEOUT_SCALE
@@ -630,7 +630,7 @@ def test_cancelled_exchange_frees_capacity_for_a_waiting_aggregate(launcher, tmp
     nodes = plan_cluster(
         launcher=launcher, threads=2,
         args=["--memory-limit", "512MiB", "--cluster-exchange-mode", mode,
-              "--cluster-exchange-location", str(location)],
+              "--cluster-exchange-location", str(object=location)],
         env={"HARDCHARGER_PLACEMENT_OBJECT_STAGE_SECONDS": "0", "HARDCHARGER_PLACEMENT_COST_SCALE": "1000"},
     )
     readers = [nodes[0].running.admin(), nodes[0].running.admin()]

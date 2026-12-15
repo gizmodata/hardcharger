@@ -92,20 +92,22 @@ def test_retired_patch_cleanup_preserves_upstream_patches_and_is_idempotent(tmp_
 
 
 def test_engine_sdk_manifest_must_match_the_independent_pin(tmp_path):
-    verify = runpy.run_path(path_name=str(SCRIPTS / "install-engine-sdk.py"))["verified_checksums"]
+    verify = runpy.run_path(path_name=str(object=SCRIPTS / "install-engine-sdk.py"))["verified_checksums"]
     manifest = tmp_path / "SHA256SUMS"
     expected = "a" * 64 + "  ./hardcharger-engine-sdk-test.tar.gz\n"
     manifest.write_bytes(data=expected.encode())
-    pin = "HARDCHARGER_ENGINE_MANIFEST_SHA256=" + hashlib.sha256(manifest.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    digest.update(manifest.read_bytes())
+    pin = "HARDCHARGER_ENGINE_MANIFEST_SHA256=" + digest.hexdigest()
     assert verify(manifest=manifest, pin=pin) == expected
-    with pytest.raises(ValueError, match="pinned release manifest"):
+    with pytest.raises(expected_exception=ValueError, match="pinned release manifest"):
         verify(manifest=manifest, pin="")
     manifest.write_bytes(data=("b" * 64 + expected[64:]).encode())
-    with pytest.raises(ValueError, match="pinned release manifest"):
+    with pytest.raises(expected_exception=ValueError, match="pinned release manifest"):
         verify(manifest=manifest, pin=pin)
 
 
-@pytest.mark.parametrize("mismatch", [None, "checksum", "commit", "platform", "archive"])
+@pytest.mark.parametrize(argnames="mismatch", argvalues=[None, "checksum", "commit", "platform", "archive"])
 def test_install_verified_engine_sdk_over_cached_install(tmp_path, mismatch):
     source = tmp_path / "sdk"
     include = source / "include"
@@ -130,7 +132,7 @@ def test_install_verified_engine_sdk_over_cached_install(tmp_path, mismatch):
                 platform=platform, destination=destination, stage=tmp_path / "stage")
     if mismatch == "archive":
         archive.write_bytes(data=archive.read_bytes() + b"changed")
-        with pytest.raises(ValueError, match="Checksum mismatch"):
+        with pytest.raises(expected_exception=ValueError, match="Checksum mismatch"):
             install(**args)
         assert not args["stage"].exists()
         assert (destination / "old").read_text() == "cached install"

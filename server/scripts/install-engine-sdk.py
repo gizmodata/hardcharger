@@ -73,7 +73,9 @@ def verified_checksums(manifest, pin):
     expected = re.search(pattern=r"^HARDCHARGER_ENGINE_MANIFEST_SHA256=([a-f0-9]{64})$", string=pin,
                          flags=re.MULTILINE)
     data = manifest.read_bytes()
-    if expected is None or hashlib.sha256(data).hexdigest() != expected.group(1):
+    digest = hashlib.sha256()
+    digest.update(data)
+    if expected is None or digest.hexdigest() != expected.group(1):
         raise ValueError("Engine SHA256SUMS differs from the pinned release manifest")
     return data.decode(encoding="utf-8")
 

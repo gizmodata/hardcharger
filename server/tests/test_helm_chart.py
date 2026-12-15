@@ -166,7 +166,7 @@ def test_scratch_volume_and_certificate_regeneration():
     assert "scratch" not in {v["name"] for v in sts["spec"]["template"]["spec"]["volumes"]}
 
 
-@pytest.mark.parametrize("nodes", [1, 3])
+@pytest.mark.parametrize(argnames="nodes", argvalues=[1, 3])
 def test_client_service_keeps_sessions_on_the_first_worker(nodes):
     rendered = render(f"cluster.nodes={nodes}")
     sts = rendered["StatefulSet"][0]

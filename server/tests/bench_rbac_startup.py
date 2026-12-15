@@ -43,7 +43,7 @@ def catalog_fixture(*, tmp_path, names):
 
 @pytest.mark.services
 @pytest.mark.native_speed
-@pytest.mark.parametrize("names", [30_000, 1_000_000])
+@pytest.mark.parametrize(argnames="names", argvalues=[30_000, 1_000_000])
 def test_first_start(launcher, pg_store, tmp_path, names):
     script = catalog_fixture(tmp_path=tmp_path, names=names)
     uri = pg_store.new_database()

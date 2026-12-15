@@ -59,7 +59,7 @@ def trace(*, sessions, workers, queries, output, interval, timeout=180):
 
     def submit():
         label, sql = pending.pop(0)
-        headers = {"Prefer": "respond-async", "Chargewire-Statement-Timeout": str(timeout * 1000)}
+        headers = {"Prefer": "respond-async", "Chargewire-Statement-Timeout": str(object=timeout * 1000)}
         submitted[label] = time.monotonic() - started
         response = sessions[label].submit(sql=sql, headers=headers)
         if response.status_code not in (200, 201, 202):
@@ -190,7 +190,7 @@ def main():
                         help="initial Q1 sketch coverage or wait for the missing key during Q1")
     args = parser.parse_args()
     if args.interval_ms < 10:
-        parser.error("sample interval must be at least 10 ms")
+        parser.error(message="sample interval must be at least 10 ms")
     args.out.mkdir(mode=0o700)
     metadata = {"memory": args.memory, "source": args.source, "interval_ms": args.interval_ms,
                 "sketches": args.sketches, "nodes": 3, "threads": 2, "sf": 1, "distribution": "force"}

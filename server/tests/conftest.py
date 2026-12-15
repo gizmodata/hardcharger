@@ -613,7 +613,7 @@ def pytest_collection_modifyitems(config, items):
         if TSAN_EXTENSIONS and count == 2:
             mine = {name for name in files if tsan_shard(filename=name) == index}
         else:
-            mine = {name for at, name in enumerate(files) if at % count == index - 1}
+            mine = {name for at, name in enumerate(iterable=files) if at % count == index - 1}
         kept = [item for item in items if item.nodeid.split("::", 1)[0] in mine]
         config.hook.pytest_deselected(items=[item for item in items if item.nodeid.split("::", 1)[0] not in mine])
         items[:] = kept

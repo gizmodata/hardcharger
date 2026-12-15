@@ -58,7 +58,7 @@ def test_scoped_token_retries_cannot_leave_an_orphan(launcher, pg_store, delayed
             else:
                 bot.run(sql=mint)
         if delayed == "INSERT":
-            with pytest.raises(ChargewireError) as refused:
+            with pytest.raises(expected_exception=ChargewireError) as refused:
                 pending.result(timeout=10 * TIMEOUT_SCALE)
             assert "revoked" in refused.value.detail
         else:
@@ -98,7 +98,7 @@ def test_a_slow_writer_allows_a_revoke_and_rechecks_its_authority(launcher, pg_s
             version = db.execute(query="SELECT value::bigint FROM hardcharger_rbac.meta "
                                        "WHERE key = 'data_version' FOR UPDATE NOWAIT").fetchone()[0]
             other.run(sql="REVOKE SYSTEM ADMIN FROM ann")
-        with pytest.raises(ChargewireError) as refused:
+        with pytest.raises(expected_exception=ChargewireError) as refused:
             create.result(timeout=10 * TIMEOUT_SCALE)
         assert "no longer holds SYSTEM ADMIN" in refused.value.detail
         assert db.execute(query="SELECT name FROM hardcharger_rbac.roles WHERE name = 'delayed_role'").fetchall() == []
@@ -108,7 +108,7 @@ def test_a_slow_writer_allows_a_revoke_and_rechecks_its_authority(launcher, pg_s
                                 "WHERE key = 'data_version'").fetchone() == (version + 1,)
 
 
-@pytest.mark.parametrize("suppress", [False, True], ids=["error", "skipped"])
+@pytest.mark.parametrize(argnames="suppress", argvalues=[False, True], ids=["error", "skipped"])
 def test_a_failed_version_update_rolls_back_the_role_and_its_journal(launcher, pg_store, suppress):
     uri = pg_store.new_database()
     server = start_rbac_server(launcher=launcher, store_uri=uri)
@@ -133,7 +133,7 @@ def test_a_failed_version_update_rolls_back_the_role_and_its_journal(launcher, p
         """)
         db.execute(query="""CREATE TRIGGER refuse_version BEFORE UPDATE ON hardcharger_rbac.meta
                             FOR EACH ROW WHEN (NEW.key = 'data_version') EXECUTE FUNCTION refuse_version()""")
-        with pytest.raises(ChargewireError) as refused:
+        with pytest.raises(expected_exception=ChargewireError) as refused:
             admin.run(sql="CREATE ROLE try_again")
         reason = "did not advance the data version" if suppress else "refused final version update"
         assert reason in refused.value.detail
@@ -146,7 +146,7 @@ def test_a_failed_version_update_rolls_back_the_role_and_its_journal(launcher, p
         assert db.execute(query=read_version).fetchone() == (version + 1,)
     server.running.stop()
     restarted = start_rbac_server(launcher=launcher, store_uri=uri)
-    with pytest.raises(ChargewireError) as duplicate:
+    with pytest.raises(expected_exception=ChargewireError) as duplicate:
         restarted.admin().run(sql="CREATE ROLE try_again")
     assert "already exists" in duplicate.value.detail
 

@@ -135,7 +135,7 @@ def test_distributed_wait_reports_capacity_fifo_and_timeout(launcher, pki, tmp_p
     sql = f"SELECT g, sum(i) AS total FROM read_parquet('{files}') GROUP BY g ORDER BY g"
     cluster_id, a, b = two_nodes(
         launcher=launcher, pki=pki,
-        args_a=["--enable-instrumentation", "--instrumentation-db-path", str(tmp_path / "monitor.duckdb")],
+        args_a=["--enable-instrumentation", "--instrumentation-db-path", str(object=tmp_path / "monitor.duckdb")],
         env={"HARDCHARGER_MEMORY_LIMIT": "2GiB", "HARDCHARGER_INIT_SQL_COMMANDS": "SET threads = 2"},
     )
     assert eventually(check=lambda: alive_names(node=a) == alive_names(node=b) == {"node-a", "node-b"})
@@ -168,7 +168,7 @@ def test_distributed_wait_reports_capacity_fifo_and_timeout(launcher, pki, tmp_p
 
     path = f"{b.cluster_url}/hardcharger/cluster/v1/admission"
     token = member_token(cluster_id=cluster_id, node_name="node-a", bound_to=a.identity)
-    attempt = str(uuid.uuid4())
+    attempt = str(object=uuid.uuid4())
     with httpx.Client(verify=pki.context(identity=a.identity), headers={"Authorization": f"Bearer {token}"}) as http:
         # Hold node-b's working memory while leaving its physical slots available.
         assert http.post(url=f"{path}/acquire/{attempt}/7").status_code == 200
