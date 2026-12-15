@@ -187,16 +187,18 @@ one year. The app shows the public CA certificate and its SHA-256 fingerprint. S
 `Hardcharger-local-CA.crt`; keep `server.key` private. Clients can trust that CA or pass it
 to the CLI with `--tls-roots /path/to/Hardcharger-local-CA.crt`.
 
-**Open SQL workspace** asks for explicit approval if its generated CA is not trusted yet.
-On macOS it requests trust for the current user and server address; Windows opens the
-current-user certificate import wizard. On Linux, **Trust CA and open workspace** uses
-`pkexec` to request administrator approval to trust this CA **for all users and hostnames**.
-Review the SHA-256 fingerprint before approving. If you prefer manual import, use
-**Show certificate**. An administrator can copy the public CA file with a `.crt` suffix
-to `/usr/local/share/ca-certificates/` and run `update-ca-certificates` on Ubuntu or
-Debian, or to `/etc/pki/ca-trust/source/anchors/` and run `update-ca-trust` on Fedora.
-Then choose **I already trusted it — retry**. Certificate
-verification stays enabled. Other client computers need their own trust setup. A changed
+If the SQL workspace cannot verify the generated CA, the app shows the server address
+and the CA's SHA-256 fingerprint. On macOS, **Trust CA and open workspace** requests
+trust for the current user and server address. On Windows, it opens the current user's
+certificate import wizard.
+
+On Linux Preview, choose **Show certificate** to find the public CA file
+`Hardcharger-local-CA.crt`. Share only this file with your administrator. Ask them to
+verify the fingerprint and decide whether to install the CA. System-wide trust applies
+to every user and hostname on the computer. Hardcharger does not install the CA on
+Linux. After your administrator confirms installation, choose **Retry workspace**.
+
+Certificate verification stays enabled. Other client computers need their own trust setup. A changed
 address may require a new certificate and renewed trust.
 
 **Only this computer** is the default. Invalid network settings never silently switch the

@@ -114,14 +114,15 @@ minimizes the dashboard, reopens the existing instance and verifies a clean shut
   only `Hardcharger-local-CA.crt`, never `server.key`. Clients can trust that public CA;
   the CLI also accepts `--tls-roots /path/to/Hardcharger-local-CA.crt`, or the explicit
   `--tls-skip-verify` option for temporary development tests. System trust is never
-  changed automatically. Open SQL workspace offers an approval prompt when its generated
-  CA is not yet trusted, showing the CA fingerprint and server address. **Trust CA and
+  changed automatically. Open SQL workspace shows the CA fingerprint and server address
+  when the generated CA is not yet trusted. **Trust CA and
   open workspace** requests user-domain SSL trust for that address on macOS, or opens
   Windows' current-user Root certificate import wizard, then retries the workspace.
-  On Linux, pkexec asks for administrator approval to install the reviewed CA system-wide.
-  Manual import and retry also work. Cancel leaves trust unchanged.
-  Only the selected server's generated CA can be imported; its actual certificate bytes,
-  chain and fingerprint must match the prompt. Connection failures and invalid TLS names
+  On Linux Preview, choose **Show certificate** and ask an administrator to verify
+  the fingerprint and review `Hardcharger-local-CA.crt` for manual installation.
+  **Retry workspace** checks trust again. Hardcharger cannot install a CA on Linux.
+  On macOS and Windows, import requires the selected server's generated CA, whose
+  certificate bytes, chain and fingerprint must match the prompt. Connection failures and invalid TLS names
   or expiry do not offer a trust override. Regeneration requires trusting the new CA.
 - **Open SQL workspace** opens the server's actual `/ui/` in its own window, automatically
   signed in using the same token handoff contract as iOS. The query interface is not

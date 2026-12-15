@@ -201,9 +201,6 @@ pub fn trust_workspace_ca(
     if trust.certificate.fingerprint != fingerprint || trust.server_name != server_name {
         return Err("The server or certificate changed while the trust prompt was open. Open the workspace again to review the current certificate.".into());
     }
-    #[cfg(target_os = "linux")]
-    return install_linux_ca(Path::new(&trust.certificate.trust_certificate), fingerprint);
-    #[cfg(not(target_os = "linux"))]
     install_ca(
         Path::new(&trust.certificate.trust_certificate),
         &trust.server_name,
@@ -279,42 +276,8 @@ fn install_ca(certificate: &Path, _server_name: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_linux_ca(certificate: &Path, fingerprint: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    // pkexec gets a fixed program and the reviewed public certificate on stdin.
-    // Never let a privileged process open a user-controlled source path.
-    let pem =
-        pem::parse(fs::read(certificate).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let digest = Sha256::digest(pem.contents())
-        .iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<_>>()
-        .join(":");
-    if pem.tag() != "CERTIFICATE" || digest != fingerprint {
-        return Err("The CA changed. Review the new certificate before trusting it.".into());
-    }
-    let mut import = Command::new("/usr/bin/pkexec")
-        .args(["/bin/sh", "-ec", include_str!("install-linux-ca.sh")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| {
-            "Install pkexec or ask your administrator to import the public CA, then retry."
-                .to_string()
-        })?;
-    let sent = import
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(pem::encode(&pem).as_bytes());
-    let status = import.wait().map_err(|e| e.to_string())?;
-    if !status.success() || sent.is_err() {
-        return Err("The system trust update was declined or failed. Ask your administrator to import the public CA, then retry.".into());
-    }
-    Ok(())
+fn install_ca(_certificate: &Path, _server_name: &str) -> Result<(), String> {
+    Err("Ask your administrator to verify and install the public CA certificate, then retry opening the workspace.".into())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]

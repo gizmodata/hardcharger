@@ -766,13 +766,32 @@ function showError(e: unknown) {
 function trustDialog() {
   if (!workspaceTrust) return "";
   const t = workspaceTrust;
-  const supported = ["macos", "windows", "linux"].includes(t.platform);
+  const supported = ["macos", "windows"].includes(t.platform);
+  const linux = t.platform === "linux";
+  const description = linux
+    ? "The SQL workspace needs to verify the certificate authority (CA) for this server. Linux Preview leaves certificate trust to your administrator."
+    : "The server is running with TLS. The SQL workspace needs your permission to trust the local certificate authority Hardcharger generated for this server.";
   const scope = t.platform === "macos"
     ? `Adds this CA to your user account's trust settings for TLS connections to ${esc(t.serverName)}. macOS may ask you to approve the change.`
     : t.platform === "windows" ? "Opens Windows' certificate import wizard for your current user's Trusted Root certificate store. Complete the wizard and approve its certificate warning."
-    : t.platform === "linux" ? "This installs the CA system-wide for every user and all hostnames. Linux will ask for administrator approval. You can also have an administrator install the certificate and retry."
+    : linux ? "Choose Show certificate to find Hardcharger-local-CA.crt. Ask your administrator to verify its SHA-256 fingerprint and review the public CA before installing it. System-wide trust applies to all users and hostnames."
     : "Import the public CA certificate with your operating system's certificate manager, then try opening the workspace again.";
-  return `<dialog id="workspace-trust" class="trust-dialog" aria-labelledby="workspace-trust-title" aria-describedby="workspace-trust-description"><h2 id="workspace-trust-title">Trust Hardcharger certificate</h2><p id="workspace-trust-description">The server is running with TLS. The SQL workspace needs your permission to trust the local certificate authority Hardcharger generated for this server.</p><p><strong>Server:</strong> <code>${esc(t.serverName)}</code><br><strong>Certificate expires:</strong> ${esc(t.certificate.expires)}</p><p><strong>CA SHA-256 fingerprint</strong><code class="certificate-fingerprint">${esc(t.certificate.fingerprint)}</code></p><p>${scope}</p><p class="muted">${t.platform === "linux" ? "" : "This changes trust on this computer for your account. "}Other computers need their own approval. TLS hostname and expiry checks remain enabled.</p>${error ? `<p class="network-warning" role="alert">${esc(error)}</p>` : ""}${busy ? '<p role="status">Waiting for system approval…</p>' : ""}<div class="trust-actions"><button id="cancel-workspace-trust" class="button" autofocus ${busy ? "disabled" : ""}>Cancel</button><button id="show-workspace-certificate" class="button" ${busy ? "disabled" : ""}>Show certificate</button><button id="retry-workspace-trust" class="button" ${busy ? "disabled" : ""}>I already trusted it — retry</button>${supported ? `<button id="approve-workspace-trust" class="button primary" ${busy ? "disabled" : ""}>Trust CA and open workspace</button>` : ""}</div></dialog>`;
+  return `<dialog id="workspace-trust" class="trust-dialog" aria-labelledby="workspace-trust-title" aria-describedby="workspace-trust-description">
+    <h2 id="workspace-trust-title">${linux ? "Verify the server certificate" : "Trust Hardcharger certificate"}</h2>
+    <p id="workspace-trust-description">${description}</p>
+    <p><strong>Server:</strong> <code>${esc(t.serverName)}</code><br><strong>Certificate expires:</strong> ${esc(t.certificate.expires)}</p>
+    <p><strong>CA SHA-256 fingerprint</strong><code class="certificate-fingerprint">${esc(t.certificate.fingerprint)}</code></p>
+    <p>${scope}</p>
+    <p class="muted">${linux ? "" : "This changes trust on this computer for your account. "}Other computers need their own approval. TLS hostname and expiry checks remain enabled.</p>
+    ${error ? `<p class="network-warning" role="alert">${esc(error)}</p>` : ""}
+    ${busy ? `<p role="status">${linux ? "Checking certificate trust…" : "Waiting for system approval…"}</p>` : ""}
+    <div class="trust-actions">
+      <button id="cancel-workspace-trust" class="button" autofocus ${busy ? "disabled" : ""}>Cancel</button>
+      <button id="show-workspace-certificate" class="button" ${busy ? "disabled" : ""}>Show certificate</button>
+      <button id="retry-workspace-trust" class="button${linux ? " primary" : ""}" ${busy ? "disabled" : ""}>${linux ? "Retry workspace" : "I already trusted it — retry"}</button>
+      ${supported ? `<button id="approve-workspace-trust" class="button primary" ${busy ? "disabled" : ""}>Trust CA and open workspace</button>` : ""}
+    </div>
+  </dialog>`;
 }
 
 async function promptWorkspaceTrust() {
@@ -784,7 +803,12 @@ async function retryWorkspaceTrust() {
   if (busy) return;
   busy = true; error = ""; render();
   try { await invoke("open_workspace"); workspaceTrust = null; }
-  catch (e) { error = String(e).includes("WORKSPACE_CA_TRUST_REQUIRED") ? "The CA is not trusted yet. Approve certificate trust, then try again." : String(e); }
+  catch (e) {
+    const message = workspaceTrust?.platform === "linux"
+      ? "The CA is not trusted yet. Check with your administrator before retrying."
+      : "The CA is not trusted yet. Approve certificate trust, then try again.";
+    error = String(e).includes("WORKSPACE_CA_TRUST_REQUIRED") ? message : String(e);
+  }
   finally { busy = false; render(); }
 }
 
