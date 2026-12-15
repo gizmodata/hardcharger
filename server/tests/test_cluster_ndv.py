@@ -450,7 +450,32 @@ def test_unmeasured_semi_join_can_reconsider_a_local_plan(module_launcher):
         assert any(stage["kind"] == "exchange" for stage in statement["distribution"]["stages"])
         cheap = h.explain(session=session, sql="SELECT count(*) FROM nation")
         assert cheap["would_distribute"] == "false"
-        session.execute(sql="SET hardcharger.ndv_estimates=false")
+        # A separate filtered join still uses its own measured row counts.
+        another = (f"SELECT * FROM ({sql.strip().rstrip(';')}) t CROSS JOIN "
+                   "(SELECT sum(s_suppkey) FROM supplier JOIN nation "
+                   "ON n_nationkey=s_nationkey WHERE n_regionkey=1) d")
+        joined = h.explain(session=session, sql=another)["placement"]
+        assert note in joined
+        assert "filtered nation: 5 rows" in joined
+        session.execute(sql="SET hardcharger.distribution='off'")
+        reference = h.encoded_rows(table=session.query(sql=another))
+        session.execute(sql="SET hardcharger.distribution='auto'")
+        assert h.encoded_rows(table=session.query(sql=another)) == reference
+
+        # An outer LIMIT makes the query eligible for a race. Neither a race
+        # nor a deliberate one-node run takes the automatic recheck path.
+        bounded = f"SELECT * FROM ({sql.strip().rstrip(';')}) t LIMIT 500000"
+        session.execute(sql="SET hardcharger.race_delay_ms=1000; SET hardcharger.race_min_rows=1")
+        race = h.explain(session=session, sql=bounded)
+        assert race["race"].startswith("one node first")
+        assert note not in (race["placement"] or "")
+        session.execute(sql="SET hardcharger.race_min_rows=100000000")
+        skipped = h.explain(session=session, sql=bounded)
+        assert "fewer" in skipped["race"]
+        assert note not in (skipped["placement"] or "")
+        assert skipped["would_distribute"] == "false"
+
+        session.execute(sql="SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_estimates=false")
         assert note not in h.explain(session=session, sql=sql)["placement"]
         session.execute(sql="RESET hardcharger.ndv_estimates; SET hardcharger.distribution='force'")
         forced = h.explain(session=session, sql=sql)
@@ -460,5 +485,27 @@ def test_unmeasured_semi_join_can_reconsider_a_local_plan(module_launcher):
         actual, statement, _ = h.run(session=session, sql=sql)
         assert h.encoded_rows(table=actual) == expected
         assert statement["distribution"]["stages"]
+    finally:
+        cluster.stop()
+
+
+@pytest.mark.test_hooks
+def test_reconsidering_a_semi_join_respects_the_larger_memory_estimate(module_launcher):
+    """The original number of groups fits the worker budget here. The refined
+    count does not, so an optimistic timing estimate cannot authorize this plan."""
+    h.assert_test_hooks()
+    data = h.tpch_data(scale=1, files=32)
+    env = {**h.PLAN_AS_LARGE, "HARDCHARGER_PLACEMENT_FILTERED_MAX_BYTES": "70000"}
+    cluster = h.start_cluster(launcher=module_launcher, count=3, threads=2, memory="128MiB",
+                              env_for=lambda name: env)
+    try:
+        h.attach_data(cluster=cluster, data=data, source="lake")
+        session = cluster.coordinator.running.admin()
+        session.execute(sql="USE lake.main; SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false")
+        session.execute(sql="SET threads=24; SET hardcharger.distribution='auto'")
+        sql = data["queries"][20]
+        assert h.explain(session=session, sql=sql)["would_distribute"] == "false"
+        session.execute(sql="SET hardcharger.ndv_estimates=false")
+        assert h.explain(session=session, sql=sql)["would_distribute"] == "true"
     finally:
         cluster.stop()

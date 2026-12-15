@@ -381,23 +381,18 @@ class Placer {
   StagePlan Run(OptimizedPlan& plan);
 
  private:
-  bool UncertainSemiGroups() const;
-  // Reuse this bound plan and its pinned scans without mutating the operator
-  // cardinalities that the first costing pass refined.
-  const PlanEstimates* original_ = nullptr;
-  double Estimate(const dd::LogicalOperator& op) const {
-    if (original_) {
-      auto found = original_->optimizer_rows.find(&op);
-      if (found != original_->optimizer_rows.end()) return found->second;
-    }
-    return EstimatedRows(op);
-  }
+  const dd::LogicalOperator* UncertainSemiGroups() const;
+  // Re-estimate the inputs of exactly one uncertain aggregate.
+  // Keep counted filters, other branches and the original memory bounds.
+  std::set<const dd::LogicalOperator*> rechecked_;
+  bool hashed_input_ = false;
+  void Recheck(const dd::LogicalOperator& op);
   bool On(const char* rule) const { return options_.tasks > 1 && !options_.off.count(rule); }
   // The optimizer's estimate of an operator's rows, or the one the placement uses instead (an
   // aggregate whose groups are guessed).
   double Rows(const dd::LogicalOperator& op) const {
     auto found = rows_.find(&op);
-    return found == rows_.end() ? Estimate(op) : found->second;
+    return found == rows_.end() ? EstimatedRows(op) : found->second;
   }
   double Share() const { return 1.0 / options_.tasks; }
   // Where gathered rows are: on the asking node, read on the threads a gather is read on (costed
@@ -1046,7 +1041,7 @@ std::vector<Alt> Placer::RowLocal(dd::LogicalOperator& op, bool align_distinct) 
   }
   // Rows the placement counts otherwise below (a guessed aggregate's) are counted so here too.
   if (auto below = rows_.find(op.children[0].get()); below != rows_.end()) {
-    rows_[&op] = Estimate(op) * below->second / Estimate(*op.children[0]);
+    rows_[&op] = EstimatedRows(op) * below->second / EstimatedRows(*op.children[0]);
   }
   // Each row's expressions (a projection's values, a filter's conditions) are evaluated where it is.
   double evaluated = 0;
@@ -1144,7 +1139,9 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
   // two sums) 163-175 ms against 96-101 ms. Where some group column's distinct count is known,
   // the groups are at least as many as it gives alone (TPC-H Q10: the customer key among text
   // columns), and that is the fewer of the two.
-  const double estimated = Estimate(aggregate);
+  const double estimated = rechecked_.count(&aggregate) && estimates_.optimizer_rows.count(&aggregate)
+                               ? estimates_.optimizer_rows.at(&aggregate)
+                               : EstimatedRows(aggregate);
   const bool guessed = !aggregate.groups.empty() && !estimates_.counted_groups.count(&aggregate);
   std::vector<double> scenarios = {estimated};
   // At least as many groups as a group column whose distinct count is known gives alone.
@@ -1191,10 +1188,14 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
   // What the groups held where `dist` puts them are over the node's memory (one state, with no
   // groups, is nothing). With as many groups as the optimizer says, guessed or not: taking them
   // to be few is a bet on time, and a node that cannot hold them fails the statement.
-  auto held = [&](const Distribution& dist, const std::function<double(double)>& rows) {
-    return aggregate.groups.empty() ? 0 : Spill(dist, rows(estimated), group_bytes);
+  auto held = [&](const Distribution& dist, bool partial = false) {
+    if (aggregate.groups.empty()) return 0.0;
+    // A less expensive estimate must not suppress an expected spill. A
+    // partial group fits at most once per task and once per input row.
+    const double groups = std::max(estimated, EstimatedRows(aggregate));
+    const double input = rechecked_.empty() ? in : std::max(in, EstimatedRows(child));
+    return Spill(dist, partial ? options_.tasks * std::min(groups, input * Share()) : groups, group_bytes);
   };
-  auto all = [](double groups) { return groups; };
   std::vector<Alt> alts;
   // Complete in each task: rows of a group are all in one task.
   auto local = [&](Alt alt) -> std::optional<Alt> {
@@ -1205,7 +1206,7 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
     }
     alt.dist.keys = std::move(mapped);
     alt.cost += mean([&](double groups) { return Work(alt.dist, in, per_input_row(groups * per_task)); });
-    Hold(alt, held(alt.dist, all));
+    Hold(alt, held(alt.dist));
     return alt;
   };
   // After an exchange by the groups the keys are the groups themselves, plain columns or not.
@@ -1223,7 +1224,7 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
       Alt out = alt;
       if (out.dist.kind == Kind::kReplicated && Volatile(aggregate)) continue;
       out.cost += mean([&](double groups) { return Work(out.dist, in, per_input_row(groups)); });
-      Hold(out, held(out.dist, all));
+      Hold(out, held(out.dist));
       Keep(alts, AfterHolding(std::move(out)));
       continue;
     }
@@ -1233,14 +1234,14 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
       Alt partial = alt;
       partial.cost += mean([&](double groups) { return Work(alt.dist, in, per_input_row(std::min(groups, in * per_task))); });
       // Each task holds its rows' groups; then the asking node, or the tasks again, all of them.
-      Hold(partial, held(alt.dist, states));
+      Hold(partial, held(alt.dist, true));
       Alt out = Closed(partial, aggregate, Output::kGather, Pending::What::kPartialAggregate);
       out.fragment.boundaries[0].what = Boundary::What::kFinal;
       out.cost += mean([&](double groups) {
         return GatherSeconds(states(groups) * group_bytes) + (options_.combine_states ? states(groups) * rates_.gathered_state : 0) +
                Work(Gathered(), states(groups), per_row(groups));
       });
-      Hold(out, held(Distribution{}, all));
+      Hold(out, held(Distribution{}));
       Keep(alts, std::move(out));
       // In two phases: the states go to the task of their groups (they cross an exchange as
       // they are), each task finishes its groups. Bounded whatever the groups: few groups are
@@ -1252,7 +1253,7 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
         hashed.cost += mean([&](double groups) {
           return HashSeconds(states(groups) * group_bytes, false) + Work(hashed.dist, states(groups), per_row(groups * per_task));
         });
-        Hold(hashed, held(hashed.dist, all));
+        Hold(hashed, held(hashed.dist));
         Keep(alts, std::move(hashed));
       }
     }
@@ -1261,13 +1262,13 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
       if (auto hashed = ToHash(alt, child, Pointers(aggregate.groups), false)) {
         by_groups(*hashed);
         hashed->cost += mean([&](double groups) { return Work(hashed->dist, in, per_input_row(groups * per_task)); });
-        Hold(*hashed, held(hashed->dist, all));
+        Hold(*hashed, held(hashed->dist));
         Keep(alts, std::move(hashed));
       }
     }
     if (auto single = ToSingle(alt, child)) {
       single->cost += mean([&](double groups) { return Work(single->dist, in, per_input_row(groups)); });
-      Hold(*single, held(single->dist, all));
+      Hold(*single, held(single->dist));
       Keep(alts, AfterHolding(std::move(*single)));
     }
   }
@@ -1376,7 +1377,8 @@ std::optional<Alt> Placer::Joined(const dd::LogicalOperator& op, dd::JoinType ty
              Work(out.dist, Rows(op), rates_.row);
   // The hash table is held where the right side's rows are.
   out.spill = left.spill + right.spill;
-  Hold(out, Spill(right.dist, build_rows, RowBytes(*op.children[1])));
+  const double held = rechecked_.empty() ? build_rows : std::max(build_rows, EstimatedRows(*op.children[1]));
+  Hold(out, Spill(right.dist, held, RowBytes(*op.children[1])));
   // The two sides' stages run at once.
   out.latency = std::max(left.latency, right.latency);
   return out;
@@ -1828,7 +1830,11 @@ std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct, bool align_dist
         Alt partial = alt;
         partial.cost += Work(alt.dist, Rows(child), rates_.build_row);
         const double sent = std::min(Rows(distinct) * options_.tasks, Rows(child));
-        Hold(partial, Spill(alt.dist, sent, RowBytes(distinct)));
+        const double held =
+            rechecked_.empty()
+                ? sent
+                : std::max(sent, std::min(EstimatedRows(distinct) * options_.tasks, EstimatedRows(child)));
+        Hold(partial, Spill(alt.dist, held, RowBytes(distinct)));
         Alt out = Closed(partial, distinct, Output::kGather);
         out.fragment.boundaries[0].op = &child;
         out.cost += GatherSeconds(sent * RowBytes(distinct)) + Work(Gathered(), sent, rates_.build_row);
@@ -2185,6 +2191,11 @@ int Placer::Write(const PendingPtr& pending) {
       stage.shares.push_back(boundary.split.share);
     }
   }
+  // Follow logical operator identity. A different join elsewhere in the
+  // statement can have its own hash stage without helping this semi join.
+  if (pending->on_workers && pending->output == Output::kHash && !stage.shares.empty() &&
+      rechecked_.count(pending->root))
+    hashed_input_ = true;
   for (const auto& probe : pending->probes) stage.filters.push_back(Write(probe.filter));
   pending->id = stage.id = static_cast<int>(out_.stages.size());
   try {
@@ -2432,6 +2443,7 @@ StagePlan Placer::Run(OptimizedPlan& plan) {
   for (int attempt = 0; attempt < 24; ++attempt) {
     try {
       out_ = StagePlan{};
+      hashed_input_ = false;
       return Once(plan);
     } catch (const StageFailed& failed) {
       // Plan again without that stage.
@@ -2444,7 +2456,8 @@ StagePlan Placer::Run(OptimizedPlan& plan) {
 
 // A semi join keeps matching values together. Treating its filters as
 // independent row samples can inflate the estimated number of groups.
-bool Placer::UncertainSemiGroups() const {
+const dd::LogicalOperator* Placer::UncertainSemiGroups() const {
+  const dd::LogicalOperator* match = nullptr;
   const auto unmeasured = [&](auto& self, const dd::LogicalOperator& op) -> bool {
     if (options_.unmeasured_filters.count(&op)) return true;
     for (const auto& child : op.children) {
@@ -2454,15 +2467,28 @@ bool Placer::UncertainSemiGroups() const {
   };
   for (const auto* group : estimates_.counted_groups) {
     auto before = estimates_.optimizer_rows.find(group);
-    if (before == estimates_.optimizer_rows.end() || Estimate(*group) < kMisjudged * before->second) continue;
+    if (before == estimates_.optimizer_rows.end() || EstimatedRows(*group) < kMisjudged * before->second) continue;
     auto* input = group->children[0].get();
     while (input->type == dd::LogicalOperatorType::LOGICAL_PROJECTION) input = input->children[0].get();
     if (input->type != dd::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) continue;
     const auto type = input->Cast<dd::LogicalComparisonJoin>().join_type;
-    if (type == dd::JoinType::SEMI && unmeasured(unmeasured, *input->children[1])) return true;
-    if (type == dd::JoinType::RIGHT_SEMI && unmeasured(unmeasured, *input->children[0])) return true;
+    if (type != dd::JoinType::SEMI && type != dd::JoinType::RIGHT_SEMI) continue;
+    if (!unmeasured(unmeasured, *input->children[type == dd::JoinType::SEMI ? 1 : 0])) continue;
+    if (match) return nullptr;  // Ambiguous: keep the first plan.
+    match = group;
   }
-  return false;
+  return match;
+}
+
+void Placer::Recheck(const dd::LogicalOperator& op) {
+  rechecked_.insert(&op);
+  auto before = estimates_.optimizer_rows.find(&op);
+  if (before != estimates_.optimizer_rows.end() && !estimates_.counted_rows.count(&op) &&
+      op.type != dd::LogicalOperatorType::LOGICAL_DISTINCT) {
+    rows_[&op] = before->second;
+    estimates_.counted_groups.erase(&op);
+  }
+  for (const auto& child : op.children) Recheck(*child);
 }
 
 StagePlan Placer::Once(OptimizedPlan& plan) {
@@ -2510,28 +2536,27 @@ StagePlan Placer::Once(OptimizedPlan& plan) {
   // When costing copies of a common subquery, the winner so far can be
   // a cheaper local evaluation of that subquery just once.
   const double local = std::min(best->Total(), options_.cost_to_beat);
-  if (!options_.unmeasured_filters.empty() && !options_.across && !original_ &&
+  if (!options_.unmeasured_filters.empty() && !options_.across && rechecked_.empty() &&
       (!best->fragment.across || best->Total() >= options_.cost_to_beat) && local >= 0.5 && held_back_.empty() &&
-      banned_.empty() && UncertainSemiGroups()) {
-    // Cost the same bound tree once with its original cardinalities, in this
-    // transaction. Keep the local choice unless the new plan saves at least
-    // a third and actually partitions scan work, without a predicted spill.
-    auto options = options_;
-    options.cost_to_beat = local / 1.5;
-    Placer other(context_, options);
-    other.original_ = &estimates_;
-    try {
-      auto alternative = other.Run(plan);
-      if (alternative.held_back.empty() && alternative.memory.empty() &&
-          std::any_of(alternative.stages.begin(), alternative.stages.end(), [](const auto& stage) {
-            return stage.on_workers && !stage.shares.empty() && stage.output == Output::kHash;
-          })) {
-        alternative.estimates.emplace_back(
-            "DuckDB's original estimates favored distributing groups after a semi join with unmeasured filters");
-        return alternative;
+      banned_.empty()) {
+    if (const auto* group = UncertainSemiGroups()) {
+      // Keep the local choice unless rechecking the same pinned subtree
+      // saves a third and partitions its scans without a predicted spill.
+      auto options = options_;
+      options.cost_to_beat = local / 1.5;
+      Placer other(context_, options, estimates_);
+      other.Recheck(*group);
+      try {
+        auto alternative = other.Run(plan);
+        if (alternative.held_back.empty() && alternative.memory.empty() && other.hashed_input_) {
+          alternative.estimates.emplace_back(
+              "used DuckDB estimates for a grouped semi join with unmeasured filters and retained the larger memory "
+              "estimates");
+          return alternative;
+        }
+      } catch (const NotPlaced&) {
+        // The original local plan is still valid.
       }
-    } catch (const NotPlaced&) {
-      // The original local plan is still valid.
     }
   }
   if (best->Total() >= options_.cost_to_beat) {

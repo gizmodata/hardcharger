@@ -5166,7 +5166,8 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
       }
       if (!across) {
         auto context = PlannerContextHere();
-        context.reconsider_local = DistributionMode() == 1 && !settings().ndv_estimates && retry_without_.empty();
+        context.reconsider_local = !races && skip.run_on.empty() && DistributionMode() == 1 &&
+                                   !settings().ndv_estimates && retry_without_.empty();
         plan = PlanByPlacement(context, sql, DistributionMode() == 2);
         RefuseTooManyParts(plan);
       }

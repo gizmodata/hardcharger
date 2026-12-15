@@ -179,7 +179,9 @@ own changelog in `python/CHANGELOG.md`.
 
 - Reconsider expensive single-node plans for grouped semi joins when a
   DuckLake filter exceeds the planning budget and distinct-count estimates
-  disagree sharply with the optimizer. Explicit NDV settings are unchanged.
+  disagree sharply with the optimizer. Recheck only the affected inputs,
+  retaining the larger estimate for memory use. Explicit NDV settings
+  are unchanged.
 - Local clusters give each node a separate spill directory below an explicit
   `duckdb.temp_directory`. Startup errors retain file names and port numbers
   that contain digits used in DuckDB settings. [#113](https://github.com/gizmodata/hardcharger/issues/113)
