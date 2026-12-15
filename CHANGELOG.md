@@ -33,6 +33,10 @@ own changelog in `python/CHANGELOG.md`.
   [#137](https://github.com/gizmodata/hardcharger/issues/137)
 - The [local cluster diagnostic](bench/cluster-progress.md) records worker CPU,
   memory, fragment progress and admission waits during paired queries.
+- An opt-in [scan memory profile](bench/cluster-progress.md#profiling-repeated-scans)
+  compares worker RSS with DuckDB memory and external file cache usage during
+  repeated scans and after cache eviction.
+  [#123](https://github.com/gizmodata/hardcharger/issues/123)
 - Distributed statements waiting for worker slots, memory or an earlier request
   report the blocked node in query progress, SQL Monitor and the interactive
   client. Previously a statement could wait indefinitely for workers. The new
