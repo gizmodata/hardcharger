@@ -56,8 +56,9 @@ namespace fs = std::filesystem;
 std::string NodeName(int64_t n) { return "node-" + std::to_string(n); }
 
 // Free 127.0.0.1 ports, all different: each is held until every one is picked.
-std::vector<int64_t> FreeLoopbackPorts(std::size_t count) {
+std::vector<int64_t> FreeLoopbackPorts(std::size_t count, const Config& c) {
   std::vector<int64_t> ports;
+  ports.reserve(count);
 #ifdef _WIN32
   using Socket = SOCKET;
   const Socket kNone = INVALID_SOCKET;
@@ -68,7 +69,8 @@ std::vector<int64_t> FreeLoopbackPorts(std::size_t count) {
   auto close_socket = [](Socket s) { close(s); };
 #endif
   std::vector<Socket> held;
-  for (std::size_t i = 0; i < count; ++i) {
+  held.reserve(count + 4);
+  while (ports.size() < count) {
     const Socket s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == kNone) break;
     sockaddr_in address{};
@@ -82,7 +84,11 @@ std::vector<int64_t> FreeLoopbackPorts(std::size_t count) {
       break;
     }
     held.push_back(s);
-    ports.push_back(ntohs(address.sin_port));
+    // The coordinator's configured listeners have not bound yet. Keep even a
+    // rejected socket open so the OS cannot return it again in this batch.
+    const int64_t port = ntohs(address.sin_port);
+    if (port == c.port || port == c.health_port || port == c.metrics_port || port == c.cluster_exchange_port) continue;
+    ports.push_back(port);
   }
   for (const Socket s : held) close_socket(s);
   if (ports.size() != count) throw std::invalid_argument("local_cluster: no free ports on 127.0.0.1");
@@ -256,15 +262,11 @@ void PrepareLocalCluster(Loaded& loaded) {
       client::MintClusterCa(plan->cluster_id, "Hardcharger local cluster CA", 30, plan->pki, /*overwrite=*/true);
   plan->ca_cert = Utf8NativePath(ca.cert);
   const std::vector<std::string> dns{"localhost"}, ips{"127.0.0.1"};
-  const std::vector<int64_t> ports = FreeLoopbackPorts(static_cast<std::size_t>(2 * plan->nodes - 1));
-  plan->coordinator_cluster_port = ports[0];
   const client::NodeFiles self = client::MintNodeCertificate(plan->cluster_id, plan->coordinator_name, ca.cert, ca.key,
                                                              dns, ips, 30, plan->pki, /*overwrite=*/true);
   for (int64_t n = 2; n <= plan->nodes; ++n) {
     LocalClusterWorker worker;
     worker.name = NodeName(n);
-    worker.cluster_port = ports[static_cast<std::size_t>(2 * (n - 1) - 1)];
-    worker.client_port = ports[static_cast<std::size_t>(2 * (n - 1))];
     worker.directory = directory / worker.name;
     MakePrivateDirectory(worker.directory);
     const client::NodeFiles files =
@@ -310,6 +312,23 @@ void PrepareLocalCluster(Loaded& loaded) {
   if (!c.init_sql_commands.empty()) init += c.init_sql_commands + ";\n";
   init += LocalClusterSampleAttachSql(directory);
   c.init_sql_commands = init;
+  // An exchange starts before the other listeners. Letting it bind port
+  // zero here could take a slower sibling's planned client or cluster port.
+  // Pick the whole set after certificate generation to shorten the interval
+  // in which an unrelated process could take a port before the nodes bind.
+  const bool exchange = c.cluster_exchange_mode != "object_store";
+  const std::size_t per_worker = exchange ? 3 : 2;
+  const std::size_t coordinator = 1 + (c.port == 0) + (exchange && c.cluster_exchange_port == 0);
+  const auto ports = FreeLoopbackPorts(coordinator + per_worker * plan->workers.size(), c);
+  auto next = ports.begin();
+  plan->coordinator_cluster_port = *next++;
+  if (c.port == 0) c.port = *next++;
+  if (exchange && c.cluster_exchange_port == 0) c.cluster_exchange_port = *next++;
+  for (auto& worker : plan->workers) {
+    worker.cluster_port = *next++;
+    worker.client_port = *next++;
+    if (exchange) worker.exchange_port = *next++;
+  }
   c.cluster_enabled = true;
   c.cluster_id = plan->cluster_id;
   c.cluster_node_name = plan->coordinator_name;
@@ -470,6 +489,7 @@ void LocalCluster::Spawn(Process& process) {
       "--memory-limit=" + std::to_string(p.memory_per_node_bytes) + "B", "--init-sql-commands=" + init,
       "--cluster-enabled=true", "--cluster-id=" + p.cluster_id, "--cluster-node-name=" + w.name,
       "--cluster-port=" + std::to_string(w.cluster_port),
+      "--cluster-exchange-port=" + std::to_string(w.exchange_port),
       "--cluster-advertise-url=https://127.0.0.1:" + std::to_string(w.cluster_port), "--cluster-ca-cert=" + p.ca_cert,
       "--cluster-cert=" + w.cert, "--cluster-key=" + w.key, "--cluster-peers=" + peer_list, "--cluster-role=worker",
       // The other nodes' keys are in the same directory: no statement on this node reads them.

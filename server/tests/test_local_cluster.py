@@ -14,7 +14,7 @@ import time
 import httpx
 import pytest
 
-from conftest import TIMEOUT_SCALE
+from conftest import TIMEOUT_SCALE, free_port
 from test_cluster import alive_names, eventually, pki, two_nodes  # noqa: F401 (pki: a fixture)
 
 
@@ -53,6 +53,45 @@ def process_alive(pid: int) -> bool:
         import subprocess
         state = subprocess.run(args=["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
         return bool(state) and not state.startswith("Z")
+
+
+@pytest.mark.parametrize(argnames="mode", argvalues=["direct", "auto", "object_store"])
+def test_local_cluster_plans_every_listener_before_starting_nodes(launcher, tmp_path, mode):
+    # An exchange binding port zero could take a sibling's client port.
+    # Check the plan even when the kernel would have picked distinct ports.
+    fixed = free_port() if mode == "auto" else 0
+    args = ()
+    if mode != "direct":
+        args = ("--cluster-exchange-mode", mode, "--cluster-exchange-location", str(object=tmp_path / "exchange"))
+    if fixed:
+        args += ("--cluster-exchange-port", str(object=fixed))
+    running, _ = start_local(launcher=launcher, tmp_path=tmp_path, nodes=3, args=args)
+    admin = running.admin()
+    assert eventually(check=lambda: len(alive(session=admin)) == 3, timeout=30)
+    nodes = local_nodes(session=admin)
+    exchanges = admin.rows(sql="""
+        SELECT node_name, planned, endpoint FROM hardcharger_cluster_query($q$
+            SELECT CAST(s.value AS BIGINT) AS planned, e.endpoint
+            FROM hardcharger_settings() s CROSS JOIN hardcharger_cluster_exchange_endpoint() e
+            WHERE s.name = 'hardcharger.cluster_exchange_port'
+        $q$)
+    """)
+    assert {row["node_name"] for row in exchanges} == set(nodes) == {"node-1", "node-2", "node-3"}
+    ports = [running.port]
+    for row in exchanges:
+        name = row["node_name"]
+        port = row["planned"]
+        ports.append(nodes[name]["cluster_port"])
+        if name != "node-1":
+            ports.append(nodes[name]["client_port"])
+        if mode == "object_store":
+            assert port == 0 and row["endpoint"] == "", row
+            continue
+        assert port > 0 and row["endpoint"] == f"127.0.0.1:{port}", row
+        ports.append(port)
+        if name == "node-1" and fixed:
+            assert port == fixed
+    assert len(set(ports)) == len(ports) == (6 if mode == "object_store" else 9), ports
 
 
 def test_the_nodes_join_on_loopback_with_a_share_of_the_machine_each(launcher, tmp_path):

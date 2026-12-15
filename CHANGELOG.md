@@ -157,6 +157,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- Local clusters choose exchange, client and cluster ports together. An
+  exchange could otherwise take another node's port during startup and leave
+  the cluster a worker short.
 - Startup and `ATTACH` give competing writers more time between batches of
   object registrations on a shared PostgreSQL access-control store. This
   reduces repeated retries of concurrent `CREATE TABLE` statements.
