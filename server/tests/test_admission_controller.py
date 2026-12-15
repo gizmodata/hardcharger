@@ -19,9 +19,13 @@ CASES = ["DisabledLimitIsUnlimited", "EnforceFalseBypasses", "TracksAndCapsActiv
 def test_distributed_statement_reservations_and_stage_counts():
     results = run_unit_tests(gtest_filter="ClusterPartBudget.*:StageParts.*:PeerHttp.*")
     assert results == {
+        "ClusterPartBudget.MembershipCountsWorkerPinsThroughReleaseAndExpiry": True,
         "ClusterPartBudget.GrantsWholeRequestsInArrivalOrderAndPinsRetiringWorkers": True,
+        "ClusterPartBudget.CancellationFencesOneAttemptAndInterruptsItsWorkersOutsideTheBudgetLock": True,
         "ClusterPartBudget.ExpiredAndAbandonedGrantsFenceNewWorkAndReclaimOnlyIdleSlots": True,
         "ClusterPartBudget.MemoryAdmissionQueuesWithSpareThreadsAndPreservesRunningGrants": True,
+        "ClusterPartBudget.OnlyTheHeadMayGiveUpOptionalRecoverySlots": True,
+        "ClusterPartBudget.KeepsRequiredRecoveryAndBoundsOversizedRequests": True,
         "StageParts.CountsFeedsGathersAndTheAskingNodesStagePerNode": True,
         "StageParts.ReplacementSlotsCountOnlyWhileTheCoordinatorHoldsThem": True,
         "StageParts.AnEmptyPlanHoldsNone": True,
