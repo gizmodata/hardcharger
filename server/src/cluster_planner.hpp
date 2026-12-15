@@ -172,6 +172,8 @@ struct PlannerContext {
   // The plan-based planner estimates joins and groups from distinct-count sketches of the lake
   // columns they use (cluster_ndv.hpp; hardcharger.ndv_estimates).
   bool ndv_estimates = false;
+  // Automatic SELECTs with no explicit NDV setting may reconsider a local decision.
+  bool reconsider_local = false;
   // Missing sketches are taken behind the statement (NdvFiller), not before planning it.
   bool ndv_background = true;
   // Grants and data policies must allow revealing underlying source paths and column bounds.

@@ -1309,6 +1309,7 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
   std::string range_notes;  // for EXPLAIN: what was decided for each join key, and why
   // Materialized CTEs whose readers could each have a copy of the CTE's plan (plan::InlineCtes):
   // such a statement is planned both ways, and the cheaper plan kept.
+  bool local_cte = false;             // defer reconsideration until the copies can beat a local CTE-once plan
   bool cte_copies = false;            // this pass plans with the copies
   // Copies are planned only for a statement the CTE-once plan estimates at this much or more:
   // whatever the copies save is less than that plan's cost, and planning them takes a few tens of
@@ -1525,6 +1526,10 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
             }
           }
           if (bytes > FilteredMaxBytes() || listed->size() > kNdvMaxFiles) {
+            if (context.reconsider_local && (ctes.empty() || local_cte) && exchanges &&
+                !ExchangeService::IsObjectPlanStatement(context.exchange_statement)) {
+              options.unmeasured_filters.insert(side.get);
+            }
             if (filtered_noted.insert(table).second) {
               ndv_notes += "estimate: filtered " + table + " not read at plan time (" + std::to_string(listed->size()) + " files, " +
                            std::to_string(bytes) + (columns ? " bytes of the columns read" : " bytes") + "; the bound is " + std::to_string(kNdvMaxFiles) + " files, " +
@@ -2079,6 +2084,7 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
       } once_planned{stages, names, scan_rows, files, bytes, source, range_notes, ndv_notes, asked_node_tables};
       std::vector<plan::CopiedCte> copied;
       double copies = 0;
+      local_cte = stages.stages.size() == 1;
       cte_copies = true;
       cost_to_beat = once;
       try {

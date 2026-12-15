@@ -381,12 +381,23 @@ class Placer {
   StagePlan Run(OptimizedPlan& plan);
 
  private:
+  bool UncertainSemiGroups() const;
+  // Reuse this bound plan and its pinned scans without mutating the operator
+  // cardinalities that the first costing pass refined.
+  const PlanEstimates* original_ = nullptr;
+  double Estimate(const dd::LogicalOperator& op) const {
+    if (original_) {
+      auto found = original_->optimizer_rows.find(&op);
+      if (found != original_->optimizer_rows.end()) return found->second;
+    }
+    return EstimatedRows(op);
+  }
   bool On(const char* rule) const { return options_.tasks > 1 && !options_.off.count(rule); }
   // The optimizer's estimate of an operator's rows, or the one the placement uses instead (an
   // aggregate whose groups are guessed).
   double Rows(const dd::LogicalOperator& op) const {
     auto found = rows_.find(&op);
-    return found == rows_.end() ? EstimatedRows(op) : found->second;
+    return found == rows_.end() ? Estimate(op) : found->second;
   }
   double Share() const { return 1.0 / options_.tasks; }
   // Where gathered rows are: on the asking node, read on the threads a gather is read on (costed
@@ -1035,7 +1046,7 @@ std::vector<Alt> Placer::RowLocal(dd::LogicalOperator& op, bool align_distinct) 
   }
   // Rows the placement counts otherwise below (a guessed aggregate's) are counted so here too.
   if (auto below = rows_.find(op.children[0].get()); below != rows_.end()) {
-    rows_[&op] = EstimatedRows(op) * below->second / EstimatedRows(*op.children[0]);
+    rows_[&op] = Estimate(op) * below->second / Estimate(*op.children[0]);
   }
   // Each row's expressions (a projection's values, a filter's conditions) are evaluated where it is.
   double evaluated = 0;
@@ -1133,7 +1144,7 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
   // two sums) 163-175 ms against 96-101 ms. Where some group column's distinct count is known,
   // the groups are at least as many as it gives alone (TPC-H Q10: the customer key among text
   // columns), and that is the fewer of the two.
-  const double estimated = EstimatedRows(aggregate);
+  const double estimated = Estimate(aggregate);
   const bool guessed = !aggregate.groups.empty() && !estimates_.counted_groups.count(&aggregate);
   std::vector<double> scenarios = {estimated};
   // At least as many groups as a group column whose distinct count is known gives alone.
@@ -2431,6 +2442,29 @@ StagePlan Placer::Run(OptimizedPlan& plan) {
   throw NotPlaced(why);
 }
 
+// A semi join keeps matching values together. Treating its filters as
+// independent row samples can inflate the estimated number of groups.
+bool Placer::UncertainSemiGroups() const {
+  const auto unmeasured = [&](auto& self, const dd::LogicalOperator& op) -> bool {
+    if (options_.unmeasured_filters.count(&op)) return true;
+    for (const auto& child : op.children) {
+      if (self(self, *child)) return true;
+    }
+    return false;
+  };
+  for (const auto* group : estimates_.counted_groups) {
+    auto before = estimates_.optimizer_rows.find(group);
+    if (before == estimates_.optimizer_rows.end() || Estimate(*group) < kMisjudged * before->second) continue;
+    auto* input = group->children[0].get();
+    while (input->type == dd::LogicalOperatorType::LOGICAL_PROJECTION) input = input->children[0].get();
+    if (input->type != dd::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) continue;
+    const auto type = input->Cast<dd::LogicalComparisonJoin>().join_type;
+    if (type == dd::JoinType::SEMI && unmeasured(unmeasured, *input->children[1])) return true;
+    if (type == dd::JoinType::RIGHT_SEMI && unmeasured(unmeasured, *input->children[0])) return true;
+  }
+  return false;
+}
+
 StagePlan Placer::Once(OptimizedPlan& plan) {
   auto& root = *plan.root;
   auto across_of = [](const std::vector<Alt>& alts, bool across) {
@@ -2472,6 +2506,33 @@ StagePlan Placer::Once(OptimizedPlan& plan) {
   if (!best) throw NotPlaced("no placement gives the result on the asking node");
   if (best->Total() >= kBanned) {
     throw NotPlaced(held_back_.empty() ? "every placement needs a stage that cannot be written as SQL" : held_back_);
+  }
+  // When costing copies of a common subquery, the winner so far can be
+  // a cheaper local evaluation of that subquery just once.
+  const double local = std::min(best->Total(), options_.cost_to_beat);
+  if (!options_.unmeasured_filters.empty() && !options_.across && !original_ &&
+      (!best->fragment.across || best->Total() >= options_.cost_to_beat) && local >= 0.5 && held_back_.empty() &&
+      banned_.empty() && UncertainSemiGroups()) {
+    // Cost the same bound tree once with its original cardinalities, in this
+    // transaction. Keep the local choice unless the new plan saves at least
+    // a third and actually partitions scan work, without a predicted spill.
+    auto options = options_;
+    options.cost_to_beat = local / 1.5;
+    Placer other(context_, options);
+    other.original_ = &estimates_;
+    try {
+      auto alternative = other.Run(plan);
+      if (alternative.held_back.empty() && alternative.memory.empty() &&
+          std::any_of(alternative.stages.begin(), alternative.stages.end(), [](const auto& stage) {
+            return stage.on_workers && !stage.shares.empty() && stage.output == Output::kHash;
+          })) {
+        alternative.estimates.emplace_back(
+            "DuckDB's original estimates favored distributing groups after a semi join with unmeasured filters");
+        return alternative;
+      }
+    } catch (const NotPlaced&) {
+      // The original local plan is still valid.
+    }
   }
   if (best->Total() >= options_.cost_to_beat) {
     out_.cost = best->Total();

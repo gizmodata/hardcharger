@@ -417,3 +417,48 @@ def test_parquet_columns_share_metadata_but_keep_their_own_estimates(tpch, tmp_p
         session.execute(sql="SET hardcharger.ndv_estimates = false")
         session.execute(sql="RESET hardcharger.ndv_background")
         session.execute(sql="SET hardcharger.distribution = 'auto'")
+
+
+@pytest.mark.test_hooks
+def test_unmeasured_semi_join_can_reconsider_a_local_plan(module_launcher):
+    """A selective IN filters all copies of a value together. At these planning costs
+    the inflated number of groups keeps a substantial scan on the coordinator."""
+    h.assert_test_hooks()
+    data = h.tpch_data(scale=1, files=32)
+    env = {**h.PLAN_AS_LARGE, "HARDCHARGER_PLACEMENT_FILTERED_MAX_BYTES": "70000"}
+    cluster = h.start_cluster(launcher=module_launcher, count=3, threads=2, memory="2GiB",
+                              env_for=lambda name: env)
+    try:
+        h.attach_data(cluster=cluster, data=data, source="lake")
+        session = cluster.coordinator.running.admin()
+        session.execute(sql="USE lake.main; SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false")
+        # The coordinator's thread count controls the placement cost, independently
+        # of the host's CPU count. Keep the two peers small.
+        session.execute(sql="SET threads=24")
+        sql = data["queries"][20]
+        note = "semi join with unmeasured filters"
+        session.execute(sql="SET hardcharger.distribution='off'")
+        expected = h.encoded_rows(table=session.query(sql=sql))
+        session.execute(sql="SET hardcharger.distribution='auto'; SET hardcharger.ndv_estimates=true")
+        assert h.explain(session=session, sql=sql)["would_distribute"] == "false"
+        session.execute(sql="RESET hardcharger.ndv_estimates")
+        plan = h.explain(session=session, sql=sql)
+        assert plan["would_distribute"] == "true"
+        assert note in plan["placement"]
+        actual, statement, _ = h.run(session=session, sql=sql)
+        assert h.encoded_rows(table=actual) == expected
+        assert any(stage["kind"] == "exchange" for stage in statement["distribution"]["stages"])
+        cheap = h.explain(session=session, sql="SELECT count(*) FROM nation")
+        assert cheap["would_distribute"] == "false"
+        session.execute(sql="SET hardcharger.ndv_estimates=false")
+        assert note not in h.explain(session=session, sql=sql)["placement"]
+        session.execute(sql="RESET hardcharger.ndv_estimates; SET hardcharger.distribution='force'")
+        forced = h.explain(session=session, sql=sql)
+        assert forced["would_distribute"] == "true"
+        assert note not in forced["placement"]
+        session.execute(sql="SET hardcharger.distribution='cluster'")
+        actual, statement, _ = h.run(session=session, sql=sql)
+        assert h.encoded_rows(table=actual) == expected
+        assert statement["distribution"]["stages"]
+    finally:
+        cluster.stop()

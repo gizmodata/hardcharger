@@ -226,6 +226,8 @@ struct PlacementOptions {
   // Prefer the cheapest plan with a stage on the tasks to a cheaper one without (a caller
   // that insists on the cluster); without such a plan, the cheapest.
   bool across = false;
+  // An unmeasured filter can make a semi join appear to keep too many groups.
+  std::set<const duckdb::LogicalOperator*> unmeasured_filters;
   // With `across`: the cheapest plan with nothing on the tasks is still taken when it costs
   // under the cheapest plan with a stage there divided by this (0: never). For a statement too
   // big to race, which the cluster usually wins but not always: TPC-DS Q67 at SF1000 gathers
