@@ -1259,21 +1259,27 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
         double weight;
       };
       std::vector<Member> known;
-      bool waiting = false;
+      const auto before = bounds_wanted.size();
       for (const auto& member : members) {
         auto request = BoundsOf(*member.get, member.column, tasks);
         if (!request) continue;
         auto found = bounds.find(request->id);
         if (found == bounds.end()) {
           bounds_wanted.push_back(std::move(*request));
-          waiting = true;
         } else if (found->second) {
           double weight = 0;
           for (const auto& bound : *found->second) weight += bound.weight;
           known.push_back({&member, &*found->second, weight});
         }
       }
-      if (waiting) continue;
+      // Matching cuts need at least two sources. Don't open up to 32 Parquet
+      // footers (or query a lake catalog) just to learn one side's ranges.
+      if (known.empty() && bounds_wanted.size() == before + 1) {
+        bounds_wanted.pop_back();
+        note("no key ranges, skipped bounds lookup for a single eligible source");
+        continue;
+      }
+      if (bounds_wanted.size() != before) continue;
       if (known.size() < 2) {
         note("no key ranges, fewer than two of its sources have every file's bounds of it (" + std::to_string(known.size()) + " of " +
              std::to_string(members.size()) + ")");

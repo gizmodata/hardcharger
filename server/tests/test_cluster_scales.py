@@ -350,6 +350,28 @@ def test_equal_row_cuts_are_reported_for_each_scan(three, tmp_path):
     assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
 
 
+def test_shared_join_ranges_need_two_eligible_sources(three, tmp_path):
+    _, client = three
+    # Six files allow two samples per worker. A single file on the other
+    # side of the join rules out shared ranges before opening any footers.
+    with duckdb.connect() as writer:
+        for part in range(6):
+            writer.execute(query=f"COPY (SELECT range AS i FROM range({part * 10000}, {(part + 1) * 10000})) "
+                                 f"TO '{tmp_path / f'part-{part}.parquet'}' (FORMAT PARQUET)")
+        writer.execute(query=f"COPY (SELECT range AS i FROM range(60000)) "
+                             f"TO '{tmp_path / 'small.parquet'}' (FORMAT PARQUET)")
+    client.execute(sql=BY_ROWS)
+    parts = f"read_parquet('{tmp_path / 'part-*.parquet'}')"
+    small = f"read_parquet('{tmp_path / 'small.parquet'}')"
+    sql = f"SELECT sum(a.i) FROM {parts} a JOIN {small} b ON a.i=b.i"
+    assert "skipped bounds lookup for a single eligible source" in explain(client=client, sql=sql)["placement"]
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+    # A third source can use matching cuts even though the second cannot.
+    joined = sql + f" JOIN {parts} c ON c.i=a.i"
+    assert "2 of 3 sources can be read in key ranges" in explain(client=client, sql=joined)["placement"]
+    assert same_as_one_node(client=client, sql=joined, settings=BY_ROWS).get("distribution")
+
+
 def test_a_files_footer_is_read_once_for_its_plans(three, tmp_path):
     """The row groups a source is cut along come from its files' footers, read when the statement is planned.
     A footer read is kept under its file's path, size and modification time: the next plans of the file read

@@ -143,6 +143,8 @@ own changelog in `python/CHANGELOG.md`.
 - Distributed DuckLake planning batches the catalog lookups for grouping
   and join columns and reuses identical file and delete listings within
   the same plan and snapshot. Each column still has its own distinct count.
+- When only one source in a join can use matching ranges, the planner
+  skips the Parquet footer or DuckLake catalog lookup for those ranges.
 - Startup checks ownership and name holders through PostgreSQL's object
   indexes while registering large catalogs. The [first-start benchmark](server/tests/bench_rbac_startup.py)
   measures startup and scan counts at 30,000 and one million names.
