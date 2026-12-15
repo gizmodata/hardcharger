@@ -1,6 +1,7 @@
 """DuckDB instance options at server startup, including the local cluster."""
 
 import json
+import secrets
 import subprocess
 from pathlib import Path
 
@@ -125,6 +126,17 @@ def test_aliases_and_invalid_values_are_refused_without_echoing_values(tmp_path)
     refused(args=["--config", str(object=config)], message="duckdb.threads needs a scalar value")
     config.write_text(data="duckdb:\n  threads: 2\n  worker_threads: private-canary\n", encoding="utf-8")
     refused(args=["--config", str(object=config)], message="duplicate setting for duckdb.threads")
+
+
+def test_thread_count_does_not_obscure_unrelated_startup_errors(tmp_path):
+    database = tmp_path / "invalid-12345.duckdb"
+    database.write_bytes(data=b"not a DuckDB file")
+    env = {**clean_environment(), "HARDCHARGER_ADMIN_PASSWORD": secrets.token_hex(nbytes=24)}
+    result = subprocess.run(args=[str(object=BINARY), "--duckdb", "threads=1", "--database", str(object=database)],
+                            capture_output=True, text=True, timeout=30, env=env, cwd=tmp_path)
+    assert result.returncode == 1
+    if database.name not in result.stderr:
+        pytest.fail(reason="The startup failure did not identify the invalid database file", pytrace=False)
 
 
 def test_local_cluster_splits_machine_settings_before_open(launcher, tmp_path):

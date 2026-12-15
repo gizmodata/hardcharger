@@ -1360,9 +1360,10 @@ int main(int argc, char** argv) {
     // error may quote a connection string (the store's, an ATTACH's) or a credential, so it
     // gets the redaction the store's and the engine's errors get (and so does the app that
     // embeds the server).
-    std::vector<std::string> hidden = {config.rbac_store_uri};
-    for (const auto& [name, value] : config.duckdb) hidden.push_back(value);
-    const std::string error = hc::RedactCredentials(e.what(), hidden);
+    // ValidateDuckSettings already rejects sensitive options and hides invalid
+    // values. Replacing public settings such as threads=1 corrupts unrelated
+    // file names and port numbers in the startup diagnostic.
+    const std::string error = hc::RedactCredentials(e.what(), {config.rbac_store_uri});
     hc::LogFatal(error);
     hc::embedding::Failed(error);
     return 1;
