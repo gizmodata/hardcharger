@@ -171,6 +171,25 @@ TEST_F(SqlText, InternalFilenameBindsPreservePredicatesAndReuseValues) {
   EXPECT_TRUE(original->Equals(*actual));
 }
 
+TEST_F(SqlText, BinaryFilenameBindsRequireLiteralLists) {
+  const std::string sql =
+      "SELECT filename COLLATE \"binary\" IN ('a', 'á''hardcharger_cluster_node()'), "
+      "filename COLLATE \"binary\" NOT IN ('a')";
+  const auto bound = hardcharger::BindInternalSql(connection_.get(), sql);
+  ASSERT_TRUE(bound.parameters.is_object());
+  EXPECT_EQ(bound.parameters.as_object().size(), 2);
+  EXPECT_EQ(bound.PinnedSql("node-c"),
+            "SELECT filename COLLATE \"binary\" IN ($hc_file_1, $hc_file_2), "
+            "filename COLLATE \"binary\" NOT IN ($hc_file_1)");
+  for (const auto* other :
+       {"SELECT filename COLLATE nocase IN ('a')", "SELECT filename COLLATE \"binary\" IN ('a', upper('b'))",
+        "SELECT 'filename COLLATE \"binary\" IN (''a'')' /* filename COLLATE \"binary\" IN ('a') */"}) {
+    const auto untouched = hardcharger::BindInternalSql(connection_.get(), other);
+    EXPECT_TRUE(untouched.parameters.is_null());
+    EXPECT_EQ(untouched.sql, other);
+  }
+}
+
 TEST_F(SqlText, RetryPinsOnlyUnquotedCallsAfterBindingRangeBoundaries) {
   const std::string untouched =
       ",'hardcharger_cluster_node()', \"hardcharger_cluster_node()\", $q$hardcharger_cluster_node()$q$, "

@@ -74,6 +74,9 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
     shares[least].push_back(file);
     weight[least] += sized ? std::max<int64_t>(file->bytes, 1) : 1;
   }
+  // Paths identify exact files, even when the caller's default collation
+  // considers distinct names equal. Use the same byte ordering as std::string.
+  const std::string path = "filename COLLATE \"binary\"";
   // DuckDB evaluates a filename filter against each candidate file before opening
   // it. A long IN list makes even an idle reader copy and evaluate that whole
   // expression per file. Try one contiguous path range per node for large lists,
@@ -99,9 +102,7 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
     int64_t most = 0;
     for (size_t i = 0; i < count; ++i) most = std::max(most, prefix[cuts[i + 1]] - prefix[cuts[i]]);
     if (most <= 1.10 * *std::max_element(weight.begin(), weight.end())) {
-      // Match std::string's byte ordering even under a non-binary default
-      // collation. Open ends cover unlisted paths; task zero takes NULLs too.
-      const std::string path = "filename COLLATE \"binary\"";
+      // Open ends cover unlisted paths; task zero takes NULLs too.
       auto bound = [&](size_t i) { return "'" + dd::StringUtil::Replace(order[cuts[i]]->path, "'", "''") + "'"; };
       ScanSplit split;
       for (size_t i = 0; i < count; ++i) {
@@ -137,11 +138,12 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
   std::vector<const ScanFile*> others;
   for (int task = 1; task < tasks; ++task) others.insert(others.end(), shares[task].begin(), shares[task].end());
   // Everything that is not another task's: this task's files, and rows of no listed file.
-  split.predicates.push_back(others.empty() ? "TRUE" : "COALESCE(NOT (filename IN (" + list(others) + ")), TRUE)");
+  split.predicates.push_back(others.empty() ? "TRUE" : "COALESCE(NOT (" + path + " IN (" + list(others) + ")), TRUE)");
   for (int task = 1; task < tasks; ++task) {
     // IS TRUE keeps the test a per-file constant inside the scan (an unguarded IN over many
     // constants becomes a join probing every row) and gives rows without a file to the first task.
-    split.predicates.push_back(shares[task].empty() ? "FALSE" : "(filename IN (" + list(shares[task]) + ")) IS TRUE");
+    split.predicates.push_back(shares[task].empty() ? "FALSE"
+                                                    : "(" + path + " IN (" + list(shares[task]) + ")) IS TRUE");
   }
   return split;
 }

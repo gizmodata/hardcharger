@@ -110,6 +110,25 @@ TEST_F(FileSharing, AFileListedMoreThanOnceIsReadAsOftenByOneTask) {
   EXPECT_FALSE(FileShares({{a, 10}, {a, 10}, {a, 10}}, 3).has_value());
 }
 
+TEST_F(FileSharing, FileListsKeepCollationEquivalentNamesOnSeparateTasks) {
+  const auto split = FileShares({{"A", 1}, {"a", 1}, {"Á", 1}, {"á", 1}, {"à", 1}, {"À", 1}}, 3);
+  ASSERT_TRUE(split);
+  ASSERT_EQ(split->share.counts, (std::vector<size_t>{2, 2, 2}));
+  std::string matches;
+  for (const auto& predicate : split->predicates) {
+    matches += (matches.empty() ? "" : " + ") + std::string("CASE WHEN ") + predicate + " THEN 1 ELSE 0 END";
+  }
+  for (const char* collation : {"binary", "nocase", "noaccent", "nocase.noaccent"}) {
+    Must(connection_, std::string("SET default_collation='") + collation + "'");
+    const auto wrong = Query(connection_,
+                             "SELECT * FROM (VALUES (NULL), ('A'), ('a'), ('Á'), ('á'), ('à'), ('À'), ('ä'), ('a')) "
+                             "t(filename) WHERE " +
+                                 matches + " <> 1");
+    ASSERT_TRUE(wrong.error.empty()) << wrong.error;
+    EXPECT_TRUE(wrong.rows.empty()) << collation;
+  }
+}
+
 TEST_F(FileSharing, CompactRangesCoverEveryFilenameOnceWithBinaryOrdering) {
   std::vector<ScanFile> files;
   for (int i = 0; i < 1200; ++i) {
@@ -142,7 +161,7 @@ TEST(FileRanges, KeepGreedyAssignmentsIfPathRangesWouldBeSkewed) {
   FileBalance balance;
   const auto split = FileShares(files, 3, &balance);
   ASSERT_TRUE(split);
-  EXPECT_NE(split->predicates[1].find("filename IN ("), std::string::npos);
+  EXPECT_NE(split->predicates[1].find("filename COLLATE \"binary\" IN ("), std::string::npos);
   EXPECT_LT(balance.heaviest, 0.34);
 }
 
@@ -683,9 +702,9 @@ TEST_F(FileSharing, AJoinOnAKeyTakesKeyRangesWhereTheScansOfferThemBesideFileSha
         EXPECT_NE(task.find("/fact/"), std::string::npos) << task;
         EXPECT_NE(task.find("/other/"), std::string::npos) << task;
         EXPECT_NE(task.find(" >= " + std::to_string(24000 / tasks)), std::string::npos) << task;
-        EXPECT_EQ(task.find("filename IN"), std::string::npos) << task;
+        EXPECT_EQ(task.find("filename COLLATE \"binary\" IN"), std::string::npos) << task;
       } else {
-        EXPECT_NE(task.find("filename IN"), std::string::npos) << task;
+        EXPECT_NE(task.find("filename COLLATE \"binary\" IN"), std::string::npos) << task;
       }
       auto expected = Query(connection_, sql);
       ASSERT_FALSE(expected.rows.empty()) << sql;

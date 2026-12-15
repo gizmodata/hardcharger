@@ -145,7 +145,7 @@ def test_a_table_is_shared_out_by_its_files_at_the_snapshot_the_catalog_has_it_a
     assert sum(row["n"] for row in expected) == ROWS and asked.loads and other.loads == []
     plan = shared_out(lake=lake, sql=alone, table="four", expected=expected)
     # Each node has two of the four data files, by their names, and read the table from the catalog itself.
-    assert "on every node" in plan["placement"] and "filename IN" in plan["fragment_sql"], plan
+    assert "on every node" in plan["placement"] and 'filename COLLATE "binary" IN' in plan["fragment_sql"], plan
     assert len(set(re.findall(r"ns/four/data/[^']*\.parquet", plan["fragment_sql"]))) == 2, plan
     assert other.loads and set(other.loads) == {"four"}, other.loads
     # In auto, ten thousand rows are not worth the nodes: one node, and nothing to pin.
@@ -215,7 +215,7 @@ def test_delete_files_are_applied_by_the_node_that_reads_the_rows(lake):
         exact = one_node(admin, EXACT.format(source=source))
         assert exact[0]["n"] == rows - rows // 10 - len(gone) + 1, exact
         plan = shared_out(lake=lake, sql=EXACT.format(source=source), table=table, expected=exact)
-        assert ("file_row_number" if table == "one" else "filename IN") in plan["fragment_sql"], plan
+        assert ("file_row_number" if table == "one" else 'filename COLLATE "binary" IN') in plan["fragment_sql"], plan
         shared_out(lake=lake, sql=AGGREGATE.format(source=source), table=table)
         # Which rows are left: none of the deleted, and the one written after.
         left = f"SELECT i, count(*) AS n FROM {source} WHERE i % 10 = 3 OR i IN ({', '.join(str(i) for i in gone)}) GROUP BY i ORDER BY i"
@@ -262,7 +262,7 @@ def test_a_commit_between_two_nodes_reads_changes_nothing_of_the_answer(lake, co
     plan = explain(admin, sql)
     assert plan["would_distribute"] == "true" and pinned_note(table=table, snapshot=planned) in plan["placement"], plan
     # Every node has a share: the third's is its own files, not the rows no other node has.
-    assert re.search(r"node-c'\)\) THEN \(\(CAST\(\(filename IN", plan["fragment_sql"]), plan
+    assert re.search(pattern=r"node-c'\)\) THEN \(\(CAST\(\(filename COLLATE \"binary\" IN", string=plan["fragment_sql"]), plan
     # When the second node asks its catalog for the table: its part has started, the third's has not.
     at = CommitAt(table=table, commit=lambda: commit(warehouse, table))
     lake.catalogs[1].on_load = at
@@ -341,7 +341,7 @@ def test_a_version_the_statement_names_is_read_by_every_node_and_a_time_by_the_a
     plan = explain(admin, at_version)
     assert plan["would_distribute"] == "true", plan
     assert "ice.ns.four: an Iceberg table, read at the version the statement names\n" in plan["placement"], plan
-    assert versions(plan=plan, table="four") == {str(second)} and "filename IN" in plan["fragment_sql"], plan
+    assert versions(plan=plan, table="four") == {str(object=second)} and 'filename COLLATE "binary" IN' in plan["fragment_sql"], plan
     assert admin.rows(sql=at_version) == expected
     assert other.loads
 

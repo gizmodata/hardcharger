@@ -252,6 +252,36 @@ def test_one_big_file_is_split_by_row_groups(three, tmp_path):
     assert same_as_one_node(client=client, sql=numbered, settings=BY_ROWS).get("distribution")
 
 
+def test_file_lists_distinguish_paths_equal_under_the_default_collation(three, tmp_path):
+    """Two non-first tasks must never select the same file through different names."""
+    nodes, client = three
+    files = tmp_path / "accented"
+    files.mkdir()
+    for group, stem in enumerate(iterable=("e", "é", "è", "ê", "ë", "ě")):
+        source = tmp_path / "source.parquet"
+        write_parquet(path=source, rows=5000, columns=f"range AS i, {group} AS g")
+        source.rename(target=files / f"{stem}'雪-hardcharger_cluster_node().parquet")
+    sql = f"SELECT g, count(*) AS n, sum(i) AS total FROM read_parquet('{files}/*.parquet') GROUP BY g ORDER BY g"
+    sessions = [node.running.admin() for node in nodes]
+    try:
+        client.execute(sql="SET hardcharger.ndv_estimates=false")
+        for collation in (None, "nocase", "noaccent"):
+            if collation:
+                for session in sessions:
+                    session.execute(sql=f"SET GLOBAL default_collation='{collation}'")
+            doc = same_as_one_node(client=client, sql=sql, settings=BY_ROWS)
+            fragments = doc["distribution"]["fragments"]
+            assert len(fragments) == 3
+            fragment = fragments[0]
+            assert 'filename COLLATE "binary" IN' in fragment["sql"]
+            assert "雪" not in fragment["sql"]
+            assert sum("雪" in p["value"] for p in fragment["parameters"]) == 4
+    finally:
+        for session in sessions:
+            session.close()
+            session.client.close()
+
+
 @pytest.mark.parametrize(argnames="ducklake", argvalues=[False, True])
 def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path, launcher, ducklake):
     nodes, client = three
@@ -284,7 +314,7 @@ def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path, launc
         plan = explain(client=client, sql=sql)
         fragment = plan["fragment_sql"]
         assert plan["would_distribute"] == "true"
-        assert "collate" in fragment.lower() and "filename in (" not in fragment.lower()
+        assert 'filename COLLATE "binary" <' in fragment and 'filename COLLATE "binary" IN' not in fragment
         doc = same_as_one_node(client=client, sql=sql, settings=BY_ROWS)
         actual = doc["distribution"]["fragments"][0]
         assert "雪" not in actual["sql"]

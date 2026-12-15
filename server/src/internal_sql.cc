@@ -59,12 +59,16 @@ InternalStatement BindInternalSql(duckdb_v2_connection_handle connection, std::s
     if ((t[i].Is(DUCKDB_V2_TOKEN_TYPE_IDENTIFIER) || t[i].Is(DUCKDB_V2_TOKEN_TYPE_KEYWORD)) &&
         t[i].Value() == "filename") {
       auto at = i + 1;
+      if (at + 1 < t.size() && t[at].IsWord("COLLATE") &&
+          (t[at + 1].Is(DUCKDB_V2_TOKEN_TYPE_IDENTIFIER) || t[at + 1].Is(DUCKDB_V2_TOKEN_TYPE_KEYWORD)) &&
+          t[at + 1].Value() == "binary") {
+        at += 2;
+        if (at + 1 < t.size() && (t[at].text == "<" || t[at].text == ">=") && string(at + 1)) {
+          selected[at + 1] = "file";
+        }
+      }
       if (at < t.size() && t[at].IsWord("NOT")) ++at;
       if (at + 1 < t.size() && t[at].IsWord("IN") && t[at + 1].text == "(") list(at + 2, ")");
-      if (i + 4 < t.size() && t[i + 1].IsWord("COLLATE") && t[i + 2].Value() == "binary" &&
-          (t[i + 3].text == "<" || t[i + 3].text == ">=") && string(i + 4)) {
-        selected[i + 4] = "file";
-      }
     }
     if (!t.empty() && t[0].IsWord("COPY") && t[i].IsWord("TO") && string(i + 1)) selected[i + 1] = "file";
     if (i + 1 >= t.size() || t[i + 1].text != "(") continue;

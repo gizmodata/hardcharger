@@ -157,6 +157,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- Distributed scans compare file paths byte for byte. A case- or accent-insensitive
+  default collation could previously assign the same file to multiple workers
+  and count its rows more than once.
 - The hash exchange retry test now waits for a worker to send data before
   stopping it. A faster repeat could previously finish before the timed
   stop and report a missing retry.
