@@ -141,7 +141,8 @@ own changelog in `python/CHANGELOG.md`.
   was revoked. [#125](https://github.com/gizmodata/hardcharger/issues/125)
 - The release workflow assigns ThreadSanitizer test files consistently and
   runs the Windows serial and parallel suites on separate standard runners
-  against the same binaries. Both suites must pass before signing.
+  against the same binaries. Each Windows test job creates its own PostgreSQL
+  database for access-control tests. Both suites must pass before signing.
   [#118](https://github.com/gizmodata/hardcharger/issues/118)
 - Cancelling a distributed attempt also cancels the statements on its
   reserved worker sessions. Chargewire retries the interrupt if cancellation
