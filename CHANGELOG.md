@@ -101,6 +101,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- The [distributed query guide](docs/distributed.md#checking-worker-capacity)
+  explains how to check live thread and memory budgets, interpret worker
+  slots and distinguish worker waits from the local statement queue.
 - PostgreSQL 17 Alpine and 18 integration test containers use pinned
   multi-architecture image digests. [#131](https://github.com/gizmodata/hardcharger/issues/131)
 - CI checks the Engine SDK checksum manifest against the digest pinned

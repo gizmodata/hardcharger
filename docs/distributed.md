@@ -267,11 +267,17 @@ server's default or Off / Auto / Force for that tab alone.
 
 In `auto`, a `SELECT` that may be faster on one node starts there at once. If it hasn't
 finished after `hardcharger.race_delay_ms` (1000 ms), the same statement starts across the
-nodes too; the first to answer wins and the other is cancelled. Statements whose scans read
-fewer than `hardcharger.race_min_rows` (1,000,000) rows run on one node without a race, and
-those over `hardcharger.race_max_rows` (2,000,000,000) go across the nodes at once. Writes
-and statements inside a transaction never race. `0` starts both sides together, and `-1`
-turns racing off.
+nodes too. The first to answer wins and the other is cancelled. A delay of `0` starts both
+sides together and `-1` disables racing. Writes and statements in a transaction never race.
+
+For eligible queries with scan estimates, the planner checks two bounds in order.
+
+1. If scans would read more than `hardcharger.race_max_rows` (2,000,000,000) rows
+   before filters, the planner skips the race and plans across the cluster. It can
+   still choose one node if the estimated cost there is less than half the cluster
+   cost. Set this bound to `0` to disable it.
+2. Otherwise, if scans would keep fewer than `hardcharger.race_min_rows` (1,000,000)
+   rows after filters, the statement runs on one node without a race.
 
 ### Reading `EXPLAIN DISTRIBUTED`
 
@@ -420,8 +426,13 @@ Iceberg table runs on the coordinating node).
 
 ### Waiting for workers
 
-When a statement has a local execution slot but needs capacity elsewhere,
-SQL Monitor shows it as queued. The web UI and interactive client identify
+After local admission, the coordinator reserves worker slots and working memory
+in node-name order. It holds earlier reservations while it waits for the next
+node. Workers using those reservations skip the local statement queue. The
+caller's statement keeps its local slot, if enforced, through the worker wait.
+Bypassing the local queue still leaves worker admission in effect.
+
+SQL Monitor shows a statement waiting for workers as queued. The web UI and interactive client identify
 the node it is waiting on. The statement document keeps its normal
 Chargewire lifecycle state and sets `distribution.state` to `queued`.
 Inspect `distribution.admission` for the node, requested slots and resource.
@@ -451,8 +462,9 @@ or client cancellation can end either wait. A distributed timeout identifies
 the blocking node and releases partial reservations. In v2.15.0 this wait
 had no separate deadline.
 
-Set the startup default with `--cluster-distribution-admission-timeout`
-or the YAML option `cluster_distribution_admission_timeout`. Administrators
+Set the startup default with `--cluster-distribution-admission-timeout`,
+`HARDCHARGER_CLUSTER_DISTRIBUTION_ADMISSION_TIMEOUT` in the environment or
+`cluster_distribution_admission_timeout` in YAML, in that order of precedence. Administrators
 can change the default for new statements on the connected node or on all
 current members. Each node restores its own startup value on global reset.
 
@@ -463,13 +475,43 @@ RESET GLOBAL hardcharger.distribution_admission_timeout ON CLUSTER;
 
 A session override takes precedence until
 `RESET hardcharger.distribution_admission_timeout`. Read-only sessions can
-change their own value. Read-only queries currently run locally.
+change their own value, though statements in those sessions currently run locally.
 
 For eligible partial aggregates, the coordinator first tries to reserve
 capacity to replace lost workers locally. If that grant cannot fit, it can
 reserve just the required slots, even on an idle node. Losing a worker then
 requires retrying the statement. A streaming plan or a plan with no retries
 left must keep the recovery capacity it needs.
+
+### Checking worker capacity
+
+An unrestricted administrator can compare current node budgets with the
+planner's [`worker_capacity` estimate](#reading-explain-distributed).
+
+```sql
+SELECT node_name, threads, memory_limit_bytes, running_fragments, fragment_slots
+FROM hardcharger_cluster_members() WHERE alive ORDER BY node_name;
+```
+
+`threads` is the shared DuckDB pool on each node. `fragment_slots` is the
+node's capacity for worker sessions. `running_fragments` counts sessions
+holding a slot, including results still being read. It excludes unused
+reservations and the coordinator's own reducer. Subtracting these counts can
+overstate free slots. A statement may also wait for its turn or for working
+memory even when slots are free. Peer counts refresh on the next heartbeat.
+
+For example, `--local-cluster 2 --duckdb threads=6 --memory-limit 8GiB`
+gives each node three threads and 4 GiB. Each reserves 256 MiB for streams,
+leaving 3,840 MiB (`4026531840` bytes) for DuckDB. `current_setting('memory_limit')`
+displays a rounded size. For the exact finite engine limit use `memory_limit_bytes`
+or the `hardcharger_duckdb_memory_limit_bytes` gauge.
+
+At runtime, `SET GLOBAL threads = 8` changes only the connected node. An
+unrestricted administrator can use [`ON CLUSTER`](../README.md#runtime-settings-across-the-cluster)
+to set the value on each current member. Live changes to `threads` and
+`memory_limit` go directly to each engine without dividing the values again.
+They affect the admission memory budget for new grants, including a request
+already waiting at the head of the queue. Existing grants remain valid.
 
 ### Execution progress
 
@@ -484,11 +526,8 @@ left must keep the recovery capacity it needs.
   [SQL Monitor guide](sql-monitor.md#a-clusters-nodes-and-distributed-statements).
 - **The Cluster page** (`/ui/cluster`, and a header pill: "Cluster · N of M nodes") shows
   membership, node health, the threads and memory each node runs with, and active work
-  across the nodes. The fragment count comes from `hardcharger_cluster_members()`.
-  `running_fragments` counts worker sessions holding a slot, including results
-  still being read. It excludes unused reservations and the coordinator's own
-  reducer. `fragment_slots` is the worker session capacity. Neither measures
-  CPU usage. Peer counts refresh on the next heartbeat.
+  across the nodes. Its [fragment counts](#checking-worker-capacity) measure
+  occupied worker slots and capacity. They do not measure CPU usage.
 - **In SQL:** `hardcharger_cluster_members()`, `hardcharger_cluster_check()`,
   `hardcharger_cluster_sessions()`, `hardcharger_cluster_live_queries()` and
   `hardcharger_cluster_query('<sql>')` (one statement on every node, with each node's rows)
@@ -543,6 +582,7 @@ variables. They take effect at startup.
 | `cluster_exchange_object_retention_hours` | `24` | Exchange objects older than this are swept. |
 | `cluster_exchange_bloom_max_bytes` | `67108864` | The largest runtime filter (8 KiB to 64 MiB). |
 | `cluster_distribution` | `auto` | The server's default mode: `auto`, `off` or `force`. |
+| `cluster_distribution_admission_timeout` | `300` | Seconds to [wait for workers](#waiting-for-workers) across nodes and retries. Zero allows an unlimited wait. |
 | `cluster_heartbeat_seconds` | `2` | How often a node records itself and reads the others. |
 | `cluster_node_timeout_seconds` | `30` | How long a node may not answer before the others give it up. |
 | `cluster_stream_idle_seconds` | `60` | How long a node keeps a result stream that its reader has stopped taking. |
@@ -561,8 +601,8 @@ variables. They take effect at startup.
 | `hardcharger.distribution` | `cluster_distribution` | session or global | `auto`, `off` or `force`. |
 | `hardcharger.race_delay_ms` | `1000` | session | When the cluster joins a race (`0`: at once, `-1`: no race). |
 | `hardcharger.distribution_admission_timeout` | `cluster_distribution_admission_timeout` | session or global | Seconds to [wait for workers](#waiting-for-workers) across a statement's attempts. Default 300. Zero allows an unlimited wait. |
-| `hardcharger.race_min_rows` | `1000000` | session | Fewer rows than this: one node, no race. |
-| `hardcharger.race_max_rows` | `2000000000` | session | More rows than this: across the nodes, no race (`0`: no bound). |
+| `hardcharger.race_min_rows` | `1000000` | session | Below this estimate after scan filters, run locally if the upper bound did not apply. |
+| `hardcharger.race_max_rows` | `2000000000` | session | Above this estimate before scan filters, skip the race and [compare costs](#racing-one-node-against-the-cluster). Zero disables the bound. |
 | `hardcharger.stage_retries` | `2` | session | How often a `SELECT` that lost a node runs again without it (0 to 10). |
 | `hardcharger.exchange_bloom` | `true` | session | Runtime filters on joins whose rows travel. |
 | `hardcharger.exchange_bloom_max_bytes` | `cluster_exchange_bloom_max_bytes` | session or global | The largest runtime filter. |

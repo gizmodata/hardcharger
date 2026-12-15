@@ -947,13 +947,16 @@ For settings provided by an extension, load it and configure it in init SQL.
 The ready log records effective startup values. An unrestricted administrator can
 also read them after startup with
 `SELECT name, value FROM hardcharger_settings() WHERE name LIKE 'hardcharger.duckdb.%'`.
-These values include the effect of init SQL. For live values after a later `SET`,
-use `current_setting('threads')` or `duckdb_settings()`.
+Each `hardcharger.duckdb.*` row is a startup snapshot of a setting passed to
+DuckDB through `duckdb`, with its effective value after init SQL. For live values
+after a later `SET`, use `current_setting('threads')` or `duckdb_settings()`.
 
 With `--local-cluster N`, `threads` and `memory_limit` are machine totals. Each
 node gets an equal share rounded down, with at least one thread per node. Other
 settings apply on every node. For a cluster on separate machines, configure each
-server individually. The [Helm chart](helm/hardcharger/README.md) accepts
+server individually. At runtime, `SET GLOBAL threads = 8` changes only the connected
+node. An administrator can use [`ON CLUSTER`](#runtime-settings-across-the-cluster)
+to set eight threads **per node** on the current members. The [Helm chart](helm/hardcharger/README.md) accepts
 `server.duckdb` per pod. In [Desktop](desktop/README.md) enter one `setting=value`
 per line in the `duckdb` server option.
 
@@ -2945,8 +2948,12 @@ it keeps a node in the cluster while running its client queries locally by defau
   `draining`, `gone`, or `unreachable` for a peer that doesn't answer), `alive` (heard from
   within five heartbeats), `source` (`self`, `store`, `peer`), versions, `hostname`,
   `started_at`, `heartbeat_at`, `heartbeat_age_seconds`, `threads`, `memory_limit_bytes`,
-  `running_fragments` and `fragment_slots` (the node's share of distributed statements), and
-  `error` (why a peer doesn't answer).
+  `running_fragments`, `fragment_slots` and `error` (why a peer doesn't answer).
+  `running_fragments` counts worker sessions holding a slot, including results still
+  being read. It excludes unused reservations and the coordinator's own reducer.
+  `fragment_slots` is worker session capacity. A worker can use multiple threads
+  from the node's shared DuckDB pool. See [worker admission](docs/distributed.md#waiting-for-workers)
+  for why a statement can wait even with slots apparently free.
 - **Cluster-wide views.** `hardcharger_cluster_query('<sql>')` runs the SQL on every live node
   (this one included, over its own cluster port) as the administrator and returns each node's
   rows with `node_name` and `node_url` in front; a node that doesn't answer is one row with
@@ -3113,12 +3120,21 @@ it keeps a node in the cluster while running its client queries locally by defau
   `DELETE ... USING`, `UPDATE ... FROM`, a `DELETE` or `UPDATE` without a `WHERE`, a write
   inside an open transaction, and a write to a table that is not a DuckLake table.
 
-  **Memory and waiting.** Rows a statement keeps on a node between its parts are let go
+  **Waiting for workers.** Once admitted locally, a distributed statement reserves
+  capacity on the nodes it needs. SQL Monitor can show it as **Queued** while
+  it still holds its local slot. The [worker wait](docs/distributed.md#waiting-for-workers)
+  has its own limit, `hardcharger.distribution_admission_timeout` (default 300 seconds
+  across nodes and retries, zero for unlimited). `hardcharger.max_queue_wait` applies
+  to the local statement queue.
+
+  **Memory.** Rows a statement keeps on a node between its parts are let go
   when the statement ends; `hardcharger_cluster_stages()` lists what a node holds. They are kept in the
   engine's buffer pool: they count against the node's memory limit, and DuckDB evicts them
-  to its `temp_directory` when it needs the room, like its own data. A cluster node sets a
-  sixteenth of its memory limit (at most 4 GiB) aside for the batches on their way between
-  nodes, and DuckDB's own `memory_limit` is the rest. The planner weighs what a plan
+  to its `temp_directory` when it needs the room, like its own data. At startup each
+  cluster node reserves 1/16 of its memory limit for batches in transit, raised to
+  64 MiB for small budgets and capped at both 1/8 of the limit and 4 GiB. DuckDB
+  gets the rest. A live `SET GLOBAL memory_limit` sets DuckDB's own limit directly
+  and leaves the stream reserve unchanged. The planner weighs what a plan
   holds in memory against that: a join's hash table and an aggregate's groups are built by
   the node that has their rows, and what would be over that node's memory DuckDB writes to
   its `temp_directory` and reads back, which the plan's cost counts as time, so a plan that
@@ -3179,13 +3195,14 @@ it keeps a node in the cluster while running its client queries locally by defau
   running keeps the same SQL racing, so a repeat never costs more than the one-node run. `0` starts both sides together and `-1` disables racing. SQL Monitor records the
   winner when both sides ran, and its statement document's `cluster_side` says how the
   cluster's side stood then: `won`, `running` (a measured loss, so the SQL races again) or `finished`.
-  The plan's own estimates skip races neither side can lose: a statement whose scans read fewer rows than
-  `hardcharger.race_min_rows` (default 1,000,000) runs on the asking node alone, and one
-  that reads more than `hardcharger.race_max_rows` rows of its tables (default 2,000,000,000;
-  `0`: no bound; every row a scan reads counts, whatever its filters keep) is planned across
-  the nodes at once, planned on its distinct-count sketches (taken first if missing), unless
-  the plan estimates one node at under half the cluster plan's cost (then it runs on the
-  asking node, and `reason` gives both estimates). `EXPLAIN DISTRIBUTED`'s `race` row gives the
+  The planner checks the upper bound first. If scans would read more than
+  `hardcharger.race_max_rows` rows before filtering (default 2,000,000,000, `0` for
+  no bound), it skips the race and plans across the nodes using distinct-count
+  sketches (taken first if missing). If the estimated cost on one node is less
+  than half the cluster cost, it runs locally and `reason` gives both estimates.
+  When the upper bound doesn't apply, scans estimated to keep fewer than
+  `hardcharger.race_min_rows` rows after filtering (default 1,000,000) run locally
+  without racing. `EXPLAIN DISTRIBUTED`'s `race` row gives the
   estimate and the choice, and its plan and `would_distribute` follow that choice. The
   race's cluster side takes the plan with a stage on the
   nodes whenever there is one (the race measures whether it pays). Writes never race.
