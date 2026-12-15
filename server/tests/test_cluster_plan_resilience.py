@@ -670,7 +670,12 @@ def test_race_max_rows_default_override_and_reset(three):
         rows = client.rows(sql="SELECT value, default_value FROM hardcharger_settings() "
                                "WHERE name = 'hardcharger.race_max_rows'")
         assert rows == [{"value": expected, "default_value": "1000000000"}]
-        return explain(client=client, sql=sql)["race"]
+        plan = explain(client=client, sql=sql)
+        # The large scan rules out a race at the default, but there is no shared source for a cluster plan.
+        if expected == "1000000000":
+            assert plan["eligible"] == "false" and plan["would_distribute"] == "false"
+            assert plan["race"].endswith("runs on one node")
+        return plan["race"]
 
     initial = check(expected="1000000000")
     assert "more than hardcharger.race_max_rows (1000000000)" in initial
@@ -730,18 +735,20 @@ def test_the_race_is_skipped_by_the_plans_estimates(three, tmp_path):
     # a fifth for a range): one node reads all 2.4M rows whatever the filter keeps.
     client.execute(sql="SET hardcharger.race_max_rows = 1000000")
     kept = f"SELECT g, count(*) AS n FROM read_parquet('{files}') WHERE i > 5 GROUP BY g ORDER BY g"
-    race = explain(client, kept)["race"]
+    plan = explain(client=client, sql=kept)
+    race = plan["race"]
     assert race.startswith("no: its scans read about 2400000 rows of their tables, more than hardcharger.race_max_rows "
-                           "(1000000); runs across the cluster, unless one node is estimated at under half its cost"), race
-    plan = explain(client, kept)
+                           "(1000000); runs "), race
     expected_kept = one_node(client, kept)
     client.execute(sql="SET hardcharger.distribution='auto'")
     rows, doc = run_query(session=client, sql=kept)
     assert_same_result(expected=expected_kept, actual=rows)
     # No race either way: where the plan's answer is, across the nodes or (clearly cheaper) on one.
     if plan["would_distribute"] == "true":
+        assert race.endswith("runs across the cluster, unless one node is estimated at under half its cost"), race
         assert doc["distribution"]["plan"] != "race", doc["distribution"]
     else:
+        assert race.endswith("runs on one node"), race
         assert plan["reason"].startswith("one node: estimated at") and not doc.get("distribution"), (plan, doc.get("distribution"))
     client.execute(sql="RESET hardcharger.race_max_rows")
     # Writes never race.

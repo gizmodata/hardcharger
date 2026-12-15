@@ -182,6 +182,8 @@ own changelog in `python/CHANGELOG.md`.
   disagree sharply with the optimizer. Recheck only the affected inputs,
   retaining measured filter counts through projections and the larger
   estimate for memory use. Explicit NDV settings are unchanged.
+- `EXPLAIN DISTRIBUTED` now follows the execution decision for queries too
+  large to race, including when the planner keeps the query on one node.
 - Local clusters give each node a separate spill directory below an explicit
   `duckdb.temp_directory`. Startup errors retain file names and port numbers
   that contain digits used in DuckDB settings. [#113](https://github.com/gizmodata/hardcharger/issues/113)

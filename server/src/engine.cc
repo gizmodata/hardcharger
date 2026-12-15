@@ -5239,12 +5239,15 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
   }
   {
     const int64_t race = settings().race_delay_ms.value_or(1000);
-    row("race", races ? "one node first; the cluster joins after " + std::to_string(race) + " ms"
+    const char* run_on = "on one node";
+    if (planned_with_margin && plan.eligible) {
+      run_on = "across the cluster, unless one node is estimated at under half its cost";
+    } else if (!planned_with_margin && skip.run_on == "cluster") {
+      run_on = "in auto mode after a cluster planning error";
+    }
+    row("race", races                 ? "one node first; the cluster joins after " + std::to_string(race) + " ms"
                 : skip.run_on.empty() ? std::string("no")
-                                      : "no: " + skip.why + "; runs " +
-                                            (planned_with_margin ? "across the cluster, unless one node is estimated at under half its cost"
-                                             : skip.run_on == "cluster" ? "in auto mode after a cluster planning error"
-                                                                        : "on one node"));
+                                      : "no: " + skip.why + "; runs " + run_on);
   }
   row("estimated_split_source_bytes", plan.source_bytes > 0 ? std::to_string(plan.source_bytes) : "");
   row("aggregates", plan.eligible ? std::to_string(plan.aggregates) : "");
