@@ -508,6 +508,20 @@ TEST_F(Placement, ExceptRespectsCollationsAndBagSemantics) {
   EXPECT_EQ(Wrong(numbers, Plan(numbers, 3, kHashed, kSplit)), "");
 }
 
+TEST_F(Placement, ExceptComparesRowsAfterReorderingAndCoercion) {
+  // The right DISTINCT may have hashed the same values in a different
+  // order, or with another type before the cast to the set operation's type.
+  const std::string left = "SELECT DISTINCT repeat(s, 10) AS v, t, g FROM fact WHERE k < 20000";
+  const std::string tail = " FROM fact WHERE k >= 20000 AND g < 4";
+  for (const auto& right : {"SELECT v,t,g FROM (SELECT DISTINCT t,repeat(s, 10) AS v,g" + tail + ")",
+                            "SELECT DISTINCT repeat(s, 10), t, g::BIGINT" + tail,
+                            "SELECT DISTINCT repeat(s, 10), t::TIMESTAMP, g::DECIMAL(12,2)" + tail}) {
+    const auto sql = "(" + left + ") EXCEPT (" + right + ")";
+    auto plan = Plan(sql, 3, kHashed, kSplit);
+    EXPECT_EQ(Wrong(sql, plan), "") << right;
+  }
+}
+
 TEST_F(Placement, ASideEveryNodeCanReadIsReadWholeByEachTask) {
   const std::string sql = "SELECT f.k, f.v, name FROM fact f JOIN dim USING (d) WHERE f.g = 2 AND region = 1";
   auto plan = Plan(sql, 4, kHashed, kSplit);
