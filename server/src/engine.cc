@@ -3910,7 +3910,9 @@ DistributedPlan Session::DistributedRewriteIn(std::string_view sql, int mode, do
   }
   auto context = PlannerContextHere();
   context.one_node_margin = one_node_margin;
-  context.reconsider_local = mode == 1 && !settings().ndv_estimates && retry_without_.empty();
+  // On retry the context already excludes lost workers and pins the original
+  // snapshots. Recheck costs on the survivors before declining distribution.
+  context.reconsider_local = mode == 1 && !settings().ndv_estimates;
   // Too big to race: planned once its distinct-count sketches are in (taken now, over the nodes,
   // if missing). Its choice of one node or many rests on them, and taking them costs seconds of
   // a statement that reads billions of rows: TPC-DS Q67 at SF1000 on fresh nodes, planned on
@@ -5168,7 +5170,7 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
       if (!planned_with_margin) {
         auto context = PlannerContextHere();
         context.reconsider_local = !races && skip.run_on != "one node" && DistributionMode() == 1 &&
-                                   !settings().ndv_estimates && retry_without_.empty();
+                                   !settings().ndv_estimates;
         plan = PlanByPlacement(context, sql, DistributionMode() == 2);
         RefuseTooManyParts(plan);
       }

@@ -445,6 +445,36 @@ def test_a_wide_plan_can_replace_one_peer_across_all_its_gathers(launcher, tmp_p
 
 
 @pytest.mark.test_hooks
+def test_auto_retry_reconsiders_a_grouped_semi_join_on_the_survivors(launcher, tmp_path):
+    """At these costs Q20 needs the recheck both on five nodes and on the
+    four survivors. A local retry could lose the original DuckLake snapshot."""
+    assert_test_hooks()
+    hold = tmp_path / "hold-stage"
+    env = {**h.PLAN_AS_LARGE, "HARDCHARGER_PLACEMENT_FILTERED_MAX_BYTES": "70000", STAGE_FILE: str(object=hold)}
+    data = h.tpch_data(scale=1, files=32)
+    cluster = h.start_cluster(launcher=launcher, count=5, threads=2, memory="2GiB", env_for=lambda name: env,
+                              exchange_mode="direct", args=["--cluster-node-timeout-seconds", str(object=NODE_TIMEOUT)])
+    client = cluster.coordinator.running.admin()
+    try:
+        h.attach_data(cluster=cluster, data=data, source="lake")
+        client.execute(sql="USE lake.main; SET threads=44; SET hardcharger.race_delay_ms=-1; "
+                           "SET hardcharger.ndv_background=false; SET hardcharger.stage_retries=1")
+        sql = data["queries"][20]
+        expected = one_node(client=client, sql=sql)
+        client.execute(sql="SET hardcharger.distribution='auto'")
+        assert "semi join with unmeasured filters" in explain(client=client, sql=sql)["placement"]
+        _, plan = run_query(session=client, sql=sql)
+        stage = stage_on_worker(document=plan, kind="exchange")
+        answer, doc = run_killing_held(client=client, node=cluster.nodes[2], sql=sql, stage=stage, mode="hold", hold_file=hold)
+        assert_same_result(expected=expected, actual=answer)
+        assert last_run_nodes(doc=doc) == ["node-a", "node-b", "node-d", "node-e"]
+        assert any(s.get("attempt") == 2 for s in doc["distribution"]["stages"])
+    finally:
+        close_all(sessions=[client])
+        cluster.stop()
+
+
+@pytest.mark.test_hooks
 @pytest.mark.parametrize(argnames=("count", "retries", "view"),
                          argvalues=[(2, 1, False), (2, 1, True), (2, 0, False), (3, 1, True)])
 def test_auto_retry_preserves_the_lake_snapshot_or_fails(launcher, tmp_path, count, retries, view):
