@@ -1,4 +1,5 @@
 #include "plan/extract.hpp"
+#include "plan/shares.hpp"
 #include "plan/write_target.hpp"
 
 #include <duckdb/catalog/catalog.hpp>
@@ -14,14 +15,18 @@
 #include <duckdb/optimizer/optimizer.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
+#include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression/bound_window_expression.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/logical_operator_deep_copy.hpp>
 #include <duckdb/planner/logical_operator_visitor.hpp>
+#include <duckdb/planner/operator/logical_aggregate.hpp>
+#include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <duckdb/planner/operator/logical_create_table.hpp>
 #include <duckdb/planner/operator/logical_cteref.hpp>
 #include <duckdb/planner/operator/logical_delete.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
 #include <duckdb/planner/operator/logical_insert.hpp>
 #include <duckdb/planner/operator/logical_materialized_cte.hpp>
 #include <duckdb/planner/operator/logical_merge_into.hpp>
@@ -200,6 +205,108 @@ void CopyEstimates(const dd::LogicalOperator& from, dd::LogicalOperator& to) {
   for (size_t i = 0; i < from.children.size(); ++i) CopyEstimates(*from.children[i], *to.children[i]);
 }
 
+// Inlining can expose a redundant semi join input. For ordinary equality,
+//   F SEMI JOIN (SELECT F.k FROM F JOIN D ON F.k = D.k GROUP BY F.k) ON k
+// is F SEMI JOIN D ON F.k = D.k. A non-null probe row supplies its own witness in
+// the second F. Nulls never match, and the semi join ignores duplicates in D.
+// The enclosing join and aggregates stay as they were.
+using Op = dd::LogicalOperatorType;
+
+dd::JoinCondition* IntegralEquality(dd::LogicalOperator& op, dd::JoinType kind) {
+  if (op.type != Op::LOGICAL_COMPARISON_JOIN || op.children.size() != 2 || !op.expressions.empty()) return nullptr;
+  auto& join = op.Cast<dd::LogicalComparisonJoin>();
+  if (join.join_type != kind || join.conditions.size() != 1 || !join.duplicate_eliminated_columns.empty())
+    return nullptr;
+  auto& condition = join.conditions[0];
+  if (!condition.IsComparison() || condition.GetComparisonType() != dd::ExpressionType::COMPARE_EQUAL ||
+      condition.GetLHS().GetExpressionClass() != dd::ExpressionClass::BOUND_COLUMN_REF ||
+      condition.GetRHS().GetExpressionClass() != dd::ExpressionClass::BOUND_COLUMN_REF ||
+      condition.GetLHS().GetReturnType() != condition.GetRHS().GetReturnType() ||
+      !condition.GetLHS().GetReturnType().IsIntegral())
+    return nullptr;
+  return &condition;
+}
+
+// Only plain Parquet scans, with no pushed restrictions. Compare both the call
+// (which the workers replay) and the files it actually bound, in order.
+bool SameParquetColumn(dd::LogicalGet& a, dd::ColumnBinding left, dd::LogicalGet& b, dd::ColumnBinding right) {
+  auto plain = [](dd::LogicalGet& get, dd::ColumnBinding column) {
+    const auto reader = get.function.GetName().GetIdentifierName();
+    if ((reader != "read_parquet" && reader != "parquet_scan") || get.GetTable() || get.bind_info ||
+        !get.children.empty() || get.parameters.size() != 1 || get.at_clause || get.has_pushed_projection ||
+        get.table_filters.HasFilters() || get.extra_info.file_filter_expressions ||
+        !get.extra_info.file_filters.empty() || get.extra_info.sample_options || !get.scan_partition_indices.empty() ||
+        get.row_group_order_options || get.source_ordinality != dd::OrdinalityType::WITHOUT_ORDINALITY ||
+        get.table_index != column.table_index || column.column_index.GetIndex() >= get.GetColumnIds().size())
+      return false;
+    for (const auto& option : get.named_parameters) {
+      if (option.first.GetIdentifierName() != "hive_partitioning" || option.second.type() != dd::LogicalType::BOOLEAN ||
+          option.second.IsNull())
+        return false;
+    }
+    const auto& id = get.GetColumnIds()[column.column_index];
+    return id.HasPrimaryIndex() && !id.IsVirtualColumn() && !id.HasChildren() && !id.HasType() &&
+           id.GetPrimaryIndex() < get.returned_types.size() && get.returned_types[id.GetPrimaryIndex()].IsIntegral();
+  };
+  if (!plain(a, left) || !plain(b, right) || !(a.function == b.function) ||
+      a.GetColumnIds()[left.column_index].GetPrimaryIndex() != b.GetColumnIds()[right.column_index].GetPrimaryIndex() ||
+      a.parameters[0].type() != b.parameters[0].type() ||
+      !dd::Value::NotDistinctFrom(a.parameters[0], b.parameters[0]) || a.named_parameters != b.named_parameters ||
+      a.names != b.names || a.returned_types != b.returned_types)
+    return false;
+  const auto one = BoundFiles(a), two = BoundFiles(b);
+  if (!one || !two || one->size() != two->size()) return false;
+  for (size_t i = 0; i < one->size(); ++i) {
+    if ((*one)[i].path != (*two)[i].path) return false;
+  }
+  return true;
+}
+
+void PruneRedundantSemiJoinInput(dd::LogicalOperator& op) {
+  for (auto& child : op.children) PruneRedundantSemiJoinInput(*child);
+  auto* semi = IntegralEquality(op, dd::JoinType::SEMI);
+  if (!semi || op.children[0]->type != Op::LOGICAL_GET) return;
+  auto* node = op.children[1].get();
+  auto column = semi->GetRHS().Cast<dd::BoundColumnRefExpression>().Binding();
+  // Trace the comparison column through simple projections and a single GROUP BY.
+  // Even a cast or a filter can change the set of values that reach the semi join.
+  bool grouped = false;
+  while (node->children.size() == 1) {
+    if (node->type == Op::LOGICAL_PROJECTION) {
+      const auto& projection = node->Cast<dd::LogicalProjection>();
+      if (column.table_index != projection.table_index ||
+          column.column_index.GetIndex() >= projection.expressions.size())
+        return;
+      for (const auto& expression : projection.expressions) {
+        if (expression->GetExpressionClass() != dd::ExpressionClass::BOUND_COLUMN_REF) return;
+      }
+      column = projection.expressions[column.column_index]->Cast<dd::BoundColumnRefExpression>().Binding();
+    } else if (!grouped && node->type == Op::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+      const auto& agg = node->Cast<dd::LogicalAggregate>();
+      if (column.table_index != agg.group_index || column.column_index.GetIndex() != 0 || agg.groups.size() != 1 ||
+          !agg.expressions.empty() || !agg.grouping_sets.empty() || !agg.grouping_functions.empty() ||
+          agg.groups[0]->GetExpressionClass() != dd::ExpressionClass::BOUND_COLUMN_REF)
+        return;
+      column = agg.groups[0]->Cast<dd::BoundColumnRefExpression>().Binding();
+      grouped = true;
+    } else {
+      return;
+    }
+    node = node->children[0].get();
+  }
+  auto* inner = IntegralEquality(*node, dd::JoinType::INNER);
+  if (!grouped || !inner || inner->GetLHS().GetReturnType() != semi->GetLHS().GetReturnType() ||
+      node->children[0]->type != Op::LOGICAL_GET || node->children[1]->type != Op::LOGICAL_GET ||
+      inner->GetLHS().Cast<dd::BoundColumnRefExpression>().Binding() != column ||
+      !SameParquetColumn(op.children[0]->Cast<dd::LogicalGet>(),
+                         semi->GetLHS().Cast<dd::BoundColumnRefExpression>().Binding(),
+                         node->children[0]->Cast<dd::LogicalGet>(), column))
+    return;
+  semi->RightReference() = std::move(inner->RightReference());
+  Slot dimension = std::move(node->children[1]);
+  op.children[1] = std::move(dimension);
+}
+
 void InlineBelow(dd::Binder& binder, Slot& slot, int tasks, bool apply, std::vector<CopiedCte>& found) {
   for (auto& child : slot->children) InlineBelow(binder, child, tasks, apply, found);
   if (slot->type != dd::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE || slot->children.size() != 2) return;
@@ -261,7 +368,10 @@ std::vector<CopiedCte> InlineCtes(OptimizedPlan& plan, int tasks, bool apply) {
   std::vector<CopiedCte> found;
   if (tasks < 2 || !plan.root || !plan.binder || !Has(*plan.root, dd::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE)) return found;
   InlineBelow(*plan.binder, plan.root, tasks, apply, found);
-  if (apply && !found.empty()) plan.root->ResolveOperatorTypes();
+  if (apply && !found.empty()) {
+    PruneRedundantSemiJoinInput(*plan.root);
+    plan.root->ResolveOperatorTypes();
+  }
   return found;
 }
 

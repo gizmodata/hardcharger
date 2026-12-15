@@ -158,3 +158,50 @@ def test_a_decorrelated_subquery_reads_its_table_on_every_node(launcher):
         assert ok, why
     finally:
         cluster.stop()
+
+
+@pytest.mark.serial
+@pytest.mark.test_hooks
+def test_the_decorrelated_semijoin_skips_only_an_identical_fact_scan(launcher, tmp_path):
+    """Two fact reads suffice for the Q17 shape. The matching dimension rows include duplicates
+    and NULLs. Keep the join that multiplies the output rows and the semi join feeding the average.
+    Other files, another column, a pushed filter or null-safe equality retain all three reads."""
+    h.assert_test_hooks()
+    cluster = plan_cluster(launcher=launcher, env=dict(h.PLAN_AS_LARGE))
+    try:
+        session = cluster.nodes[0].running.admin()
+        session.execute(sql="SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false; "
+                            "SET hardcharger.distribution='off'")
+        for table, expression in (("facts", "i % 20011"), ("other", "i % 20011 + 1"), ("dims", "i % 47")):
+            rows = 475 if table == "dims" else 120_000
+            for part in range(1 if table == "dims" else 4):
+                path = h.sql_literal(value=(tmp_path / f"{table}-{part}.parquet").as_posix())
+                session.execute(sql=f"COPY (SELECT IF(i % 157 = 0, NULL, {expression}) AS id, "
+                                    f"i % 20011 AS kind, i % 313 AS v, i % 7 AS x "
+                                    f"FROM range({part * rows}, {(part + 1) * rows}) t(i)) TO {path} (FORMAT PARQUET)")
+            files = h.sql_literal(value=(tmp_path / f"{table}-*.parquet").as_posix())
+            session.execute(sql=f"CREATE VIEW {table} AS SELECT * FROM read_parquet({files})")
+
+        for source, column, predicate, comparison, scans in (
+            ("facts", "id", "", "=", 2),
+            ("other", "id", "", "=", 3),
+            ("facts", "kind", "", "=", 3),
+            ("facts", "id", "AND f.x = 1", "=", 3),
+            ("facts", "id", "", "IS NOT DISTINCT FROM", 3),
+        ):
+            sql = (f"SELECT count(*) AS n, sum(f.v) AS total FROM {source} f JOIN dims d ON f.id = d.id "
+                   f"WHERE d.x = 3 {predicate} "
+                   f"AND f.v < (SELECT avg(a.v) FROM facts a WHERE a.{column} {comparison} f.id)")
+            session.execute(sql="SET hardcharger.distribution='off'")
+            expected = session.rows(sql=sql)
+            assert expected[0]["n"] > 0
+            session.execute(sql="SET hardcharger.distribution='force'")
+            placement = h.explain(session=session, sql=sql).get("placement") or ""
+            assert "each of its 2 readers has a copy" in placement, placement
+            # Only the fact files are split, the single dimension file stays local to each join.
+            assert placement.count("scan read_parquet(...)") == scans, (sql, placement)
+            actual, document, _ = h.run(session=session, sql=sql)
+            assert document.get("distribution")
+            assert actual.to_pylist() == expected, sql
+    finally:
+        cluster.stop()

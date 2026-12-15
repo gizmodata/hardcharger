@@ -111,6 +111,10 @@ own changelog in `python/CHANGELOG.md`.
   work when reserving a fallback slot for every worker would block them.
   Under pressure, each eligible gather reader keeps one spare slot.
   [#136](https://github.com/gizmodata/hardcharger/issues/136)
+- For correlated aggregates over Parquet such as TPC-H Q17, the distributed
+  planner can skip a redundant scan when both sides read the same unfiltered
+  integer column. Workers filter the facts before exchanging rows.
+
 - The [distributed query guide](docs/distributed.md#checking-worker-capacity)
   explains how to check live thread and memory budgets, interpret worker
   slots and distinguish worker waits from the local statement queue.
