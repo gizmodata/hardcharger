@@ -28,35 +28,42 @@ HEAVY = "sum(length(md5(i::VARCHAR)))"
 
 @contextmanager
 def blocked_peer(*, launcher, pki, tmp_path):
-    cluster_id, a, b = two_nodes(
+    _, a, b = two_nodes(
         launcher=launcher, pki=pki,
         args_a=["--enable-instrumentation", "--instrumentation-db-path", str(object=tmp_path / "monitor.duckdb")],
         env={"HARDCHARGER_MEMORY_LIMIT": "2GiB", "HARDCHARGER_INIT_SQL_COMMANDS": "SET threads = 2"},
     )
     assert eventually(check=lambda: alive_names(node=a) == alive_names(node=b) == {"node-a", "node-b"})
-    path = f"{b.cluster_url}/hardcharger/cluster/v1/admission"
-    token = member_token(cluster_id=cluster_id, node_name="node-a", bound_to=a.identity)
+    worker_path = f"{b.cluster_url}/hardcharger/cluster/v1/admission"
+    coordinator_path = f"{a.cluster_url}/hardcharger/cluster/v1/admission"
     attempt = str(object=uuid.uuid4())
 
-    with httpx.Client(verify=pki.context(identity=a.identity), headers={"Authorization": f"Bearer {token}"}) as http:
-        def wait_reason():
-            # A third request sees FIFO with one ahead only after the internal
-            # contender really queued. Release every probe, even while polling.
+    def member_http(*, node):
+        token = member_token(cluster_id=node.cluster_id, node_name=node.node_name, bound_to=node.identity)
+        return httpx.Client(verify=pki.context(identity=node.identity), headers={"Authorization": f"Bearer {token}"})
+
+    with member_http(node=a) as from_a, member_http(node=b) as from_b:
+        def wait_reason(*, coordinator=False):
+            # Probe B for one slot behind the contender, or A for its whole
+            # memory budget. Release every probe, including a granted one.
+            requester, target, slots = (from_b, coordinator_path, 7) if coordinator else (from_a, worker_path, 1)
             probe = str(object=uuid.uuid4())
             try:
-                response = http.post(url=f"{path}/acquire/{probe}/1")
+                response = requester.post(url=f"{target}/acquire/{probe}/{slots}")
+                if response.status_code == 200:
+                    return None
                 assert response.status_code == 202
                 return response.headers["Hardcharger-Admission-Wait"]
             finally:
-                assert http.post(url=f"{path}/release/{probe}/0").status_code == 200
+                assert requester.post(url=f"{target}/release/{probe}/0").status_code == 200
 
         # Hold the worker's memory reservation. No user settings changed yet.
-        assert http.post(url=f"{path}/acquire/{attempt}/7").status_code == 200
+        assert from_a.post(url=f"{worker_path}/acquire/{attempt}/7").status_code == 200
         try:
             assert wait_reason() == "memory:0"
             yield a.running, wait_reason
         finally:
-            assert http.post(url=f"{path}/release/{attempt}/0").status_code == 200
+            assert from_a.post(url=f"{worker_path}/release/{attempt}/0").status_code == 200
 
 
 def race_sql(*, tmp_path):
@@ -84,8 +91,12 @@ def test_auto_wait_belongs_to_the_contender_that_is_blocked(launcher, pki, tmp_p
     with blocked_peer(launcher=launcher, pki=pki, tmp_path=tmp_path) as (server, wait_reason):
         client, monitor = server.admin(), server.admin()
         assert explain(client=client, sql=sql)["race"].startswith("one node first")
+        assert wait_reason(coordinator=True) is None
         statement = submitted(text=sql)
         assert eventually(check=lambda: wait_reason() == "fifo:1")
+        # Nodes are reserved in name order. The contender has A's grant
+        # already while it waits at B, even though no fragment has started.
+        assert wait_reason(coordinator=True) == "memory:0"
         status, distribution = live_race(monitor=monitor, statement=statement)
         doc = client.status(statement_id=statement)
         assert status == "executing" and doc["state"] == "running"
@@ -95,11 +106,14 @@ def test_auto_wait_belongs_to_the_contender_that_is_blocked(launcher, pki, tmp_p
         race = result["distribution"]
         assert race["winner"] == "one node" and race["cluster_side"] == "running"
         assert "admission" not in race
+        # Before fetching the winning result or closing anything, the loser
+        # must give back A's grant and remove its queued request from B.
+        assert eventually(check=lambda: wait_reason() == "memory:0" and wait_reason(coordinator=True) is None)
         assert read_table(content=client.result(statement_id=statement).content).to_pylist() == [{"n": 384_000_000}]
-        assert eventually(check=lambda: wait_reason() == "memory:0")
         status, distribution = live_race(monitor=monitor, statement=statement)
         assert status == "success" and distribution["winner"] == "one node"
         assert "admission" not in distribution
+        winner = statement
 
         # Still in auto, cap the race size to exercise a direct distributed
         # plan. With no local contender the same wait now blocks the user.
@@ -117,6 +131,20 @@ def test_auto_wait_belongs_to_the_contender_that_is_blocked(launcher, pki, tmp_p
     assert read_table(content=client.result(statement_id=statement).content).to_pylist() == [{"n": 384_000_000}]
     status, distribution = live_race(monitor=monitor, statement=statement)
     assert status == "success" and "admission" not in distribution
+
+    # History is written asynchronously. The local winner must survive there
+    # too, and neither completed statement should still look blocked.
+    def history_ready():
+        rows = monitor.rows(sql="SELECT statement_id, distribution FROM _hardcharger_instr.main.execution_details "
+                                "WHERE statement_id IN (?, ?) AND status = 'success'",
+                            parameters=[winner, statement])
+        if len(rows) != 2:
+            return False
+        saved = {row["statement_id"]: json.loads(s=row["distribution"] or "{}") for row in rows}
+        return (saved[winner].get("winner") == "one node" and bool(saved[statement])
+                and all("admission" not in record for record in saved.values()))
+
+    assert eventually(check=history_ready)
 
 
 @pytest.mark.serial

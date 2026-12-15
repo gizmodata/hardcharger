@@ -46,7 +46,9 @@ own changelog in `python/CHANGELOG.md`.
   Zero removes that limit. [#135](https://github.com/gizmodata/hardcharger/issues/135)
 - The interactive client and SQL Monitor identify which side won an automatic
   race. A worker wait on the cluster side leaves the statement running while
-  the local query makes progress.
+  the local query makes progress. A regression test checks that a local win
+  releases reservations and clears the worker queue before the client fetches
+  its result. [#135](https://github.com/gizmodata/hardcharger/issues/135)
 - A [fragment progress benchmark](server/tests/bench_fragment_progress.py)
   measures coordinator CPU while workers report unchanged progress and
   verifies the next worker completion and cancellation. [#134](https://github.com/gizmodata/hardcharger/issues/134)
