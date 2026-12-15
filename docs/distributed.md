@@ -507,10 +507,16 @@ already known to be missing.
   The coordinator's own memory charge still applies. Each reader can
   replace one lost share before passing that share's rows to its consumer.
 
+When covering every peer would exceed the 64-part limit on a node, a
+read with replaceable streaming gathers can request one spare per reader
+if that fits the limit. Such a plan previously ran without spares. It can
+still do so under pressure, including on its final attempt.
+
 The server never replays a whole statement after it starts returning rows.
 If a share cannot be recovered and a statement retry is unsafe, the caller
-gets an error. Writes, exchanges and attempts with no retries left keep
-their original reservations. A statement whose required work exceeds the
+gets an error. Writes and exchanges keep their original reservations.
+So do final attempts that fit the 64-part limit with all spares.
+A statement whose required work exceeds the
 node's memory budget still waits to run alone.
 
 ### Checking worker capacity

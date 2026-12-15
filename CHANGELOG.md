@@ -110,11 +110,12 @@ own changelog in `python/CHANGELOG.md`.
 - Retryable distributed scans and top-N queries can run alongside other
   work when reserving a fallback slot for every worker would block them.
   Under pressure, each eligible gather reader keeps one spare slot.
+  When covering every worker failure would exceed the 64-slot limit,
+  a read can still run without spares if only its base work fits.
   [#136](https://github.com/gizmodata/hardcharger/issues/136)
 - For correlated aggregates over Parquet such as TPC-H Q17, the distributed
   planner can skip a redundant scan when both sides read the same unfiltered
   integer column. Workers filter the facts before exchanging rows.
-
 - The [distributed query guide](docs/distributed.md#checking-worker-capacity)
   explains how to check live thread and memory budgets, interpret worker
   slots and distinguish worker waits from the local statement queue.
@@ -134,10 +135,6 @@ own changelog in `python/CHANGELOG.md`.
   inputs. For queries such as TPC-DS Q87, the coordinator can then gather
   one partial count per worker.
   [#126](https://github.com/gizmodata/hardcharger/issues/126)
-
-- When covering every worker failure would exceed the 64-slot limit, a
-  distributed read can reserve one spare per gather to replace a lost worker.
-  It can still run without spares when only its base work fits.
 
 - Distributed DuckLake and Parquet scans with more than 1,024 distinct files use compact filename
   ranges when their byte balance is close to the greedy file assignment.
