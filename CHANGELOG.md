@@ -62,10 +62,11 @@ own changelog in `python/CHANGELOG.md`.
   aggregations wait for two statement slots and return the expected answers
   under a shared 256 MiB DuckDB memory limit. [#74](https://github.com/gizmodata/hardcharger/issues/74)
 
-- **Apache Ranger can decide data access (opt-in).** With `rbac_ranger_url` and
-  `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies
-  of a Ranger service of the new `hardcharger` type from Ranger Admin and enforces them in its
-  plan check.
+- **Apache Ranger can decide data access (opt-in).** Chris Harrison contributed
+  the [Ranger integration](https://github.com/gizmodata/hardcharger/pull/110).
+  Set `rbac_ranger_url`, `rbac_ranger_service_name` and `rbac_store_uri` to download
+  policies from a `hardcharger` service in Ranger Admin. The server enforces those
+  policies when it checks each query plan.
   - Use HTTP or HTTPS base URLs for Ranger Admin and its audit store. Paths are supported.
     Supply credentials through the separate authentication settings and omit query strings
     and fragments from both URLs.
