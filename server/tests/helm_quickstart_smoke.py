@@ -63,6 +63,24 @@ def exercise(*, directory):
     options = ["--image", image] if image else []
     try:
         run("kind", "create", "cluster", "--name", name, "--kubeconfig", config, *options, "--wait", "180s", timeout=300)
+        # Simulate each surviving claim independently. Leave these unprovisioned claims in
+        # other namespaces so they must not block the real install of lake below.
+        for service in ("pg", "s3"):
+            namespace = f"retained-{service}"
+            claim = f"data-lake-hc-{service}-0"
+            run("kubectl", "create", "namespace", namespace)
+            run("kubectl", "create", "-n", namespace, "-f", "-", stdin=json.dumps(obj={
+                "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": claim},
+                "spec": {"storageClassName": "", "accessModes": ["ReadWriteOnce"],
+                         "resources": {"requests": {"storage": "1Mi"}}},
+            }))
+            preview = ["helm", "install", "lake", str(object=CHART), "-n", namespace, "--dry-run=server"]
+            run(*preview)  # quickstart disabled
+            result = subprocess.run(args=[*preview, "--set", "quickstart.enabled=true"], env=env,
+                                    text=True, capture_output=True, timeout=120)
+            if not result.returncode or f"claim {claim} exists without Secret lake-hc-quickstart" not in result.stderr:
+                raise RuntimeError(f"Quickstart did not diagnose the retained {service} claim")
+
         chart = ["lake", str(object=CHART), "--set", "quickstart.enabled=true", "--wait", "--timeout", "6m"]
         output = run("helm", "install", *chart, timeout=400)
         output += run("helm", "test", "lake", timeout=360)
