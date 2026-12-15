@@ -15,6 +15,8 @@ import datetime
 import ipaddress
 import math
 import pathlib
+import socket
+import subprocess
 import sys
 import threading
 import time
@@ -79,6 +81,20 @@ def test_read_only_servers_never_touch_the_exit_marker(launcher, tmp_path):
     assert math.isnan(metric(reader.admin(), "hardcharger_last_exit_unclean"))
     reader.stop()
     assert not marker.exists()
+
+
+def test_idle_metrics_connection_allows_other_scrapes_and_shutdown(launcher):
+    port = free_port()
+    running = launcher.start(args=["--enable-metrics", "--metrics-port", str(object=port),
+                                   "--metrics-bind-address", "127.0.0.1", "--stop-on-stdin-close",
+                                   "--graceful-shutdown=false"], stdin=subprocess.PIPE)
+    # A client can connect before it is ready to send a request. A second
+    # client must get its own response while the first is still connected.
+    with socket.create_connection(address=("127.0.0.1", port), timeout=5 * TIMEOUT_SCALE):
+        response = httpx.get(url=f"http://127.0.0.1:{port}/metrics", timeout=5 * TIMEOUT_SCALE)
+        assert response.status_code == 200 and "hardcharger_build_info" in response.text
+        running.process.stdin.close()
+        assert running.process.wait(timeout=5 * TIMEOUT_SCALE) == 0
 
 
 def test_http_and_sql_expose_the_same_registry(server, session, metrics_port):
@@ -250,7 +266,7 @@ def test_database_file_and_wal_bytes(launcher, tmp_path):
     assert after["hardcharger_database_file_bytes"] == database.stat().st_size
 
 
-def test_spill_and_temporary_storage(launcher, tmp_path):
+def test_spill_and_temporary_storage(launcher, tmp_path, record_property):
     """A sort larger than memory_limit spills to the temp directory: while it runs, the
     spill and temporary-storage gauges show it; afterwards they fall back."""
     port = free_port()
@@ -281,15 +297,21 @@ def test_spill_and_temporary_storage(launcher, tmp_path):
     worker.start()
     peak = {"hardcharger_duckdb_spill_bytes": 0.0, "hardcharger_duckdb_spill_files": 0.0,
             "hardcharger_duckdb_temp_storage_bytes": 0.0, "hardcharger_metrics_collection_duration_seconds": 0.0}
-    slowest = 0.0  # the slowest scrape, end to end: reported with any failure below
+    slowest = 0.0
+    count = 0
     while not done.is_set():
         started = time.monotonic()
         scraped = scrape(port=port)
         slowest = max(slowest, time.monotonic() - started)
+        count += 1
         for name, highest in peak.items():
             peak[name] = max(highest, scraped[name])
         time.sleep(0.05)
     worker.join()
+    # Keep the client and server timings visible on successful CI runs too.
+    record_property(name="timing: slowest scrape", value=f"{slowest:.3f} s across {count} scrapes")
+    record_property(name="timing: slowest collection",
+                    value=f"{peak['hardcharger_metrics_collection_duration_seconds']:.3f} s")
     timings = f"slowest scrape {slowest:.3f} s; {peak}"
     assert not failure, (failure, timings)
     assert peak["hardcharger_duckdb_spill_bytes"] > 0, timings

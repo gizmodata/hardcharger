@@ -299,6 +299,7 @@ std::string Metrics::Render() const {
 #include <boost/asio.hpp>
 #include <boost/beast.hpp>
 
+#include <chrono>
 #include <thread>
 
 #include "platform.hpp"
@@ -333,19 +334,25 @@ class MetricsEndpoint::Impl {
   void Accept() {
     acceptor_.async_accept([this](boost::system::error_code ec, tcp::socket socket) {
       if (ec) return;
-      Serve(std::move(socket));
+      // The one io_context thread owns this count. Bound the sockets and
+      // response buffers held by clients that aren't ready to read or write.
+      if (active_ < kMaxClients) {
+        ++active_;
+        asio::co_spawn(io_, Serve(std::move(socket)), [this](std::exception_ptr) { --active_; });
+      }
       Accept();
     });
   }
 
-  // One request per connection: scrapes are rare and small.
-  void Serve(tcp::socket socket) {
-    boost::system::error_code ec;
+  // One request per connection. Never wait synchronously on a scraper:
+  // another client and Stop() both need the same event loop to make progress.
+  asio::awaitable<void> Serve(tcp::socket socket) {
+    beast::tcp_stream stream(std::move(socket));
+    stream.expires_after(std::chrono::seconds(10));
     beast::flat_buffer buffer;
-    http::request<http::string_body> request;
-    socket.set_option(asio::socket_base::linger(true, 1), ec);
-    http::read(socket, buffer, request, ec);
-    if (ec) return;
+    http::request_parser<http::empty_body> parser;
+    co_await http::async_read_header(stream, buffer, parser, asio::use_awaitable);
+    const auto& request = parser.get();
     http::response<http::string_body> response;
     response.version(request.version());
     response.keep_alive(false);
@@ -360,10 +367,13 @@ class MetricsEndpoint::Impl {
       response.body() = "not found: this port serves /metrics\n";
     }
     response.prepare_payload();
-    http::write(socket, response, ec);
-    socket.shutdown(tcp::socket::shutdown_both, ec);
+    co_await http::async_write(stream, response, asio::use_awaitable);
+    boost::system::error_code ec;
+    stream.socket().shutdown(tcp::socket::shutdown_send, ec);
   }
 
+  static constexpr std::size_t kMaxClients = 32;
+  std::size_t active_ = 0;
   const Metrics& metrics_;
   asio::io_context io_;
   tcp::acceptor acceptor_;

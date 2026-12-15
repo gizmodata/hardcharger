@@ -140,6 +140,8 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- An idle connection to the metrics port no longer holds up other scrapes
+  or prevents the server from stopping. [#13](https://github.com/gizmodata/hardcharger/issues/13)
 - The coordinator no longer replays every previously completed stream when
   another worker finishes. It reports each completion once and publishes
   the final rows and timings together when the last stream ends.
