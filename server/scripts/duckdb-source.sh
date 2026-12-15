@@ -1,10 +1,10 @@
 # Source and extension ABI used by all Hardcharger builds.
 DUCKDB_REPOSITORY=https://github.com/gizmodata/hardcharger-engine.git
-DUCKDB_COMMIT=c872b7a7600cafa1237e3d2d85a1d1ffa99f38d2
+DUCKDB_COMMIT=99bb50a003326071db3fee622fd9678214ea6ee2
 DUCKDB_VERSION_NAME=v2.0.1
-HARDCHARGER_ENGINE_TAG=v2.0.5
+HARDCHARGER_ENGINE_TAG=v2.0.6
 # Digest of the engine release's SHA256SUMS. Update with the tag and source commit.
-HARDCHARGER_ENGINE_MANIFEST_SHA256=5d64930459bd1ae470d43ae519b7fbd6cb03133d2f6357a31b308e4b9040b24f
+HARDCHARGER_ENGINE_MANIFEST_SHA256=acb9de35be05bc6d3365f28586f8ee5e45f36e3fad4edfa73f1553c17de50b92
 
 prepare_duckdb_source() {
   if [ ! -e "$SRC/.git" ]; then
