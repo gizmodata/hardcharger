@@ -20,6 +20,9 @@ namespace hardcharger {
 // which is a build-time path; nullopt when none is found.
 std::optional<std::string> FindSystemCaCertFile();
 
+// A base for appending paths and query strings. Authentication belongs in headers.
+bool IsHttpBaseUrl(const std::string& url);
+
 struct HttpResponse {
   int status = 0;
   std::string body;

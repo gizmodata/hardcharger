@@ -251,6 +251,13 @@ HttpRequestOptions RequestOptions(const HttpOptions& original) {
 
 }  // namespace
 
+bool IsHttpBaseUrl(const std::string& url) {
+  const auto parsed = boost::urls::parse_uri(url);
+  return parsed && (parsed->scheme() == "http" || parsed->scheme() == "https") && !parsed->encoded_host().empty() &&
+         (!parsed->has_port() || parsed->port_number() != 0) && !parsed->has_userinfo() && !parsed->has_query() &&
+         !parsed->has_fragment();
+}
+
 std::optional<std::string> FindSystemCaCertFile() {
   if (const char* env = std::getenv("SSL_CERT_FILE"); env != nullptr && *env != '\0' && Readable(env)) {
     return std::string(env);

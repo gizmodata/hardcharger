@@ -674,12 +674,9 @@ int main(int argc, char** argv) {
         hc::Log(hc::LogLevel::kInfo,
                 "Apache Ranger decides data access: object and column privileges, row filters and masks "
                 "come from its policies; object GRANT/REVOKE and row and masking policy DDL are refused",
-                {{"url", RedactUrl(config.rbac_ranger_url)},
-                 {"service", config.rbac_ranger_service_name},
+                {{"service", config.rbac_ranger_service_name},
                  {"policies_held", health && health->policies_held ? "true" : "false"},
-                 {"audit", config.rbac_ranger_audit_url.empty()
-                               ? std::string("off")
-                               : config.rbac_ranger_audit_type + " " + RedactUrl(config.rbac_ranger_audit_url)}});
+                 {"audit", config.rbac_ranger_audit_url.empty() ? "off" : config.rbac_ranger_audit_type}});
         if (health && !health->policies_held) {
           hc::Log(hc::LogLevel::kWarning,
                   "no Ranger policies are held yet (Ranger Admin did not answer, and there is no policy cache): "

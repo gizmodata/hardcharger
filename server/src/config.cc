@@ -27,6 +27,7 @@ extern char** environ;
 
 #include "authz/authz.hpp"
 #include "chargewire/server.hpp"
+#include "http_client.hpp"
 #include "local_cluster.hpp"
 
 namespace hardcharger {
@@ -856,9 +857,12 @@ bool IsLevel(const std::string& level) {
   return v == "debug" || v == "info" || v == "warning" || v == "warn" || v == "error";
 }
 
-bool IsHttpUrl(const std::string& url) {
-  const std::string v = Lower(url);
-  return (v.starts_with("http://") && v.size() > 7) || (v.starts_with("https://") && v.size() > 8);
+void CheckRangerUrl(const std::string& name, const std::string& url) {
+  if (!IsHttpBaseUrl(url)) {
+    throw std::invalid_argument(name +
+                                " must be an http:// or https:// URL with a host and no credentials, query or "
+                                "fragment. Use the separate username and password settings for authentication.");
+  }
 }
 
 // The rbac_ranger_* options. Ranger is opt-in: with none set, nothing here applies.
@@ -880,9 +884,7 @@ void ValidateRanger(Config& c) {
     throw std::invalid_argument(
         "rbac_ranger_url needs rbac_store_uri: the store keeps users, tenants and system privileges");
   }
-  if (!IsHttpUrl(c.rbac_ranger_url)) {
-    throw std::invalid_argument("rbac_ranger_url must be an http:// or https:// URL");
-  }
+  CheckRangerUrl("rbac_ranger_url", c.rbac_ranger_url);
   if (c.rbac_ranger_service_name.empty()) {
     throw std::invalid_argument(
         "rbac_ranger_url needs rbac_ranger_service_name: the Ranger service whose policies apply");
@@ -922,9 +924,7 @@ void ValidateRanger(Config& c) {
     }
     return;
   }
-  if (!IsHttpUrl(c.rbac_ranger_audit_url)) {
-    throw std::invalid_argument("rbac_ranger_audit_url must be an http:// or https:// URL");
-  }
+  CheckRangerUrl("rbac_ranger_audit_url", c.rbac_ranger_audit_url);
   c.rbac_ranger_audit_type = Lower(c.rbac_ranger_audit_type);
   if (c.rbac_ranger_audit_type != "solr" && c.rbac_ranger_audit_type != "elasticsearch") {
     throw std::invalid_argument("rbac_ranger_audit_type must be solr or elasticsearch, not '" +

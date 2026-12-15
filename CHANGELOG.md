@@ -64,6 +64,9 @@ own changelog in `python/CHANGELOG.md`.
   `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies
   of a Ranger service of the new `hardcharger` type from Ranger Admin and enforces them in its
   plan check.
+  - Use HTTP or HTTPS base URLs for Ranger Admin and its audit store. Paths are supported.
+    Supply credentials through the separate authentication settings and omit query strings
+    and fragments from both URLs.
   - **Access policies** decide object and column privileges, with allow and deny items and
     their exceptions, override priority, validity schedules, groups, Ranger roles, `{USER}` and
     `{OWNER}`. Access is denied when no policy decides.

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import os
 import ssl
@@ -33,8 +34,17 @@ API = "/service/public/v2/api"
 
 class RangerAdmin:
     def __init__(self, *, url: str, username: str, password: str, ca_file: str | None, dry_run: bool):
+        try:
+            endpoint = urllib.parse.urlsplit(url=url)
+            valid = (endpoint.scheme in ("http", "https") and endpoint.hostname and endpoint.port != 0
+                     and not endpoint.netloc.endswith(":") and endpoint.username is None
+                     and "?" not in url and "#" not in url and url.isascii() and url.isprintable() and " " not in url)
+        except ValueError:
+            valid = False
+        if not valid:
+            raise SystemExit("Use an HTTP or HTTPS base URL with a host and no credentials, query or fragment.")
         self.url = url.rstrip("/")
-        self.authorization = "Basic " + base64.b64encode(f"{username}:{password}".encode()).decode()
+        self.authorization = "Basic " + base64.b64encode(s=f"{username}:{password}".encode()).decode()
         self.context = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
         self.dry_run = dry_run
 
@@ -45,21 +55,21 @@ class RangerAdmin:
         request = urllib.request.Request(
             url=self.url + API + path,
             method=method,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"Authorization": self.authorization, "Accept": "application/json",
-                     "Content-Type": "application/json"},
+            data=json.dumps(obj=body).encode() if body is not None else None,
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
         )
+        request.add_unredirected_header(key="Authorization", val=self.authorization)
         try:
-            with urllib.request.urlopen(request, context=self.context, timeout=30) as response:
+            with urllib.request.urlopen(url=request, context=self.context, timeout=30) as response:
                 text = response.read().decode()
-                return response.status, json.loads(text) if text else None
+                return response.status, json.loads(s=text) if text else None
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return 404, None
-            detail = error.read().decode(errors="replace")
-            raise SystemExit(f"Ranger Admin refused {method} {path}: HTTP {error.code}: {detail}") from None
-        except urllib.error.URLError as error:
-            raise SystemExit(f"cannot reach Ranger Admin at {self.url}: {error.reason}") from None
+            raise SystemExit(f"Ranger Admin refused {method} {path} (HTTP {error.code})") from None
+        except (OSError, ValueError, http.client.HTTPException):
+            # The response body and transport exceptions can contain request credentials.
+            raise SystemExit(f"Ranger Admin request failed for {method} {path}. Check the endpoint and TLS.") from None
 
 
 def register_servicedef(*, admin: RangerAdmin, servicedef: dict, update: bool) -> None:
