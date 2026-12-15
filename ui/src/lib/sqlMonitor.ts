@@ -340,8 +340,14 @@ export interface MonitorSort {
 }
 export const defaultMonitorSort: MonitorSort = { key: "started", direction: "desc" };
 
+// The local queue runs before planning, so its rows have no distribution.
+// A queued row with a distribution is waiting for workers during execution.
+// Keep the Queued badge and avoid parsing the plan on each sort comparison.
+export const timingStatus = (q: MonitoredQuery): string =>
+  q.status === "queued" && q.distribution ? "executing" : q.status;
+
 export const monitorStartTime = (q: MonitoredQuery): number =>
-  q.status === "queued" ? (q.enqueue_time ?? q.execution_start_time) : q.execution_start_time;
+  timingStatus(q) === "queued" ? (q.enqueue_time ?? q.execution_start_time) : q.execution_start_time;
 
 export const monitorElapsed = (q: MonitoredQuery, now: number): number =>
   Math.max(0, (q.cursor_close_time ?? q.fetch_end_time ?? now) - (q.enqueue_time ?? q.execution_start_time));
@@ -351,7 +357,7 @@ export const monitorQueueWait = (q: MonitoredQuery, now: number): number | null 
     ? null
     : Math.max(
         0,
-        (q.status === "queued"
+        (timingStatus(q) === "queued"
           ? now
           : q.cancel_reason === "queue_timeout"
             ? (q.cursor_close_time ?? q.execution_end_time ?? now)

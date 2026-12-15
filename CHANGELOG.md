@@ -150,6 +150,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- SQL Monitor counts time waiting for workers as execution time. The local
+  queue duration stays fixed once the statement starts, even while its
+  status shows **Queued** for workers.
 - `hardcharger_duckdb_memory_limit_bytes` now reports the engine's exact
   byte limit after a cluster node reserves stream memory and after a live
   `SET GLOBAL memory_limit`. Both Prometheus and SQL use this value.

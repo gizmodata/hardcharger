@@ -103,7 +103,7 @@ worker as a crash would) and **Start worker**, and **Create TPC-H sample** at sc
   The editor preserves these session tags; internal UI probes use their own statement tags.
 - Click a report column header to sort; click it again to reverse direction. **Elapsed**
   initially sorts longest first. The default is **Started / Queued**, newest start first,
-  using queue time for statements still waiting. **Reset sorting** restores this default.
+  using enqueue time for statements still in the local queue. **Reset sorting** restores this default.
   Sorting stays selected during refreshes and applies to all loaded, filtered rows;
   missing values appear last. Active statements remain included without being pinned above
   newer statements.
@@ -149,8 +149,10 @@ text, including content outside the visible scroll area.
 The timing table separates queue wait, initial execution until the result cursor is ready,
 fetch setup through the first batch, remaining result fetching, cursor release and total
 elapsed time. Active steps show elapsed time so far
-at the latest refresh; completed steps stay fixed. A statement stopped in the queue
-shows execution as **Not started**. Missing timestamps stay unknown rather than becoming
+at the latest refresh. Completed steps stay fixed. A statement stopped in the local
+queue shows execution as **Not started**. A worker wait occurs during execution,
+so **Queue wait** stays fixed and **Execution / result cursor** keeps counting
+while the status reads **Queued**. Missing timestamps stay unknown rather than becoming
 zero durations. Timestamps use your local time; an end date is repeated only when it
 differs from the start's calendar date. Hover the end time to see its full date.
 
