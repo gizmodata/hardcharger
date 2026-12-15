@@ -507,7 +507,16 @@ already known to be missing.
   The coordinator's own memory charge still applies. Each reader can
   replace one lost share before passing that share's rows to its consumer.
 
-When covering every peer would exceed the 64-part limit on a node, a
+**Why 64 parts?** One statement may reserve at most 64 simultaneous
+stage parts on any one node. A part is a unit of work such as a scan
+or an exchange reader. The count includes slots reserved for recovery.
+Each running part uses an internal cluster thread, often while waiting
+for rows from another part. The cluster port has at least 128 threads
+per node. The cap prevents a statement from using every thread while
+the work it needs waits to run. It applies independently on each node,
+regardless of cluster size or DuckDB's `threads` setting.
+
+When covering every peer would exceed that limit on a node, a
 read with replaceable streaming gathers can request one spare per reader
 if that fits the limit. Such a plan previously ran without spares. It can
 still do so under pressure, including on its final attempt.
@@ -517,7 +526,9 @@ If a share cannot be recovered and a statement retry is unsafe, the caller
 gets an error. Writes and exchanges keep their original reservations.
 So do final attempts that fit the 64-part limit with all spares.
 A statement whose required work exceeds the
-node's memory budget still waits to run alone.
+node's memory budget still waits to run alone. A plan that needs more
+than 64 simultaneous parts on a node even without spares is ineligible
+for distributed execution.
 
 ### Checking worker capacity
 
