@@ -3234,6 +3234,15 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
   const int64_t retries = settings().stage_retries.value_or(2);
   const std::string self = runtime_.cluster ? runtime_.cluster->options().node_name : std::string();
   std::vector<std::string> lost;
+  // Only the placed plan's scans carry the snapshot pins, including scans
+  // inside views. Rebinding the original SQL after a lost attempt could
+  // silently read a concurrent commit on the surviving node.
+  auto check_local_retry = [&] {
+    if (!lost.empty() && !plan.snapshots.empty()) {
+      throw Error(ErrorCode::kExecutionError, "the distributed statement lost " + JoinNames(lost) +
+                                                  " and cannot preserve the original lake snapshot on a local retry");
+    }
+  };
   for (int64_t attempt = 0;; ++attempt) {
     std::string error;
     std::exception_ptr failure;
@@ -3263,6 +3272,7 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
     } catch (const AdmissionUnsupported&) {
       // Acquiring the attempt failed before starting any stage. Auto can use
       // the caller's ordinary single-node execution against a mixed cluster.
+      check_local_retry();
       return Guarded(sql, false, [&] { return DuckDBSession::Execute(sql, {}); });
     } catch (const Error& e) {
       if (e.code() == ErrorCode::kStatementCancelled || e.code() == ErrorCode::kStatementTimeout) throw;
@@ -3327,8 +3337,7 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
     retry_snapshots_.clear();
     if (again.merge_sql.empty()) {
       if (mode == 1) {
-        // Auto: what is left is cheaper on one node (or can't be shared out): it runs here,
-        // as one statement, at the lakes' current snapshots.
+        check_local_retry();
         Log(LogLevel::kInfo, "distributed statement lost a node: runs on one node",
             {{"session_id", id_}, {"lost", JoinNames(lost)}, {"why", why}});
         return DuckDBSession::Execute(std::string(sql), boost::json::value());

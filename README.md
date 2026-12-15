@@ -2893,7 +2893,7 @@ it keeps a node in the cluster while running its client queries locally by defau
   for nodes behind NAT or firewalls that can't accept connections from each other (such a
   node opens no exchange port at all). A task's object counts once its marker is written,
   so a consumer never reads half of one; a `SELECT` that loses a node is planned again
-  without it and run again as a whole, under a new prefix (see "A lost node costs a retry" below).
+  without it and run again as a whole, under a new prefix (see "Retry after a lost node" below).
   Direct mode stays the default: object storage adds latency (tens
   of milliseconds per statement on S3, more on a slow link) and request costs.
   `cluster_exchange_mode: auto` exchanges directly when the coordinating node can reach
@@ -3206,12 +3206,17 @@ it keeps a node in the cluster while running its client queries locally by defau
   estimate and the choice, and its plan and `would_distribute` follow that choice. The
   race's cluster side takes the plan with a stage on the
   nodes whenever there is one (the race measures whether it pays). Writes never race.
-- **A lost node costs a retry, not the statement.** When a node
-  dies, freezes past `cluster_node_timeout_seconds` or is cut off while a distributed
-  `SELECT` runs, and no row has reached the client yet, the statement is planned again
-  without it, every lake read at the snapshot the first run read, and run again: at most
-  `hardcharger.stage_retries` times (default 2, `0`: never). Then it fails naming every
-  node it lost. Stages a node holds for a push exchange are let go when the statement
+- **Retry after a lost node.** If a node dies, freezes past
+  `cluster_node_timeout_seconds` or is cut off before a distributed `SELECT` returns
+  its first row, the coordinator can replace a lost share or replan without that
+  node. `hardcharger.stage_retries` limits whole-statement retries (default 2,
+  `0` disables them). Each retry keeps the original lake snapshots, including
+  reads through views. For example, a two-node aggregate can run without spare
+  [recovery slots](docs/distributed.md#waiting-for-workers). If its peer dies,
+  `auto` cannot preserve a pinned snapshot by rerunning the original SQL locally.
+  The statement fails in that case. A new submission can see later commits.
+
+  Stages a node holds for a push exchange are let go when the statement
   ends, is cancelled, or within twice `cluster_node_timeout_seconds` after its
   coordinator is gone (`hardcharger_cluster_exchange_endpoint()` counts `stages` and
   `stages_released_by_lease`). Every session a node opened on another (its fragments,

@@ -625,9 +625,12 @@ variables. They take effect at startup.
 - An Iceberg table read `AT (TIMESTAMP => ...)` is read by the coordinating node and sent to
   the others; a table without a snapshot, or whose columns changed after its snapshot, runs
   on one node.
-- A `SELECT` that loses a node before its first row reached the client runs again without
-  it (`hardcharger.stage_retries`); one that already sent rows, and a write, fail and can
-  be retried.
+- Before a `SELECT` returns its first row, a lost worker's share can be replaced
+  or the statement can retry without that worker (`hardcharger.stage_retries`).
+  Retries preserve pinned lake snapshots, including reads through views.
+  If no such plan is available, `auto` fails the statement. Submitting it again
+  starts a new read that may include later commits. A statement that already
+  sent rows and a write also fail on worker loss.
 - All nodes must run the same Hardcharger version.
 - The iOS and Android apps run single-node servers only. The desktop app can run a local
   cluster for trying it out, or join an existing cluster.

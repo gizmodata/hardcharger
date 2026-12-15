@@ -21,7 +21,7 @@ from chargewire_client import ARROW_STREAM, TERMINAL, read_table
 from conftest import TIMEOUT_SCALE, free_port
 from test_cluster import alive_names, eventually, start_node
 from test_cluster_runtime_filters import FILTERS_ALWAYS, assert_test_hooks
-from test_cluster_tpcds import QueryFailure, assert_same_result, run_query
+from test_cluster_tpcds import QueryFailure, assert_same_result, run_query, sql_literal
 
 NODE_TIMEOUT = 2  # cluster_node_timeout_seconds for these clusters
 
@@ -164,10 +164,10 @@ def kill_when_busy(node, after_seconds=0.0, timeout=60.0):
     return thread
 
 
-def stage_on_worker(document, kind):
+def stage_on_worker(document, kind, node_name="node-c"):
     distribution = document["distribution"]
     stages = {s["stage"] for s in distribution["stages"] if s.get("kind") == kind}
-    parts = [f for f in distribution["fragments"] if f["node"] == "node-c" and f["stage"] in stages]
+    parts = [f for f in distribution["fragments"] if f["node"] == node_name and f["stage"] in stages]
     assert parts, (kind, distribution)
     # A gather with enough rows to exercise an open stream. Stage numbers are stable across executions.
     return max(parts, key=lambda part: part.get("rows", 0))["stage"].rsplit(sep="-", maxsplit=1)[-1]
@@ -304,6 +304,67 @@ def test_a_gather_losing_a_worker_uses_only_the_recovery_it_reserved(launcher, t
         assert_gather_recovered(coordinator=nodes[0], doc=doc, stage=stage, since=offset)
     finally:
         close_all(sessions=[client])
+
+
+@pytest.mark.test_hooks
+@pytest.mark.parametrize(argnames=("count", "retries", "view"),
+                         argvalues=[(2, 1, False), (2, 1, True), (2, 0, False), (3, 1, True)])
+def test_auto_retry_preserves_the_lake_snapshot_or_fails(launcher, tmp_path, count, retries, view):
+    """Commit after dispatch. A replay of the original SQL would pick up the extra row."""
+    assert_test_hooks()
+    hold = tmp_path / "hold-stage"
+    nodes = plan_cluster(launcher=launcher, count=count, args=["--memory-limit", "2GiB"],
+                         env={**h.PLAN_AS_LARGE, STAGE_FILE: str(object=hold)})
+    reader = nodes[0].running.admin()
+    writer, *peers = watchers(nodes=nodes)
+    try:
+        catalog = sql_literal(value="ducklake:sqlite:" + (tmp_path / "catalog.sqlite").as_posix())
+        data = sql_literal(value=(tmp_path / "files").as_posix() + "/")
+        attach = f"SET hardcharger.distribution='off'; LOAD ducklake; ATTACH {catalog} AS lake (DATA_PATH {data})"
+        writer.execute(sql=attach)
+        writer.execute(sql="CREATE TABLE lake.main.events(i BIGINT)")
+        for part in range(4):
+            writer.execute(sql=f"INSERT INTO lake.main.events (i) SELECT range FROM range({part * 100_000}, "
+                               f"{(part + 1) * 100_000})")
+        for peer in peers:
+            peer.execute(sql=attach)
+        if view:
+            writer.execute(sql="CREATE VIEW selected AS SELECT i FROM lake.main.events")
+        sql = "SELECT sum(i) AS total FROM " + ("selected" if view else "lake.main.events")
+        original = writer.scalar(sql=sql)
+        reader.execute(sql="SET memory_limit='512MiB'; SET hardcharger.distribution='auto'; "
+                           "SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false; "
+                           f"SET hardcharger.stage_retries={retries}")
+        _, plan = run_query(session=reader, sql=sql)
+        stage = stage_on_worker(document=plan, kind="gather", node_name="node-b")
+        offset = len(nodes[0].running.log_records())
+        hold.write_text(data=f"node-b:{stage}:hold")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(run_query, session=reader, sql=sql)
+            try:
+                assert eventually(check=lambda: worker_reached(node=nodes[1], stage=stage), timeout=30)
+                reduced = any(r.get("message") == "admitted without local replacement slots"
+                              for r in nodes[0].running.log_records()[offset:])
+                assert reduced == bool(retries)
+                writer.execute(sql="INSERT INTO lake.main.events (i) VALUES (1)")
+                assert writer.scalar(sql=sql) == original + 1
+                nodes[1].running.process.kill()
+                nodes[1].running.process.wait(timeout=10 * TIMEOUT_SCALE)
+            finally:
+                hold.unlink(missing_ok=True)
+            if count == 2 and retries:
+                with pytest.raises(expected_exception=QueryFailure, match="cannot preserve the original lake snapshot"):
+                    pending.result(timeout=60 * TIMEOUT_SCALE)
+            else:
+                result, doc = pending.result(timeout=60 * TIMEOUT_SCALE)
+                assert result.to_pylist() == [{"total": original}]
+                if retries:
+                    assert last_run_nodes(doc=doc) == ["node-a", "node-c"]
+        assert bool(lost_logs(node=nodes[0])) == bool(retries)
+        reader.execute(sql="SET hardcharger.distribution='off'")
+        assert reader.scalar(sql=sql) == original + 1
+    finally:
+        close_all(sessions=[reader, writer, *peers])
 
 
 def assert_gather_recovered(coordinator, doc, stage, since=0):
