@@ -25,6 +25,7 @@ def test_distributed_statement_reservations_and_stage_counts():
         "ClusterPartBudget.ExpiredAndAbandonedGrantsFenceNewWorkAndReclaimOnlyIdleSlots": True,
         "ClusterPartBudget.MemoryAdmissionQueuesWithSpareThreadsAndPreservesRunningGrants": True,
         "ClusterPartBudget.OnlyTheHeadMayGiveUpOptionalRecoverySlots": True,
+        "ClusterPartBudget.ConcurrentWideGathersKeepOneSpareEachWithoutDiscountingRequiredWork": True,
         "ClusterPartBudget.KeepsRequiredRecoveryAndBoundsOversizedRequests": True,
         "StageParts.CountsFeedsGathersAndTheAskingNodesStagePerNode": True,
         "StageParts.ReplacementSlotsCountOnlyWhileTheCoordinatorHoldsThem": True,
