@@ -10,7 +10,7 @@ own changelog in `python/CHANGELOG.md`.
 ### Added
 
 - **Hardcharger Desktop for Linux (Preview)** includes DEB and AppImage downloads
-  for x86-64 and Arm64, signed in-app updates, a dashboard that stays accessible
+  for x86-64-v3 and Arm64, signed in-app updates, a dashboard that stays accessible
   without a system tray, and an optional system trust prompt for local TLS.
   Packaging tests open the SQL workspace and check zoom shortcuts in both windows.
   See the [Linux installation guide](docs/desktop-app.md#install-on-linux).
