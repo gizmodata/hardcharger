@@ -208,6 +208,8 @@ class Placement : public ::testing::Test {
     return source;
   }
 
+  StagePlan RepriceSemiJoin(PlacementOptions options);
+
   // "" when the plan's stages give the statement's own rows.
   std::string Wrong(const std::string& sql, const StagePlan& plan, bool ordered = false) {
     auto expected = Query(connection_, sql);
@@ -1091,20 +1093,21 @@ TEST_F(Placement, DistinctCountsDecideAPartialAggregate) {
   sketches_.clear();
 }
 
-TEST_F(Placement, RepricingASemiJoinKeepsProjectedFilterCounts) {
+const std::string kGroupedSemiJoin =
+    "SELECT f.k, sum(f.vv) FROM (SELECT k,c,v*v AS vv FROM fact WHERE g=1) f "
+    "SEMI JOIN (SELECT c FROM customer WHERE segment=1) d ON f.c=d.c GROUP BY f.k";
+
+StagePlan Placement::RepriceSemiJoin(PlacementOptions options) {
   // Keep the projection above the measured fact scan and below the semi join.
   Must(connection_, "SET disabled_optimizers='projection_placement,compressed_materialization'");
-  const std::string sql =
-      "SELECT f.k, sum(f.vv) FROM (SELECT k,c,v*v AS vv FROM fact WHERE g=1) f "
-      "SEMI JOIN (SELECT c FROM customer WHERE segment=1) d ON f.c=d.c GROUP BY f.k";
   Sketch("fact", "k");
   Sketch("fact", "c");
   Sketch("customer", "c");
-  ReadFiltered(sql);
+  ReadFiltered(kGroupedSemiJoin);
   const auto& measured = filtered_.at("fact.c");
   StagePlan plan;
   InTransaction(*connection_.context, [&] {
-    auto optimized = Optimize(*connection_.context, sql);
+    auto optimized = Optimize(*connection_.context, kGroupedSemiJoin);
     // Make the optimizer predict very few groups, including through the result projections.
     auto* group = optimized.root.get();
     while (group->type == dd::LogicalOperatorType::LOGICAL_PROJECTION) {
@@ -1114,12 +1117,10 @@ TEST_F(Placement, RepricingASemiJoinKeepsProjectedFilterCounts) {
     ASSERT_EQ(group->type, dd::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
     group->estimated_cardinality = 1;
 
-    PlacementOptions options;
     options.tasks = 3;
     options.cost.threads = 1;
     options.cost.scan_row = 0.00002;
-    options.cost.gather_bytes_per_s = 1000;  // Only a small result is worth gathering.
-    options.off = {"replicated", "broadcast", "partial"};
+    options.off.insert({"replicated", "partial"});
     options.ndv = TestNdv();
     for (const auto& side : FilteredSides(*optimized.root)) {
       if (side.get->GetTable()->name.GetIdentifierName() == "customer") {
@@ -1140,11 +1141,50 @@ TEST_F(Placement, RepricingASemiJoinKeepsProjectedFilterCounts) {
     options.input_sql = [&](const InputRef& input, const std::vector<Stage>&) { return TestInputSql(prefix_, input); };
     plan = Place(*connection_.context, optimized, options);
   });
+  return plan;
+}
+
+TEST_F(Placement, RepricingASemiJoinKeepsProjectedFilterCounts) {
+  PlacementOptions options;
+  options.cost.gather_bytes_per_s = 1000;  // Only a small result is worth gathering.
+  options.off.insert("broadcast");
+  const auto plan = RepriceSemiJoin(options);
+  const auto& measured = filtered_.at("fact.c");
   ASSERT_NE(plan.Explain().find("semi join with unmeasured filters"), std::string::npos) << plan.Explain();
   EXPECT_TRUE(std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
     return stage.output == Output::kHash && stage.what == "PROJECTION" && stage.rows == measured.second;
   })) << plan.Explain();
-  EXPECT_EQ(Wrong(sql, plan), "");
+  EXPECT_EQ(Wrong(kGroupedSemiJoin, plan), "");
+}
+
+TEST_F(Placement, RepricingASemiJoinAvoidsTheStageThatCouldNotBeWritten) {
+  // Broadcasting the customers initially beats a local plan that computes a common subquery once.
+  PlacementOptions options;
+  options.cost.gather_bytes_per_s = 6400;
+  options.cost.exchange_bytes_per_s = 55000;
+  options.cost_to_beat = 3.2;
+  const auto first = RepriceSemiJoin(options);
+  ASSERT_FALSE(first.stages.empty());
+  ASSERT_EQ(first.stages.front().output, Output::kBroadcast) << first.Explain();
+  ASSERT_EQ(first.stages.front().rows, 500);
+
+  // Refuse the broadcast just once. A recheck that forgets the exclusion can pick it again.
+  bool refused = false;
+  options.at_version = [&](dd::LogicalGet& get) -> std::string {
+    if (!refused && get.GetTable()->name.GetIdentifierName() == "customer") {
+      refused = true;
+      throw NotPlaced("cannot write the customer scan");
+    }
+    return "";
+  };
+  const auto plan = RepriceSemiJoin(options);
+  ASSERT_TRUE(refused);
+  ASSERT_NE(plan.Explain().find("semi join with unmeasured filters"), std::string::npos) << plan.Explain();
+  EXPECT_LT(plan.cost, options.cost_to_beat / 1.5);
+  EXPECT_TRUE(std::none_of(plan.stages.begin(), plan.stages.end(), [](const Stage& stage) {
+    return stage.output == Output::kBroadcast;
+  })) << plan.Explain();
+  EXPECT_EQ(Wrong(kGroupedSemiJoin, plan), "");
 }
 
 // A filtered dimension read at plan time (FilteredSides, FilteredKeySql). DuckDB takes a filter

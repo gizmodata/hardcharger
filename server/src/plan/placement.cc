@@ -2537,14 +2537,15 @@ StagePlan Placer::Once(OptimizedPlan& plan) {
   // a cheaper local evaluation of that subquery just once.
   const double local = std::min(best->Total(), options_.cost_to_beat);
   if (!options_.unmeasured_filters.empty() && !options_.across && rechecked_.empty() &&
-      (!best->fragment.across || best->Total() >= options_.cost_to_beat) && local >= 0.5 && held_back_.empty() &&
-      banned_.empty()) {
+      (!best->fragment.across || best->Total() >= options_.cost_to_beat) && local >= 0.5 && held_back_.empty()) {
     if (const auto* group = UncertainSemiGroups()) {
       // Keep the local choice unless rechecking the same pinned subtree
       // saves a third and partitions its scans without a predicted spill.
       auto options = options_;
       options.cost_to_beat = local / 1.5;
       Placer other(context_, options, estimates_);
+      // The same logical operators still cannot use the stages that failed to bind.
+      other.banned_ = banned_;
       other.Recheck(*group);
       try {
         auto alternative = other.Run(plan);

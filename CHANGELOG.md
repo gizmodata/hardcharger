@@ -181,7 +181,9 @@ own changelog in `python/CHANGELOG.md`.
   DuckLake filter exceeds the planning budget and distinct-count estimates
   disagree sharply with the optimizer. Recheck only the affected inputs,
   retaining measured filter counts through projections and the larger
-  estimate for memory use. Explicit NDV settings are unchanged.
+  estimate for memory use. If a stage cannot be written as SQL, the
+  planner can still compare plans that avoid it. Explicit NDV settings
+  are unchanged.
 - `EXPLAIN DISTRIBUTED` now follows the execution decision for queries too
   large to race, including when the planner keeps the query on one node.
 - Local clusters give each node a separate spill directory below an explicit
