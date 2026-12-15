@@ -50,6 +50,9 @@ own changelog in `python/CHANGELOG.md`.
 - A [fragment progress benchmark](server/tests/bench_fragment_progress.py)
   measures coordinator CPU while workers report unchanged progress and
   verifies the next worker completion and cancellation. [#134](https://github.com/gizmodata/hardcharger/issues/134)
+- A regression test checks that ten concurrent ClickBench-style Parquet
+  aggregations wait for two statement slots and return the expected answers
+  under a shared 256 MiB DuckDB memory limit. [#74](https://github.com/gizmodata/hardcharger/issues/74)
 
 - **Apache Ranger can decide data access (opt-in).** With `rbac_ranger_url` and
   `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies
