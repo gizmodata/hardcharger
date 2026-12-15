@@ -20,4 +20,4 @@ def test_snapshot_notifications_respect_publication_order():
 
 def test_name_registration_pacing():
     results = run_unit_tests(gtest_filter="StoreNameRegistration.*")
-    assert len(results) == 3 and all(results.values()), results
+    assert len(results) == 4 and all(results.values()), results

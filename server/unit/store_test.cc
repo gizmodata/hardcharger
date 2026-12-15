@@ -355,6 +355,27 @@ TEST(StoreNameRegistration, AllowsAPeerToCatchUpWithoutShrinkingChunksOnRetry) {
   EXPECT_EQ(shared.chunk_size(), 2000U);
 }
 
+TEST(StoreNameRegistration, ShortensOnlyAfterRepeatedConflictsUseATurn) {
+  using namespace std::chrono_literals;
+  hardcharger::authz::NameRegistrationSchedule schedule(true);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 2000U);
+  EXPECT_EQ(schedule.BeginAttempt(300ms), 2000U);  // one long wait
+  schedule.AfterChunk(10, 40ms, 340ms);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 2000U);
+  EXPECT_EQ(schedule.BeginAttempt(50ms), 2000U);
+  EXPECT_EQ(schedule.BeginAttempt(100ms), 2000U);  // brief conflicts
+  EXPECT_EQ(schedule.BeginAttempt(250ms), 1000U);
+  EXPECT_EQ(schedule.BeginAttempt(300ms), 500U);
+  EXPECT_EQ(schedule.BeginAttempt(350ms), 250U);
+  EXPECT_EQ(schedule.BeginAttempt(400ms), 250U);
+  schedule.AfterChunk(17, 30ms, 430ms);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 250U);
+  schedule.AfterChunk(19, 30ms, 30ms);  // a peer still commits between chunks
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 250U);
+  schedule.AfterChunk(20, 30ms, 30ms);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 500U);
+}
+
 TEST(StoreNames, ListsRecordWhatSingleRowsRecord) {
   for (const std::size_t filler : {std::size_t{0}, std::size_t{1}, std::size_t{2037}}) {
     auto objects = AwkwardNames(filler);

@@ -558,6 +558,46 @@ def test_failed_holder_batch_rolls_back_owners_and_its_journal_before_retry(laun
 
 
 @pytest.mark.services
+def test_name_registration_retries_a_smaller_prefix_after_repeated_conflicts(launcher, pg_store):
+    """Model a writer that always beats a large batch. The trigger runs after
+    inserting owners and holders. Each oversized attempt must roll back both
+    sets before retrying a shorter prefix from exactly the same position."""
+    target = pg_store.new_database()
+    with psycopg.connect(conninfo=target, autocommit=True) as db:
+        db.execute(query="""CREATE SCHEMA app;
+            DO $$ BEGIN FOR i IN 1..1250 LOOP
+                EXECUTE format('CREATE TABLE app.t%s (x INTEGER)', i);
+            END LOOP; END $$""")
+    uri = pg_store.new_database()
+    client = launcher.start(env=rbac_env(store_uri=uri)).admin()
+    with psycopg.connect(conninfo=uri, autocommit=True) as db:
+        db.execute(query="""
+            CREATE SEQUENCE public.conflicts;
+            CREATE FUNCTION public.limit_names() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF (SELECT count(*) FROM added WHERE catalog_name='imported') > 500 THEN
+                    PERFORM nextval('public.conflicts');
+                    RAISE EXCEPTION 'could not serialize large batch' USING ERRCODE = '40001';
+                END IF;
+                RETURN NULL;
+            END $$;
+            CREATE TRIGGER limit_names AFTER INSERT ON hardcharger_rbac.name_holders
+                REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION public.limit_names();
+        """)
+        client.execute(sql=f"LOAD postgres; ATTACH '{target}' AS imported (TYPE postgres)")
+        assert db.execute(query="SELECT last_value FROM public.conflicts").fetchone()[0] >= 2
+        rows = db.execute(query="""
+            SELECT o.object_name, o.owner_kind, count(h.server)
+            FROM hardcharger_rbac.owners o LEFT JOIN hardcharger_rbac.name_holders h
+              ON h.catalog_name = o.catalog_name AND h.schema_path = o.schema_path
+             AND h.object_name = o.object_name AND h.object_type = o.object_type
+            WHERE o.catalog_name='imported' AND o.object_type='table'
+            GROUP BY o.object_name, o.owner_kind
+        """).fetchall()
+        assert set(rows) == {(f"t{i}", "system", 1) for i in range(1, 1251)}
+
+
+@pytest.mark.services
 # 30000 names take most of the start's one-minute budget for taking them up on a native build:
 # a sanitizer build is several times slower and runs out of it (by design: the next start goes on),
 # so that size runs on native builds only (marker native_speed).

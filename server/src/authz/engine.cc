@@ -1332,15 +1332,19 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
       break;
     }
     const auto names_per_transaction = schedule.chunk_size();
-    const std::size_t todo_end = std::min(todo.size(), next_todo + names_per_transaction);
-    const std::size_t release_end =
-        std::min(released.size(), next_release + (names_per_transaction - (todo_end - next_todo)));
+    auto todo_end = next_todo;
+    auto release_end = next_release;
     const auto chunk_began = std::chrono::steady_clock::now();
     auto attempt_began = chunk_began;
     std::vector<std::pair<ObjectPath, ObjectType>> chunk_conflicts;
     std::size_t chunk_adopted = 0;
     const auto committed = store_->Write([&](StoreTransaction& txn) -> arrow::Status {
       attempt_began = std::chrono::steady_clock::now();
+      // A failed transaction rolled back the whole chunk. Recompute both
+      // ranges from the same starting positions and advance only after commit.
+      const auto limit = schedule.BeginAttempt(attempt_began - chunk_began);
+      todo_end = std::min(todo.size(), next_todo + limit);
+      release_end = std::min(released.size(), next_release + (limit - (todo_end - next_todo)));
       chunk_conflicts.clear();
       chunk_adopted = 0;
       std::vector<std::string> keys;

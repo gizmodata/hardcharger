@@ -185,6 +185,8 @@ own changelog in `python/CHANGELOG.md`.
 - Startup and `ATTACH` give competing writers more time between batches of
   object registrations on a shared PostgreSQL access-control store. This
   reduces repeated retries of concurrent `CREATE TABLE` statements.
+  Repeated conflicts during registration now shrink the uncommitted batch
+  so it can finish between writes on another replica.
 - Distributed scans compare file paths byte for byte. A case- or accent-insensitive
   default collation could previously assign the same file to multiple workers
   and count its rows more than once.
