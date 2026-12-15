@@ -69,8 +69,13 @@ if xdotool search --onlyvisible --name '^Hardcharger$' >/dev/null; then
 fi
 # A second launch must reveal the first instance even without a tray.
 timeout 30 "$1" > "$work/second-launch.log" 2>&1
-xdotool windowactivate --sync "$window"
-xdotool search --onlyvisible --name '^Hardcharger$' >/dev/null
+# Activating a minimized window ourselves would hide a broken second launch.
+restored() { xdotool search --onlyvisible --name '^Hardcharger$' 2>/dev/null | grep -Fxq "$window"; }
+for _ in {1..30}; do
+    if restored; then break; fi
+    sleep 0.2
+done
+restored || { echo "Second launch did not restore the original dashboard"; exit 1; }
 xdotool key --clearmodifiers ctrl+q
 for _ in {1..45}; do if ! kill -0 "$app" 2>/dev/null; then break; fi; sleep 1; done
 if kill -0 "$app" 2>/dev/null || ready; then
