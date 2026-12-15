@@ -194,13 +194,16 @@ npm test
 cd src-tauri
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
-HARDCHARGER_DESKTOP_TEST_SERVER=/absolute/path/to/bin/hardcharger-server cargo test --locked
+HARDCHARGER_DESKTOP_TEST_SERVER=/absolute/path/to/bin/hardcharger-server \
+HARDCHARGER_DESKTOP_TEST_CLIENT=/absolute/path/to/bin/hardcharger cargo test --locked
 cargo test --locked --release workspace_passwords::tests::only_the_workspace_on_its_origin_reaches_the_commands -- --exact
 ```
 
-The native lifecycle test uses a real server and CLI: port collisions, custom configuration,
-unknown/managed options, authenticated SQL, a write surviving shutdown/restart, and port
-release. Browser tests cover the blue controller, themes, navigation, minimum width, and
+Use a CLI built with the web UI embedded. The workspace test launches that CLI, loads
+the UI over loopback and checks that stopping the workspace releases its port. The
+server lifecycle tests cover port collisions, custom configuration, unknown and managed
+options, authenticated SQL, a write surviving a restart and port release.
+Browser tests cover the blue controller, themes, navigation, minimum width, and
 typed YAML import/export with secret omission. `npm run dev` with `?preview=1` is a clearly
 labeled **design preview**, with sample status and native controls disabled; it generates
 `artifacts/desktop-light.png` and `desktop-dark.png` during tests.
