@@ -33,6 +33,10 @@ own changelog in `python/CHANGELOG.md`.
   [#137](https://github.com/gizmodata/hardcharger/issues/137)
 - The [local cluster diagnostic](bench/cluster-progress.md) records worker CPU,
   memory, fragment progress and admission waits during paired queries.
+- A three-node regression checks that cancelling a blocked result stream
+  releases worker slots and lets a queued query on another coordinator
+  finish while the first client still holds its response open.
+  [#134](https://github.com/gizmodata/hardcharger/issues/134)
 - An opt-in [scan memory profile](bench/cluster-progress.md#profiling-repeated-scans)
   compares worker RSS with DuckDB memory and external file cache usage during
   repeated scans and after cache eviction.

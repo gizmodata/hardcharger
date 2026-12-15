@@ -677,6 +677,63 @@ def test_cancelled_exchange_frees_capacity_for_a_waiting_aggregate(launcher, tmp
         close_all(sessions=monitors + readers)
 
 
+def test_cancel_with_an_unread_result_admits_another_coordinator(launcher, tmp_path, record_property):
+    """Leave the client's Arrow response open until the waiting query has all its rows."""
+    nodes = plan_cluster(launcher=launcher, args=["--memory-limit", "512MiB", "--cluster-stream-idle-seconds", "4"])
+    first, second = watchers(nodes=nodes[:2])
+    monitors = watchers(nodes=nodes)
+
+    def pins():
+        return [m.scalar(sql="SELECT running_fragments FROM hardcharger_cluster_members() WHERE this_node")
+                for m in monitors]
+
+    def backed_up():
+        # The gather has run out of room for incoming batches. A response header
+        # alone would not prove that the stalled client has blocked the workers.
+        return any(r.get("message") == "a stream's reader has no room: its rows are taken slowly until it has"
+                   for r in nodes[0].running.log_records())
+
+    try:
+        for client in (first, second):
+            client.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.race_delay_ms=-1")
+        files = files_of(tmp_path=tmp_path, files=6, rows=350_000)
+        scan = f"SELECT i, repeat(s, 8) AS padded FROM read_parquet('{files}')"
+        aggregate = f"SELECT g, count(*) AS n FROM read_parquet('{files}') GROUP BY g ORDER BY g"
+        with first.http.stream(method="POST", url=f"{first.url}/statements", json={"sql": scan},
+                               headers=first.headers(Accept=ARROW_STREAM), timeout=60 * TIMEOUT_SCALE) as response:
+            assert response.status_code == 200 and response.headers["content-type"].startswith(ARROW_STREAM)
+            first_id = response.headers["Chargewire-Statement-Id"]
+            assert eventually(check=backed_up, timeout=15), "the gather did not back up"
+            second_id = second.submit(sql=aggregate, headers={"Prefer": "respond-async"}).json()["statement_id"]
+
+            def waiting_for_memory():
+                progress = second.status(statement_id=second_id).get("distribution") or {}
+                return (progress.get("admission") or {}).get("resource") == "memory"
+
+            assert eventually(check=waiting_for_memory, timeout=10)
+            assert all(pins()), pins()
+            started = time.monotonic()
+            cancel = first.http.post(url=f"{first.url}/statements/{first_id}/cancel", headers=first.headers())
+            assert cancel.status_code == 202
+            state = first.wait_done(statement_id=first_id, timeout=5 * TIMEOUT_SCALE)["state"]
+            assert state == "cancelled"
+            record_property(name="cancel_seconds", value=time.monotonic() - started)
+            done = second.wait_done(statement_id=second_id, timeout=5 * TIMEOUT_SCALE)
+            assert done["state"] == "succeeded"
+            assert fragment_nodes(doc=done) == ["node-a", "node-b", "node-c"]
+            assert "admission" not in done["distribution"]
+            result = second.result(statement_id=second_id)
+            assert result.status_code == 200
+            counts = read_table(content=result.content)
+            assert counts.to_pylist() == [{"g": g, "n": 300_000} for g in range(7)]
+            assert eventually(check=lambda: not any(pins()), timeout=5), pins()
+            elapsed = time.monotonic() - started
+            record_property(name="cancel_to_result_and_release_seconds", value=elapsed)
+            assert elapsed < 5 * TIMEOUT_SCALE
+    finally:
+        close_all(sessions=[first, second, *monitors])
+
+
 def test_a_cancelled_statement_leaves_nothing_on_any_node(three, tmp_path):
     nodes, client = three
     files = files_of(tmp_path, rows=1_500_000)
