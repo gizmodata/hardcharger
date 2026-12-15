@@ -147,6 +147,9 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- `hardcharger_duckdb_memory_limit_bytes` now reports the engine's exact
+  byte limit after a cluster node reserves stream memory and after a live
+  `SET GLOBAL memory_limit`. Both Prometheus and SQL use this value.
 - An idle connection to the metrics port no longer holds up other scrapes
   or prevents the server from stopping. [#13](https://github.com/gizmodata/hardcharger/issues/13)
 - The coordinator no longer replays every previously completed stream when

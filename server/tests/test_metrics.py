@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 import httpx
 import pytest
@@ -29,6 +30,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from conftest import TIMEOUT_SCALE, free_port, run_unit_tests
+from test_cluster import start_node
 from test_mtls_identity import Pki
 from test_mtls_identity import start as start_tls
 
@@ -228,6 +230,29 @@ def test_engine_host_and_process_gauges(session, metrics_port):
             assert name not in scraped
         elif name in scraped:
             assert scraped[name] > 0
+
+
+def test_memory_limit_reports_the_exact_engine_budget_after_split_and_set(launcher):
+    port = free_port()
+    node = start_node(launcher=launcher, cluster_id=str(object=uuid.uuid4()), node_name="node-a",
+                      args=["--memory-limit", "4GiB", "--enable-metrics", "--metrics-port", str(object=port),
+                            "--metrics-bind-address", "127.0.0.1"])
+    session = node.running.admin()
+    name = "hardcharger_duckdb_memory_limit_bytes"
+
+    def check_limit(*, expected):
+        assert session.scalar(sql="SELECT memory_limit_bytes FROM hardcharger_cluster_members() WHERE this_node") == expected
+        assert scrape(port=port)[name] == expected
+        assert metric(session=session, name=name) == expected
+
+    # Streams reserve 256 MiB of this node's 4 GiB. DuckDB displays the
+    # remaining 3.75 GiB as 3.7 GiB. A live SET goes to the engine directly.
+    check_limit(expected=3840 * (1 << 20))
+    session.execute(sql="SET GLOBAL memory_limit = '588765432B'")
+    check_limit(expected=588_765_432)
+    session.execute(sql="SET GLOBAL memory_limit = '-1'")
+    assert math.isnan(scrape(port=port)[name])
+    assert math.isnan(metric(session=session, name=name))
 
 
 def test_every_family_has_help_and_type(server, metrics_port):

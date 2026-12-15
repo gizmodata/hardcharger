@@ -219,24 +219,6 @@ std::shared_ptr<hc::OAuthBrowserSignIn> MakeBrowserSignIn(const hc::Config& c, c
   return std::make_shared<hc::OAuthBrowserSignIn>(std::move(options));
 }
 
-double ParseBytes(const std::string& text) {
-  // DuckDB prints sizes such as "12.8 GiB" or "512.0 MiB".
-  double number = 0;
-  std::size_t used = 0;
-  try {
-    number = std::stod(text, &used);
-  } catch (const std::exception&) {
-    return NAN;
-  }
-  std::string unit = text.substr(used);
-  unit.erase(0, unit.find_first_not_of(' '));
-  static const std::map<std::string, double> kUnits = {
-      {"", 1},      {"bytes", 1}, {"B", 1},       {"KiB", 1024.0},     {"MiB", 1048576.0}, {"GiB", 1073741824.0},
-      {"TiB", 1099511627776.0},   {"KB", 1e3},  {"MB", 1e6},         {"GB", 1e9},        {"TB", 1e12}};
-  auto it = kUnits.find(unit);
-  return it == kUnits.end() ? NAN : number * it->second;
-}
-
 // Whether the last run of this database's server ended without a clean stop: a marker
 // beside the database file says "running" while a server runs and "clean" after it
 // stops. Only the process that can write the database (DuckDB lets one) keeps it; a
@@ -381,13 +363,16 @@ void InstallCollectors(hc::Runtime& runtime, hc::Backend& backend, const ExitMar
     {
       std::lock_guard lock(*mutex);
       try {
+        // current_setting('memory_limit') truncates for display. Use the live
+        // buffer manager limit, keeping NaN when the engine has no limit.
+        const auto bytes = hc::EngineMemoryLimitBytes(backend.instance());
+        if (bytes > 0) limit = static_cast<double>(bytes);
         const auto row = QueryRow(connection->get(),
-                                  "SELECT current_setting('memory_limit'), current_setting('threads')::DOUBLE, "
+                                  "SELECT current_setting('threads')::DOUBLE, "
                                   "coalesce(sum(temporary_storage_bytes), 0)::DOUBLE FROM duckdb_memory()");
-        if (row.size() != 3) throw std::runtime_error("no settings row");
-        limit = ParseBytes(row[0]);
-        threads = std::stod(row[1]);
-        temporary = std::stod(row[2]);
+        if (row.size() != 2) throw std::runtime_error("no settings row");
+        threads = std::stod(row[0]);
+        temporary = std::stod(row[1]);
         // duckdb_memory() reads its tags one after another. A busy pool can reuse the
         // same bytes under a different tag between reads; the engine tracks its total separately.
         usage = static_cast<double>(hc::EngineMemoryUsageBytes(backend.instance()));
