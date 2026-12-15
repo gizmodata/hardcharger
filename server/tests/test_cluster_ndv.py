@@ -239,6 +239,45 @@ def test_a_first_plan_does_not_wait_for_its_sketches(tpch):
         session.execute(sql="SET hardcharger.distribution = 'auto'")
 
 
+def test_cold_parquet_sketches_share_reads_but_keep_per_column_identities(launcher, tmp_path):
+    cluster = h.start_cluster(launcher=launcher, count=3, threads=2, memory="2GiB")
+    try:
+        session = cluster.coordinator.running.admin()
+        session.execute(sql="SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false; "
+                            "SET hardcharger.distribution='off'")
+        for part in range(4):
+            path = h.sql_literal(value=(tmp_path / f"{part}.parquet").as_posix())
+            # Only the last file contributes its 17 item values. The text
+            # column there is entirely NULL and must not hide those items.
+            session.execute(sql=f"COPY (SELECT i % 17 + {100 * part} AS item, "
+                                f"CASE WHEN {part} < 3 THEN 'v' || (i % 5)::VARCHAR END AS label "
+                                f"FROM range(10000) t(i)) TO {path} (FORMAT PARQUET)")
+        files = h.sql_literal(value=(tmp_path / "*.parquet").as_posix())
+        sql = f"SELECT item, label, count(*) AS n FROM read_parquet({files}) GROUP BY item, label"
+        session.execute(sql="SET hardcharger.distribution='force'")
+        cold = h.explain(session=session, sql=sql)["placement"]
+        assert cold.count("one read of 4 Parquet files for 2 column sketches") == 1
+        assert ".item (68, exact)" in cold and ".label (5, exact)" in cold
+        warm = h.explain(session=session, sql=sql)["placement"]
+        assert "column sketches" not in warm
+        assert estimate_lines(placement=warm) == estimate_lines(placement=cold)
+        assert h.check_query(session=session, sql=sql)["status"] == "pass"
+
+        # Only one file changes. Its new items overlap the second file's,
+        # while its labels add three values. Both cached columns must change.
+        path = h.sql_literal(value=(tmp_path / "0.parquet").as_posix())
+        session.execute(sql="SET hardcharger.distribution='off'")
+        session.execute(sql=f"COPY (SELECT i % 7 + 100 AS item, 'w' || (i % 3)::VARCHAR AS label "
+                            f"FROM range(11000) t(i)) TO {path} (FORMAT PARQUET)")
+        session.execute(sql="SET hardcharger.distribution='force'")
+        changed = h.explain(session=session, sql=sql)["placement"]
+        assert "column sketches" not in changed
+        assert ".item (51, exact)" in changed and ".label (8, exact)" in changed
+        assert h.check_query(session=session, sql=sql)["status"] == "pass"
+    finally:
+        cluster.stop()
+
+
 def test_parquet_files_are_sketched_by_path_size_and_time(tpch, tmp_path):
     """read_parquet sources (a glob here): each file's sketch is kept under its path, size and
     modification time, read as the caller (read_blob, parquet_file_metadata), so a file rewritten

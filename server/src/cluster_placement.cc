@@ -540,6 +540,7 @@ struct LakeColumn {
 
 struct FileListings {
   std::map<std::string, std::string> parquet;
+  std::string sketch_notes;  // shared synchronous reads for EXPLAIN
   // Table names and column ids can change across snapshots. A single table
   // can also have multiple scans with different sets of files.
   using LakeTable = std::tuple<std::string, std::string, std::string, std::string>;  // lake, snapshot, schema, table
@@ -598,9 +599,7 @@ std::optional<std::map<std::string, Identity>> FileIdentities(const PlannerConte
     }
     const double rows = std::stod(fields[3]);
     *total_rows += rows;
-    identity[fields[0]] = Identity{"ndv-file\n" + fields[0] + "\n" + fields[1] + "\n" + fields[2] + "\n" + request.column + "\n" +
-                                       (request.whole ? "1" : "0"),
-                                   rows};
+    identity[fields[0]] = Identity{"ndv-file\n" + fields[0] + "\n" + fields[1] + "\n" + fields[2], rows};
   }
   for (const auto& file : request.files) {
     if (!identity.count(file.path)) {
@@ -723,6 +722,12 @@ std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientConte
     if (!listed) return std::nullopt;
     identity = std::move(*listed);
   }
+  // A lake identity already includes the catalog column id and hashing mode.
+  // Several Parquet columns may share a read but never a sketch.
+  auto sketch_id = [&](const plan::ScanFile* file, const NdvRequest& column) {
+    const auto& prefix = identity.at(file->path).key;
+    return column.lake.empty() ? prefix + "\n" + column.column + "\n" + (column.whole ? "1" : "0") : prefix;
+  };
   // The files sketched: all, or an even sample.
   std::vector<const plan::ScanFile*> chosen;
   const std::size_t n = request.files.size();
@@ -739,7 +744,7 @@ std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientConte
   std::vector<const plan::ScanFile*> missing;
   std::map<std::string, std::shared_ptr<const ColumnSketch>> found;
   for (const auto* file : chosen) {
-    const auto& id = identity.at(file->path).key;
+    const auto id = sketch_id(file, request);
     if (auto sketch = store.Get(id)) {
       found[file->path] = std::move(sketch);
     } else {
@@ -752,7 +757,7 @@ std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientConte
     // and only for columns their statement reads: see the access note above), one at a time,
     // resting as long as each read took. This plan keeps DuckDB's estimate.
     std::vector<std::pair<std::string, std::string>> todo;  // path, store key
-    for (const auto* file : missing) todo.emplace_back(file->path, identity.at(file->path).key);
+    for (const auto* file : missing) todo.emplace_back(file->path, sketch_id(file, request));
     // A lake's file through its table at the snapshot (deletes applied); a Parquet file alone
     // (the caller's listing above has just read it: their file access was checked).
     const std::string table = request.lake.empty() ? "" : Ident(request.lake) + "." + Ident(request.schema) + "." + Ident(request.table) +
@@ -806,7 +811,26 @@ std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientConte
       if (!lists[i].empty()) share += " WHEN " + Literal(context.nodes[i]) + " THEN filename IN (" + lists[i] + ")";
     }
     share += " ELSE FALSE END";
-    const std::string column = Ident(request.column);
+    // Synchronous sketches of multiple columns can read the same cold files
+    // together. Only batch direct Parquet scans with identical bound paths,
+    // unchanged sampling, and no cache hits. Keep batches small.
+    std::vector<const NdvRequest*> batch{&request};
+    if (request.lake.empty() && missing.size() == chosen.size()) {
+      // At most four sketches per file and 64 files, bounding the
+      // coordinator's temporary result even for a very wide query.
+      for (const auto& other : wanted) {
+        if (batch.size() == 4) break;
+        if (!other.lake.empty() || other.files.size() != request.files.size() ||
+            std::any_of(batch.begin(), batch.end(), [&](const auto* included) { return included->id == other.id; }) ||
+            !std::equal(other.files.begin(), other.files.end(), request.files.begin(),
+                        [](const auto& a, const auto& b) { return a.path == b.path; }))
+          continue;
+        if (std::any_of(chosen.begin(), chosen.end(),
+                        [&](const auto* file) { return store.Get(sketch_id(file, other)) != nullptr; }))
+          continue;
+        batch.push_back(&other);
+      }
+    }
     std::string source;
     if (request.lake.empty()) {
       std::string paths;
@@ -815,39 +839,62 @@ std::optional<NdvAnswer> FetchNdv(const PlannerContext& context, dd::ClientConte
     } else {
       source = Ident(request.lake) + "." + Ident(request.schema) + "." + Ident(request.table) + " AT (VERSION => " + snapshot + ")";
     }
-    const std::string inner = "SELECT filename AS f, hardcharger_ndv_sketch(" + NdvHashSql(column, request.whole) + ") AS s FROM " + source +
-                              " WHERE (" + share + ") AND " + column + " IS NOT NULL GROUP BY filename";
+    std::string expressions, encoded;
+    for (size_t i = 0; i < batch.size(); ++i) {
+      const auto column = Ident(batch[i]->column);
+      const auto alias = "s" + std::to_string(i);
+      expressions += ", hardcharger_ndv_sketch(" + NdvHashSql(column, batch[i]->whole) + ")";
+      if (batch.size() > 1) expressions += " FILTER (WHERE " + column + " IS NOT NULL)";
+      expressions += " AS " + alias;
+      encoded += " || chr(1) || coalesce(hex(" + alias + "), '')";
+    }
+    const std::string test = batch.size() == 1 ? " AND " + Ident(request.column) + " IS NOT NULL" : "";
+    const std::string inner = "SELECT filename AS f" + expressions + " FROM " + source + " WHERE (" + share + ")" +
+                              test + " GROUP BY filename";
     const std::string tag = "$hcn" + tag_suffix + "$";
     // As the caller: the nodes run it under the caller's own principal and grants.
     const std::string text = chargewire_duckdb::QueryText(
-        context.connection, "SELECT coalesce(string_agg(f || chr(1) || hex(s), chr(2)), '') FROM hardcharger_cluster_fragments(" + tag + inner +
-                                tag + ", " + Literal(nodes) + ", NULL, NULL, '" + std::to_string(missing.size()) + "')");
-    std::map<std::string, ColumnSketch> computed;
+        context.connection, "SELECT coalesce(string_agg(f" + encoded +
+                                ", chr(2)), '') FROM hardcharger_cluster_fragments(" + tag + inner + tag + ", " +
+                                Literal(nodes) + ", NULL, NULL, '" + std::to_string(missing.size()) + "')");
+    std::vector<std::map<std::string, ColumnSketch>> computed(batch.size());
     size_t from = 0;
     while (from < text.size()) {
       size_t next = text.find('\2', from);
       if (next == std::string::npos) next = text.size();
       const std::string entry = text.substr(from, next - from);
       from = next + 1;
-      const auto sep = entry.find('\1');
-      if (sep == std::string::npos) continue;
-      const std::string hex = entry.substr(sep + 1);
-      std::string blob;
-      blob.reserve(hex.size() / 2);
-      auto digit = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
-      for (size_t i = 0; i + 1 < hex.size(); i += 2) blob.push_back(static_cast<char>(digit(hex[i]) * 16 + digit(hex[i + 1])));
-      auto sketch = ColumnSketch::Parse(blob);
-      if (!sketch) {
-        *why = "a node sent a sketch this server cannot read";
+      const auto fields = Fields(entry, '\1');
+      if (fields.size() != batch.size() + 1) {
+        *why = "a node sent an unexpected number of sketches";
         return std::nullopt;
       }
-      computed[entry.substr(0, sep)] = std::move(*sketch);
+      for (size_t j = 0; j < batch.size(); ++j) {
+        const auto& hex = fields[j + 1];
+        if (hex.empty()) continue;
+        std::string blob;
+        blob.reserve(hex.size() / 2);
+        auto digit = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+        for (size_t i = 0; i + 1 < hex.size(); i += 2)
+          blob.push_back(static_cast<char>(digit(hex[i]) * 16 + digit(hex[i + 1])));
+        auto sketch = ColumnSketch::Parse(blob);
+        if (!sketch) {
+          *why = "a node sent a sketch this server cannot read";
+          return std::nullopt;
+        }
+        computed[j][fields[0]] = std::move(*sketch);
+      }
+    }
+    if (batch.size() > 1) {
+      listings.sketch_notes += "one read of " + std::to_string(missing.size()) + " Parquet files for " +
+                               std::to_string(batch.size()) + " column sketches\n";
     }
     for (const auto* file : missing) {
-      // A file with no non-NULL value gives no row: its sketch is the empty one.
-      auto it = computed.find(file->path);
-      ColumnSketch sketch = it == computed.end() ? ColumnSketch() : std::move(it->second);
-      const auto& id = identity.at(file->path).key;
+      // No non-null values for a column in this file means an empty sketch.
+      for (size_t j = 1; j < batch.size(); ++j)
+        store.Put(sketch_id(file, *batch[j]), std::move(computed[j][file->path]));
+      ColumnSketch sketch = std::move(computed[0][file->path]);
+      const auto id = sketch_id(file, request);
       store.Put(id, sketch);
       found[file->path] = std::make_shared<const ColumnSketch>(std::move(sketch));
     }
@@ -2131,7 +2178,7 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
   for (const auto& table : asked_node_tables)
     out.placement += table + ": an Iceberg table read AT a TIMESTAMP, by the asking node\n";
   for (const auto& [name, note] : iceberg_notes) out.placement += note;
-  out.placement += cte_notes + bounds_notes + range_notes + ndv_notes;
+  out.placement += cte_notes + bounds_notes + range_notes + file_listings.sketch_notes + ndv_notes;
   for (const auto& stage : stages.stages) {
     if (!stage.filter) {
       out.fragment_sql = stage.task_sql[0];
