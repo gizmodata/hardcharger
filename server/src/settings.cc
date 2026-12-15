@@ -331,24 +331,24 @@ std::vector<Setting> Build() {
              if (rows && *rows < 0) throw Error(ErrorCode::kSqlError, "race_min_rows must be 0 or more", "22023");
              x.UpdateSettings([&](Session::Settings& s) { s.race_min_rows = rows; });
            }});
-  s.push_back(
-      {.name = "race_max_rows",
-       .scope = SettingScope::kSession,
-       .input_type = "BIGINT",
-       .default_value = number(kDefaultRaceMaxRows),
-       .description = "Above this estimated number of rows before scan filters, skip the race and compare "
-                      "distributed and single-node costs (0 disables the upper bound).",
-       .get_session = [](const Session& x) -> O {
-         auto v = x.settings().race_max_rows;
-         return v ? O(std::to_string(*v)) : std::nullopt;
-       },
-       .set_session =
-           [](Session& x, const O& v) {
-             std::optional<int64_t> rows;
-             if (v) rows = ParseSetInt(v, "race_max_rows");
-             if (rows && *rows < 0) throw Error(ErrorCode::kSqlError, "race_max_rows must be 0 or more", "22023");
-             x.UpdateSettings([&](Session::Settings& s) { s.race_max_rows = rows; });
-           }});
+  s.push_back({.name = "race_max_rows",
+               .scope = SettingScope::kSession,
+               .input_type = "BIGINT",
+               .default_value = number(kDefaultRaceMaxRows),
+               .description = "Above this estimated number of rows before scan filters, skip the race and compare "
+                              "distributed and single-node costs (0 disables the upper bound).",
+               .get_session = [](const Session& x) -> O {
+                 auto v = x.settings().race_max_rows;
+                 return v ? O(std::to_string(*v)) : std::nullopt;
+               },
+               .set_session =
+                   [](Session& x, const O& v) {
+                     std::optional<int64_t> rows;
+                     if (v) rows = ParseSetInt(v, "race_max_rows");
+                     if (rows && *rows < 0)
+                       throw Error(ErrorCode::kSqlError, "race_max_rows must be 0 or more", "22023");
+                     x.UpdateSettings([&](Session::Settings& s) { s.race_max_rows = rows; });
+                   }});
   s.push_back(
       {.name = "stage_retries",
        .scope = SettingScope::kSession,

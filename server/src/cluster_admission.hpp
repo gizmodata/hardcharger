@@ -31,8 +31,8 @@ inline constexpr const char* kAdmissionClaim = "hardcharger_admission";
 // Only the coordinator may request a reduced grant. Once a peer has failed
 // to answer, its replacement is already needed and we keep the full grant.
 struct GatherRecovery {
-  int required_slots = 0;  // includes mandatory spares, zero keeps the full reservation
-  bool reserved = true;    // all requested slots were granted
+  int required_slots = 0;         // includes mandatory spares, zero keeps the full reservation
+  bool reserved = true;           // all requested slots were granted
   bool spare_if_reduced = false;  // the smaller grant covers one lost peer across all readers
   std::vector<std::string> unavailable;
 

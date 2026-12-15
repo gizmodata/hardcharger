@@ -3599,7 +3599,8 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   if (!recovery.unavailable.empty()) claim["unavailable"] = json::value_from(recovery.unavailable);
   if (!recovery.reserved) {
     Log(LogLevel::kInfo,
-        recovery.spare_if_reduced ? "admitted with one replacement per gather" : "admitted without local replacement slots",
+        recovery.spare_if_reduced ? "admitted with one replacement per gather"
+                                  : "admitted without local replacement slots",
         {{"session_id", id_},
          {"requested", std::to_string(local)},
          {"granted", std::to_string(recovery.required_slots)}});
@@ -5167,8 +5168,8 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
       }
       if (!planned_with_margin) {
         auto context = PlannerContextHere();
-        context.reconsider_local = !races && skip.run_on != "one node" && DistributionMode() == 1 &&
-                                   !settings().ndv_estimates;
+        context.reconsider_local =
+            !races && skip.run_on != "one node" && DistributionMode() == 1 && !settings().ndv_estimates;
         plan = PlanByPlacement(context, sql, DistributionMode() == 2);
         RefuseTooManyParts(plan);
       }
@@ -5185,7 +5186,8 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
   row("placement", plan.placement);
   row("mode", DistributionMode() == 0 ? "off" : DistributionMode() == 2 ? "force" : DistributionMode() == 3 ? "cluster" : "auto");
   row("live_nodes", std::to_string(size));
-  const bool worth = DistributionMode() == 2 || planned_with_margin || (!plan.NothingToShareOut() && plan.not_worth.empty());
+  const bool worth =
+      DistributionMode() == 2 || planned_with_margin || (!plan.NothingToShareOut() && plan.not_worth.empty());
   // A statement the race rule keeps on one node without a race (too few rows for the nodes
   // to win) is not distributed, whatever plan there is for it.
   row("would_distribute", plan.eligible && DistributionMode() != 0 && (size >= 2 || DistributionMode() == 2) && worth &&

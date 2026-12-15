@@ -511,8 +511,7 @@ void LocalCluster::Spawn(Process& process) {
       "--log-emoji=never", "--stop-on-stdin-close=true", "--graceful-shutdown=false",
       "--memory-limit=" + std::to_string(p.memory_per_node_bytes) + "B", "--init-sql-commands=" + init,
       "--cluster-enabled=true", "--cluster-id=" + p.cluster_id, "--cluster-node-name=" + w.name,
-      "--cluster-port=" + std::to_string(w.cluster_port),
-      "--cluster-exchange-port=" + std::to_string(w.exchange_port),
+      "--cluster-port=" + std::to_string(w.cluster_port), "--cluster-exchange-port=" + std::to_string(w.exchange_port),
       "--cluster-advertise-url=https://127.0.0.1:" + std::to_string(w.cluster_port), "--cluster-ca-cert=" + p.ca_cert,
       "--cluster-cert=" + w.cert, "--cluster-key=" + w.key, "--cluster-peers=" + peer_list, "--cluster-role=worker",
       // The other nodes' keys are in the same directory: no statement on this node reads them.

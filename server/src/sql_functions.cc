@@ -9,20 +9,20 @@
 
 #include <algorithm>
 #include <atomic>
-#include <thread>
-#include <deque>
 #include <charconv>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
-#include <cmath>
-#include <set>
-#include <sstream>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
+#include <thread>
 
 #include <duckdb/parser/parser.hpp>
 
@@ -2007,7 +2007,8 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
     std::string replacement;
     for (const auto& member : runtime.cluster->Members()) {
       if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), member.node_name) == allowed.end()) continue;
-      if (member.node_name == lost.node_name || member.node_name == lost.retried_on || member.node_name.empty()) continue;
+      if (member.node_name == lost.node_name || member.node_name == lost.retried_on || member.node_name.empty())
+        continue;
       if (member.source == "self" || runtime.cluster->Alive(member)) {
         replacement = member.node_name;
         if (member.source == "self") break;
