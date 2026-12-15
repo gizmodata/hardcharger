@@ -916,6 +916,45 @@ TEST(ClusterPartBudget, OnlyTheHeadMayGiveUpOptionalRecoverySlots) {
   EXPECT_EQ(budget.Update(last, "acquire", 2, now, 7), 200);
 }
 
+TEST(ClusterPartBudget, ConcurrentWideGathersKeepOneSpareEachWithoutDiscountingRequiredWork) {
+  using Budget = hardcharger::ClusterPartBudget;
+  const auto now = Budget::Clock::now();
+  const auto memory = Budget::MemoryCapacity(int64_t{76} << 30, 16);
+  ASSERT_EQ(memory, 19);
+  Budget budget(64);
+  // One local scan plus 31 possible lost shares. A streaming gather must
+  // keep a real slot for its first replacement, in addition to the reducer.
+  hardcharger::GatherRecovery a, b;
+  a.required_slots = b.required_slots = 2;
+  const Budget::Key first{"a", "first"}, second{"a", "second"}, join{"a", "join"}, follow{"a", "follow"};
+  for (auto* request : {&a, &b}) {
+    const auto& id = request == &a ? first : second;
+    ASSERT_EQ(budget.Update(id, "acquire", 32, now, memory, true, request), 200);
+    ASSERT_FALSE(request->reserved);
+    auto scan = budget.Pin(id, now);
+    auto spare = budget.Pin(id, now);
+    EXPECT_TRUE(scan && spare);
+    EXPECT_FALSE(budget.Pin(id, now));
+  }
+  // Six units are committed. An actual 14-part join must still wait and
+  // nothing behind it may take a shortcut through a reduced grant.
+  hardcharger::AdmissionBlock blocked;
+  EXPECT_EQ(budget.Update(join, "acquire", 14, now, memory, false, nullptr, &blocked), 202);
+  EXPECT_EQ(blocked.resource, "memory");
+  EXPECT_EQ(budget.Update(follow, "acquire", 32, now, memory, true, &b, &blocked), 202);
+  EXPECT_EQ(blocked.resource, "fifo");
+  auto active = budget.Pin(first, now);
+  ASSERT_TRUE(active);
+  EXPECT_EQ(budget.Update(first, "cancel", 0, now), 200);
+  EXPECT_FALSE(budget.Pin(first, now));
+  EXPECT_EQ(budget.Update(join, "acquire", 14, now, memory), 202);
+  active.reset();
+  EXPECT_EQ(budget.Update(join, "acquire", 14, now, memory), 200);
+  EXPECT_EQ(budget.Update(follow, "acquire", 32, now, memory, true, &b), 202);
+  EXPECT_EQ(budget.Update(join, "release", 0, now), 200);
+  EXPECT_EQ(budget.Update(follow, "acquire", 32, now, memory, true, &b), 200);
+}
+
 TEST(ClusterPartBudget, KeepsRequiredRecoveryAndBoundsOversizedRequests) {
   using Budget = hardcharger::ClusterPartBudget;
   Budget budget(64);

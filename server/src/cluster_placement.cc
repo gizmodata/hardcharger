@@ -2139,6 +2139,7 @@ DistributedPlan PlanByPlacement(const PlannerContext& context, std::string_view 
           std::none_of(stage.inputs.begin(), stage.inputs.end(), [&](int id) { return moves(stages.stages.at(id)); }) &&
           dd::StringUtil::Lower(stage.task_sql[0]).find("hardcharger_cluster_node()") != std::string::npos) {
         out.replacement_slots[context.node] += sessions * peers;
+        out.replacement_slots_per_peer += sessions;
       } else if (sessions) {
         out.replaceable_gathers_only = false;
       }

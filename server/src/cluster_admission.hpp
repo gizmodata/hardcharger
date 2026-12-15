@@ -28,11 +28,11 @@ inline constexpr const char* kStageSpecPath = "/hardcharger/cluster/v1/admission
 inline constexpr const char* kDirectClusterSession = "hardcharger_direct_cluster_session";
 inline constexpr const char* kAdmissionClaim = "hardcharger_admission";
 
-// Only the coordinator may trade its local recovery slots for a whole-statement
-// retry. Once a peer has failed to answer, those slots are already needed.
+// Only the coordinator may request a reduced grant. Once a peer has failed
+// to answer, its replacement is already needed and we keep the full grant.
 struct GatherRecovery {
-  int required_slots = 0;  // zero keeps the full reservation
-  bool reserved = true;
+  int required_slots = 0;  // includes mandatory spares, zero keeps the full reservation
+  bool reserved = true;    // all requested slots were granted
   std::vector<std::string> unavailable;
 };
 

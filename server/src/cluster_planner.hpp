@@ -133,6 +133,7 @@ struct DistributedPlan {
   // own parts. A plan that fits the part limit only without them runs with local_replacements
   // false: a lost node then costs the statement its retry instead of the plan its distribution.
   std::map<std::string, int> replacement_slots;
+  int replacement_slots_per_peer = 0;  // one slot per concurrent gather reader
   bool local_replacements = true;
   bool merges_partial_aggregate = false;  // the coordinator consumes all shares before returning rows
   bool replaceable_gathers_only = false;  // missing nodes' shares can run in the coordinator's reserved slots

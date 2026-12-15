@@ -8,6 +8,7 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <thread>
 #include <deque>
 #include <charconv>
@@ -1960,6 +1961,7 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   // Placed gathers reserve their replacement slots on the coordinator. A node that
   // joined later, or a peer that happened to answer first, owns none of them.
   bool reserved_replacement = true;
+  std::shared_ptr<std::atomic_bool> one_replacement;
   std::vector<std::string> unavailable;
   if (admission.is_object()) {
     const std::string owner(admission.as_object().at("node").as_string());
@@ -1970,6 +1972,10 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
     if (const auto* held = admission.as_object().if_contains("replacements");
         held && held->is_bool() && !held->as_bool()) {
       reserved_replacement = false;
+    }
+    if (const auto* limited = admission.as_object().if_contains("one_replacement_per_gather");
+        limited && limited->is_bool() && limited->as_bool()) {
+      one_replacement = std::make_shared<std::atomic_bool>(true);
     }
   }
   // Every node's rows as a stream, started at once, read as they arrive.
@@ -1988,8 +1994,13 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   // them, so a lost node costs the statement a retry (RunPlaced), not the stage one.
   const bool retryable = keyed_by_name && !reads_exchange && reserved_replacement;
   // The lost node's share on a live node (this one first: it is surely up), or why not.
-  auto rerun = [&runtime, token, bound, allowed = std::move(allowed), session_id = caller.id(), user = caller.principal().name](const NodeStream& lost) {
+  auto rerun = [&runtime, token, bound, allowed = std::move(allowed), one_replacement, session_id = caller.id(),
+                user = caller.principal().name](const NodeStream& lost) {
     NodeStream out;
+    // The initial opens and all stream pumps for this gather share one spare.
+    // On another loss preserve the original failure. Only RunPlaced can replay
+    // the complete statement, and only before returning output to the caller.
+    if (one_replacement && !one_replacement->exchange(false)) return out;
     InternalStatement pinned = bound;
     pinned.sql = bound.PinnedSql(lost.node_name);
     pinned.node_calls.clear();

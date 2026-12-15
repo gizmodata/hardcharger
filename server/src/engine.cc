@@ -3533,10 +3533,17 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   }
   auto id = RandomUuid();
   GatherRecovery recovery;
-  // A final aggregate consumes the gather before returning any rows. A streaming
-  // result may already have reached the client when a peer fails, so keep its slots.
-  if (replace_missing && can_retry && plan.merges_partial_aggregate && !plan.replacement_slots.empty()) {
-    recovery.required_slots = PlacedSlots(plan, self, false).at(self);
+  // On pressure, a final aggregate can replay before producing its first row.
+  // A streaming gather can already have returned other peers' rows. Keep
+  // enough local sessions to replace one lost share per concurrent reader.
+  // The final attempt, writes and exchange plans never take this reduction.
+  if (replace_missing && can_retry && !plan.replacement_slots.empty()) {
+    const int base = PlacedSlots(plan, self, false).at(self);
+    if (plan.merges_partial_aggregate) {
+      recovery.required_slots = base;
+    } else if (plan.replacement_slots_per_peer > 0) {
+      recovery.required_slots = base + plan.replacement_slots_per_peer;
+    }
   }
   std::shared_ptr<void> grants;
   AdmissionWait wait;
@@ -3573,13 +3580,17 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   json::object claim{{"node", runtime_.cluster->options().node_name}, {"id", std::move(id)}};
   if (!recovery.unavailable.empty()) claim["unavailable"] = json::value_from(recovery.unavailable);
   if (!recovery.reserved) {
-    Log(LogLevel::kInfo, "admitted without local replacement slots",
+    Log(LogLevel::kInfo, plan.merges_partial_aggregate ? "admitted without local replacement slots"
+                                                      : "admitted with one replacement per gather",
         {{"session_id", id_},
          {"requested", std::to_string(local)},
          {"granted", std::to_string(recovery.required_slots)}});
   }
-  // No slots were held here for lost shares: a gather must not run them on this node.
-  if (!plan.local_replacements || !recovery.reserved) claim["replacements"] = false;
+  if (!plan.local_replacements || (!recovery.reserved && plan.merges_partial_aggregate)) {
+    claim["replacements"] = false;
+  } else if (!recovery.reserved) {
+    claim["one_replacement_per_gather"] = true;
+  }
   owner->Reserve(std::move(claim), std::move(grants));
 }
 
