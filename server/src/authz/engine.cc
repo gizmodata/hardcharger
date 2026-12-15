@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "authz/audit_fields.hpp"
+#include "authz/name_registration.hpp"
 #include "authz/password.hpp"
 #include "authz/policies.hpp"
 #include "authz/ranger/evaluator.hpp"
@@ -1311,15 +1312,11 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
   // The writes, a chunk of names per store transaction: each re-reads only its own names
   // (no snapshot load under the store's lock), and what it commits stays committed (the next
   // start or ATTACH goes on from there). All of it within a time budget.
-  //
-  // Bound the work a chunk must repeat if another replica commits while
-  // it runs. A loaded or slow host gets smaller chunks.
-  constexpr std::size_t kMaxNamesPerTransaction = 2000;
-  constexpr std::size_t kMinNamesPerTransaction = 250;
-  constexpr auto kChunkHold = std::chrono::milliseconds(250);
-  // Give other writers time to finish between chunks.
-  constexpr auto kChunkGap = std::chrono::milliseconds(50);
-  std::size_t names_per_transaction = kMaxNamesPerTransaction;
+  const auto& server_state = current->server_state();
+  const bool has_peer = server_state && std::ranges::any_of(server_state->servers, [&](const auto& server) {
+                          return server.first != local && current->HolderRunning(server.first);
+                        });
+  NameRegistrationSchedule schedule(has_peer);
   const auto chunks_began = std::chrono::steady_clock::now();
   const auto deadline = chunks_began + std::chrono::seconds(60);
   std::map<std::size_t, std::size_t> chunk_sizes;
@@ -1334,68 +1331,66 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
       left = true;
       break;
     }
+    const auto names_per_transaction = schedule.chunk_size();
     const std::size_t todo_end = std::min(todo.size(), next_todo + names_per_transaction);
     const std::size_t release_end =
         std::min(released.size(), next_release + (names_per_transaction - (todo_end - next_todo)));
     const auto chunk_began = std::chrono::steady_clock::now();
+    auto attempt_began = chunk_began;
     std::vector<std::pair<ObjectPath, ObjectType>> chunk_conflicts;
     std::size_t chunk_adopted = 0;
-    failed = store_->Write([&](StoreTransaction& txn) -> arrow::Status {
-                     chunk_conflicts.clear();
-                     chunk_adopted = 0;
-                     std::vector<std::string> keys;
-                     for (std::size_t i = next_todo; i < todo_end; ++i) keys.push_back(OwnerKey(todo[i]->type, todo[i]->object));
-                     if (!keys.empty()) ++keyed_reads;
-                     ARROW_ASSIGN_OR_RAISE(auto state, txn.ReadNameState(keys));
-                     // By holder: the names to own and to hold.
-                     std::map<std::string, std::pair<std::vector<std::pair<ObjectPath, ObjectType>>,
-                                                     std::vector<std::pair<ObjectPath, ObjectType>>>>
-                         by_here;
-                     for (std::size_t i = next_todo; i < todo_end; ++i) {
-                       const HeldObject& o = *todo[i];
-                       const auto it = state.find(keys[i - next_todo]);
-                       const bool owned = it != state.end() && it->second.owned;
-                       const Step step = decide(owned, owned ? it->second.owner_kind : OwnerKind::kSystem,
-                                                it != state.end() ? &it->second.holders : nullptr, here_of(o));
-                       if (step == Step::kConflict) {
-                         chunk_conflicts.emplace_back(o.object, o.type);
-                         continue;
-                       }
-                       if (step == Step::kNone) continue;
-                       auto& lists = by_here[here_of(o)];
-                       if (step == Step::kAdopt) {
-                         lists.first.emplace_back(o.object, o.type);
-                         ++chunk_adopted;
-                       }
-                       lists.second.emplace_back(o.object, o.type);
-                     }
-                     for (const auto& [here, lists] : by_here) {
-                       ++insert_batches;
-                       ARROW_RETURN_NOT_OK(txn.AdoptNames(lists.first, lists.second, here));
-                     }
-                     std::map<std::string, std::vector<std::pair<ObjectPath, ObjectType>>> release_by_here;
-                     for (std::size_t i = next_release; i < release_end; ++i) {
-                       release_by_here[released[i].second].push_back(released[i].first);
-                     }
-                     for (const auto& [here, list] : release_by_here) ARROW_RETURN_NOT_OK(txn.ReleaseHolders(list, here));
-                     return arrow::Status::OK();
-                   })
-                 .status();
-    if (!failed.ok()) break;
-    {
-      const auto held = std::chrono::steady_clock::now() - chunk_began;
-      const std::size_t was = names_per_transaction;
-      if (held > kChunkHold) {
-        names_per_transaction = std::max(kMinNamesPerTransaction, names_per_transaction / 2);
-      } else if (held < kChunkHold / 2) {
-        names_per_transaction = std::min(kMaxNamesPerTransaction, names_per_transaction * 2);
+    const auto committed = store_->Write([&](StoreTransaction& txn) -> arrow::Status {
+      attempt_began = std::chrono::steady_clock::now();
+      chunk_conflicts.clear();
+      chunk_adopted = 0;
+      std::vector<std::string> keys;
+      for (std::size_t i = next_todo; i < todo_end; ++i) keys.push_back(OwnerKey(todo[i]->type, todo[i]->object));
+      if (!keys.empty()) ++keyed_reads;
+      ARROW_ASSIGN_OR_RAISE(auto state, txn.ReadNameState(keys));
+      // By holder: the names to own and to hold.
+      std::map<std::string, std::pair<std::vector<std::pair<ObjectPath, ObjectType>>,
+                                      std::vector<std::pair<ObjectPath, ObjectType>>>>
+          by_here;
+      for (std::size_t i = next_todo; i < todo_end; ++i) {
+        const HeldObject& o = *todo[i];
+        const auto it = state.find(keys[i - next_todo]);
+        const bool owned = it != state.end() && it->second.owned;
+        const Step step = decide(owned, owned ? it->second.owner_kind : OwnerKind::kSystem,
+                                 it != state.end() ? &it->second.holders : nullptr, here_of(o));
+        if (step == Step::kConflict) {
+          chunk_conflicts.emplace_back(o.object, o.type);
+          continue;
+        }
+        if (step == Step::kNone) continue;
+        auto& lists = by_here[here_of(o)];
+        if (step == Step::kAdopt) {
+          lists.first.emplace_back(o.object, o.type);
+          ++chunk_adopted;
+        }
+        lists.second.emplace_back(o.object, o.type);
       }
-      if (names_per_transaction != was) {
-        Log(LogLevel::kDebug, "names taken up per store transaction",
-            {{"names", std::to_string(names_per_transaction)},
-             {"last_chunk_ms",
-              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(held).count())}});
+      for (const auto& [here, lists] : by_here) {
+        ++insert_batches;
+        ARROW_RETURN_NOT_OK(txn.AdoptNames(lists.first, lists.second, here));
       }
+      std::map<std::string, std::vector<std::pair<ObjectPath, ObjectType>>> release_by_here;
+      for (std::size_t i = next_release; i < release_end; ++i) {
+        release_by_here[released[i].second].push_back(released[i].first);
+      }
+      for (const auto& [here, list] : release_by_here) ARROW_RETURN_NOT_OK(txn.ReleaseHolders(list, here));
+      return arrow::Status::OK();
+    });
+    if (!committed.ok()) {
+      failed = committed.status();
+      break;
+    }
+    const auto completed = std::chrono::steady_clock::now();
+    const auto held = completed - attempt_began;
+    const auto gap = schedule.AfterChunk(*committed, held, completed - chunk_began);
+    if (schedule.chunk_size() != names_per_transaction) {
+      Log(LogLevel::kDebug, "names taken up per store transaction",
+          {{"names", std::to_string(schedule.chunk_size())},
+           {"last_chunk_ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(held).count())}});
     }
     ++chunk_sizes[(todo_end - next_todo) + (release_end - next_release)];
     adopted += chunk_adopted;
@@ -1409,7 +1404,7 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
     // A writer that lost to this chunk must retry from a fresh snapshot.
     // Leave a gap so the next chunk is less likely to invalidate it again.
     if (next_todo < todo.size() || next_release < released.size()) {
-      std::this_thread::sleep_for(kChunkGap);
+      std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + gap));
     }
   }
   const auto refresh_began = std::chrono::steady_clock::now();
@@ -1417,7 +1412,7 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
   Publish(std::move(fresh));
   if (adopted > 0) {
     LogFields fields{{"count", std::to_string(adopted)}};
-    if (objects.size() >= kMaxNamesPerTransaction) {
+    if (objects.size() >= NameRegistrationSchedule::kMaxNames) {
       std::string sizes;
       for (const auto& [size, count] : chunk_sizes) {
         if (!sizes.empty()) sizes += ",";

@@ -16,3 +16,8 @@ def test_store_unit_tests_pass():
 def test_snapshot_notifications_respect_publication_order():
     results = run_unit_tests(gtest_filter="SnapshotNotificationTest.*")
     assert len(results) == 2 and all(results.values()), results
+
+
+def test_name_registration_pacing():
+    results = run_unit_tests(gtest_filter="StoreNameRegistration.*")
+    assert len(results) == 3 and all(results.values()), results
