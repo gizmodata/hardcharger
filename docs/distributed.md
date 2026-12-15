@@ -424,6 +424,22 @@ Iceberg table runs on the coordinating node).
 
 ## Monitoring
 
+### Waiting for a local statement slot
+
+A request can wait twice before it reaches distributed planning. Chargewire
+first assigns a server thread to the statement. The thread then waits for
+a local execution slot if the statement limit applies. Chargewire reports
+the first wait as `queued`. During the second wait, Chargewire can report
+`running` while `hardcharger_queue_depth{state="queued"}` counts the statement
+as waiting. That gauge only counts requests that have reached local admission.
+
+On a busy server, waiting statements can occupy all the threads that handle
+sign-in and SQL, including SQL from administrators who bypass local admission.
+Use the separate `/metrics` endpoint to check queue depth when it is enabled.
+An existing client can check its statement status and request cancellation
+over HTTP. Increasing DuckDB's `threads` does not change the number of
+Chargewire threads.
+
 ### Waiting for workers
 
 After local admission, the coordinator reserves worker slots and working memory
