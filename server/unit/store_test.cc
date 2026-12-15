@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 
+#include "authz/name_registration.hpp"
 #include "authz/store.hpp"
 #include "authz/store_link.hpp"
 #include "logging.hpp"
@@ -313,6 +314,66 @@ std::set<std::string> HoldersAndOwners(const Snapshot& snapshot, const std::vect
     out.insert(line + "|" + o.object.object_name + "|" + std::to_string(static_cast<int>(o.type)));
   }
   return out;
+}
+
+TEST(StoreNameRegistration, LeavesAnUnsharedStoreAtTheUsualCadence) {
+  using namespace std::chrono_literals;
+  hardcharger::authz::NameRegistrationSchedule solo(false);
+  for (int i = 0; i < 500; ++i) {
+    EXPECT_EQ(solo.AfterChunk(10 + i, 100ms, 100ms), 50ms);
+    EXPECT_EQ(solo.chunk_size(), 2000U);
+  }
+}
+
+TEST(StoreNameRegistration, AnIdlePeerCostsOnlyOneLongerPause) {
+  using namespace std::chrono_literals;
+  hardcharger::authz::NameRegistrationSchedule shared(true);
+  EXPECT_EQ(shared.AfterChunk(10, 250ms, 250ms), 250ms);
+  for (int i = 0; i < 500; ++i) {
+    EXPECT_EQ(shared.AfterChunk(11 + i, 250ms, 250ms), 50ms);
+  }
+  // Version 511 was committed by a competing writer.
+  EXPECT_EQ(shared.AfterChunk(512, 250ms, 250ms), 250ms);
+  // The peer may have missed the first opportunity while it rolled back.
+  EXPECT_EQ(shared.AfterChunk(513, 250ms, 250ms), 250ms);
+  EXPECT_EQ(shared.AfterChunk(514, 250ms, 250ms), 50ms);
+}
+
+TEST(StoreNameRegistration, AllowsAPeerToCatchUpWithoutShrinkingChunksOnRetry) {
+  using namespace std::chrono_literals;
+  hardcharger::authz::NameRegistrationSchedule shared(true);
+  EXPECT_EQ(shared.AfterChunk(10, 100ms, 100ms), 50ms);
+  EXPECT_EQ(shared.AfterChunk(11, 150ms, 150ms), 250ms);
+  EXPECT_EQ(shared.AfterChunk(13, 100ms, 100ms), 50ms);
+  // The transaction lost its first attempt. Both attempts count towards the
+  // turn, but one successful 150 ms pass still meets the chunk target.
+  EXPECT_EQ(shared.AfterChunk(14, 150ms, 300ms), 400ms);
+  EXPECT_EQ(shared.chunk_size(), 2000U);
+  EXPECT_EQ(shared.AfterChunk(18, 900ms, 900ms), 500ms);
+  EXPECT_EQ(shared.chunk_size(), 1000U);
+  EXPECT_EQ(shared.AfterChunk(19, 100ms, 100ms), 50ms);
+  EXPECT_EQ(shared.chunk_size(), 2000U);
+}
+
+TEST(StoreNameRegistration, ShortensOnlyAfterRepeatedConflictsUseATurn) {
+  using namespace std::chrono_literals;
+  hardcharger::authz::NameRegistrationSchedule schedule(true);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 2000U);
+  EXPECT_EQ(schedule.BeginAttempt(300ms), 2000U);  // one long wait
+  schedule.AfterChunk(10, 40ms, 340ms);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 2000U);
+  EXPECT_EQ(schedule.BeginAttempt(50ms), 2000U);
+  EXPECT_EQ(schedule.BeginAttempt(100ms), 2000U);  // brief conflicts
+  EXPECT_EQ(schedule.BeginAttempt(250ms), 1000U);
+  EXPECT_EQ(schedule.BeginAttempt(300ms), 500U);
+  EXPECT_EQ(schedule.BeginAttempt(350ms), 250U);
+  EXPECT_EQ(schedule.BeginAttempt(400ms), 250U);
+  schedule.AfterChunk(17, 30ms, 430ms);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 250U);
+  schedule.AfterChunk(19, 30ms, 30ms);  // a peer still commits between chunks
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 250U);
+  schedule.AfterChunk(20, 30ms, 30ms);
+  EXPECT_EQ(schedule.BeginAttempt(0ms), 500U);
 }
 
 TEST(StoreNames, ListsRecordWhatSingleRowsRecord) {

@@ -649,9 +649,15 @@ TEST(Exchange, ABroadcastGivesEveryReceiverEveryRowOnce) {
   }
   const int64_t n = 200000;
   for (NodeId r : {1u, 2u, 3u}) {
+    // Estimates, even a severe underestimate, must never suppress rows or change DISTINCT.
+    const std::string estimates = r == 1 ? "" : (r == 2 ? ", 200000" : ", 200000, [25, 0]");
     auto res = WithDeadline(
-        [&] { return nodes[r]->Query("SELECT count(*), count(DISTINCT c0), sum(c0), count(*) FILTER (c1 = 'r' || c0) "
-                                     "FROM hardcharger_exchange_scan('all-once', 1)"); },
+        [&] {
+          return nodes[r]->Query(
+              "SELECT count(*), count(DISTINCT c0), sum(c0), count(*) FILTER (c1 = 'r' || c0) "
+              "FROM hardcharger_exchange_scan('all-once', 1" +
+              estimates + ")");
+        },
         60s);
     ASSERT_EQ(res.size(), 1u);
     EXPECT_EQ(res[0][0].GetValue<int64_t>(), n) << "receiver " << r;
@@ -740,6 +746,35 @@ TEST(Exchange, AColumnsTypeIsExactlyItselfAfterTheWire) {
   for (const std::string text : {"", "zz", "0", "00", "ffffffffffffffff"}) {
     EXPECT_ANY_THROW(TypeFromWire(text)) << "'" << text << "'";
   }
+}
+
+TEST(Exchange, LowDistinctBroadcastKeyDoesNotLookUniqueToTheWorker) {
+  LoopbackNetwork net(1);
+  Node node(net, 0);
+  dd::Connection planning(*node.db);
+  for (uint32_t i = 0; i < 3; ++i) {
+    DeclarePlannedExchange(*planning.context, ExchangeKey{"estimates", i},
+                           {dd::LogicalType::BIGINT, dd::LogicalType::BIGINT}, {"c0", "c1"});
+  }
+  auto explain = [&](const std::string& counts) {
+    const auto rows = Collect(
+        planning,
+        "EXPLAIN (FORMAT JSON) SELECT count(*) FROM "
+        "hardcharger_exchange_scan('estimates', 0, 375000000) AS l(order_id, supplier_id) "
+        "JOIN hardcharger_exchange_scan('estimates', 1, 68579067" +
+            counts +
+            ") AS o(id, customer_nation) "
+            "ON l.order_id = o.id JOIN hardcharger_exchange_scan('estimates', 2, 10000000) AS s(sid, supplier_nation) "
+            "ON o.customer_nation = s.supplier_nation AND l.supplier_id = s.sid");
+    return rows.at(0).back().ToString();
+  };
+  const auto normal = explain("");
+  EXPECT_EQ(explain(", [0, NULL]"), normal);
+  EXPECT_EQ(explain(", [25]"), normal);
+  const auto informed = explain(", [0, 25]");
+  EXPECT_NE(informed, normal);
+  // The lower join is printed first in EXPLAIN JSON's nested children.
+  EXPECT_LT(informed.find("supplier_id"), informed.find("customer_nation")) << informed;
 }
 
 TEST(Exchange, APlanningSessionBindsADeclaredExchangeAndNeverReadsIt) {

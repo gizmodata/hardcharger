@@ -13,6 +13,17 @@ test("server configuration YAML round-trips types and omits stored secrets", () 
   expect(parseConfiguration(exported, schema)).toEqual(publicOptions);
 });
 
+test("DuckDB YAML settings use the server's public setting names and round-trip as assignments", () => {
+  const defs = [...schema, { ...option("duckdb", "list"), setting_names: ["threads", "temp_directory", "preserve_insertion_order"] }];
+  const options = parseConfiguration("duckdb:\n  threads: 4\n  preserve_insertion_order: false\n  temp_directory: a=b\n", defs);
+  expect(options.duckdb).toEqual(["threads=4", "preserve_insertion_order=false", "temp_directory=a=b"]);
+  expect(parseConfiguration(exportConfiguration(31337, options, defs), defs).duckdb).toEqual(options.duckdb);
+  for (const invalid of ["{password: private-canary}", "[allow_unsigned_extensions=true]", "{threads: [1, 2]}",
+                         "[threads]", "[\"threads=4\\npassword=invalid\"]"]) {
+    expect(() => parseConfiguration("duckdb: " + invalid, defs)).toThrow(/^Use one supported DuckDB setting=value per line\.$/);
+  }
+});
+
 test("disabled cluster settings survive YAML export and import without the shared key", () => {
   const clusterSchema = [...schema, option("cluster_enabled", "boolean"), option("cluster_port", "integer"),
     option("cluster_peers", "list"), option("cluster_cert", "string"), option("secret_key", "string", false, true)];

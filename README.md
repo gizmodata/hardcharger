@@ -75,7 +75,7 @@ Enterprise in GizmoSQL is in every Hardcharger build.
   performance changes from GizmoData on top: join planning for OR conditions under `DISTINCT`
   and for timestamp-to-date keys, integer range filters, filtered scans, read-ahead, substring
   search and regex extraction
-  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.4/docs/optimizations.md)).
+  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.5/docs/optimizations.md)).
   DuckDB's SQL syntax, extensions and file format are unchanged.
 - ⚡ **Chargewire on the wire.** A query and its first rows come back in one HTTP round trip.
   Large results stream as Arrow IPC, compressed with LZ4 or zstd when asked, and can be resumed. Bulk ingest
@@ -130,14 +130,15 @@ FROM tpch_sf0_01.lineitem GROUP BY l_returnflag ORDER BY l_returnflag;
 Open the web UI at `http://127.0.0.1:31337/ui/` and select **Cluster** to see the nodes.
 For separate machines, the [distributed query guide](https://docs.hardcharger.gizmodata.com/guides/distributed/)
 covers shared storage, mutual TLS, direct and object-storage exchanges, and reading a distributed plan.
-The [Helm chart](https://github.com/gizmodata/hardcharger/blob/v2.15.0/helm/hardcharger/README.md)
+The [Helm chart](https://github.com/gizmodata/hardcharger/blob/v2.15.1/helm/hardcharger/README.md)
 deploys the cluster on Kubernetes.
 
 ## 🖥️ Desktop app (v2.1.0+)
 
-Run Hardcharger from a native app for macOS 15+ on Apple silicon or Windows: start and
-stop the server, open its SQL workspace, manage settings, and follow the logs. Closing
-the window leaves the server running in the macOS menu bar or Windows system tray;
+Run Hardcharger from a native app for macOS 15+ on Apple silicon, Windows or Linux
+(Preview in v2.15.1). Start and stop the server, open its SQL workspace, manage settings,
+and follow the logs. Closing the dashboard leaves the server running. On Linux the
+dashboard minimizes so you can return to it without a system tray.
 **Quit Hardcharger** stops it.
 
 <p align="center">
@@ -163,8 +164,8 @@ See [connecting to and joining a cluster](docs/desktop-app.md#connect-to-an-exis
 
 For v2.1.0+, desktop release artifacts use the **`Hardcharger-desktop-…`** prefix:
 the macOS `.dmg` is signed and notarized, and the Windows `.msi` is signed. The existing
-Windows `Hardcharger-windows-…msi` installs the command-line tools. Linux users continue
-to use the command-line packages or Docker; a Linux desktop package is follow-up work.
+Windows `Hardcharger-windows-…msi` installs the command-line tools. Linux desktop users can
+download a `.deb` or `.AppImage` for x86-64 or Arm64.
 See the [desktop guide](docs/desktop-app.md) for installation, network sharing, certificates,
 settings import/export, and the difference between closing and quitting.
 
@@ -432,7 +433,7 @@ a short, successful one.
 ### Install
 
 The **[install page](https://gizmodata.com/hardcharger/install)** picks the right download for
-your computer: the desktop app for macOS and Windows, the server and CLI, Docker, Python, and the
+your computer: the desktop app for macOS, Windows and Linux, the server and CLI, Docker, Python, and the
 iPhone, iPad and Android apps.
 
 For the server and CLI on macOS (Apple silicon) or Linux (x86-64, arm64), the one-line installer
@@ -913,6 +914,54 @@ log_level: info
 print_queries: true
 init_sql_commands_file: /etc/hardcharger/init.sql
 ```
+
+### DuckDB startup settings
+
+Use `duckdb` to set built-in DuckDB options when the instance opens, before init SQL
+or any client session. On a small VM, leave CPU and memory for the operating system
+and the server's networking threads.
+
+```yaml
+memory_limit: 8GB
+duckdb:
+  threads: 4
+  preserve_insertion_order: false
+  temp_directory: /mnt/scratch/duckdb
+```
+
+The equivalent flags are `--memory-limit 8GB --duckdb threads=4 --duckdb preserve_insertion_order=false --duckdb temp_directory=/mnt/scratch/duckdb`.
+You can also set each entry in the environment, for example
+`HARDCHARGER_DUCKDB_THREADS=4`. Precedence applies per setting. A repeated flag
+uses the last value. Aliases such as `worker_threads` resolve to the same setting.
+Use either `memory_limit` or `duckdb.memory_limit` (including its alias `max_memory`).
+Configuring both is an error.
+
+An unknown setting, a value DuckDB rejects, or an attempt to override a server-managed
+setting stops startup. Use `read_only`, `storage_version`, `max_sql_nesting` and
+`capture_query_profile` for the corresponding server controls. The `duckdb` section
+cannot change extension trust, access controls, credentials or parser protections.
+It rejects `http_proxy`, `http_proxy_username` and `http_proxy_password` because
+proxy URLs and credentials could appear in startup logs.
+For settings provided by an extension, load it and configure it in init SQL.
+
+The ready log records effective startup values. An unrestricted administrator can
+also read them after startup with
+`SELECT name, value FROM hardcharger_settings() WHERE name LIKE 'hardcharger.duckdb.%'`.
+Each `hardcharger.duckdb.*` row is a startup snapshot of a setting passed to
+DuckDB through `duckdb`, with its effective value after init SQL. For live values
+after a later `SET`, use `current_setting('threads')` or `duckdb_settings()`.
+
+With `--local-cluster N`, `threads` and `memory_limit` are machine totals. Each
+node gets an equal share rounded down, with at least one thread per node.
+An explicit `temp_directory` is the base for `node-1`, `node-2` and so on.
+Relative paths resolve from the launching server's working directory. An
+empty value disables DuckDB spilling on every node. Other settings apply
+on every node. For a cluster on separate machines, configure each
+server individually. At runtime, `SET GLOBAL threads = 8` changes only the connected
+node. An administrator can use [`ON CLUSTER`](#runtime-settings-across-the-cluster)
+to set eight threads **per node** on the current members. The [Helm chart](helm/hardcharger/README.md) accepts
+`server.duckdb` per pod. In [Desktop](desktop/README.md) enter one `setting=value`
+per line in the `duckdb` server option.
 
 ### Startup banner and logging
 
@@ -2467,8 +2516,9 @@ objects, access-control grants, and other sessions. Refusals use Chargewire `rea
 and SQLSTATE `25006`. Prepared statements are checked at execution, including those
 prepared before the connection became read-only. Hardcharger's monitoring tables remain
 available with their existing permissions. The session may change its own
-`hardcharger.query_timeout`, `hardcharger.idle_in_transaction_session_timeout`,
-`hardcharger.session_tag`, and `hardcharger.query_tag`; global settings, client-selected
+`hardcharger.query_timeout`, `hardcharger.distribution_admission_timeout`,
+`hardcharger.idle_in_transaction_session_timeout`, `hardcharger.session_tag`,
+and `hardcharger.query_tag`. Global settings, client-selected
 profiling changes, `KILL SESSION`, and administrative mutation functions are refused.
 Server-configured instrumentation continues to record reads.
 
@@ -2846,7 +2896,7 @@ it keeps a node in the cluster while running its client queries locally by defau
   for nodes behind NAT or firewalls that can't accept connections from each other (such a
   node opens no exchange port at all). A task's object counts once its marker is written,
   so a consumer never reads half of one; a `SELECT` that loses a node is planned again
-  without it and run again as a whole, under a new prefix (see "A lost node costs a retry" below).
+  without it and run again as a whole, under a new prefix (see "Retry after a lost node" below).
   Direct mode stays the default: object storage adds latency (tens
   of milliseconds per statement on S3, more on a slow link) and request costs.
   `cluster_exchange_mode: auto` exchanges directly when the coordinating node can reach
@@ -2901,8 +2951,12 @@ it keeps a node in the cluster while running its client queries locally by defau
   `draining`, `gone`, or `unreachable` for a peer that doesn't answer), `alive` (heard from
   within five heartbeats), `source` (`self`, `store`, `peer`), versions, `hostname`,
   `started_at`, `heartbeat_at`, `heartbeat_age_seconds`, `threads`, `memory_limit_bytes`,
-  `running_fragments` and `fragment_slots` (the node's share of distributed statements), and
-  `error` (why a peer doesn't answer).
+  `running_fragments`, `fragment_slots` and `error` (why a peer doesn't answer).
+  `running_fragments` counts worker sessions holding a slot, including results still
+  being read. It excludes unused reservations and the coordinator's own reducer.
+  `fragment_slots` is worker session capacity. A worker can use multiple threads
+  from the node's shared DuckDB pool. See [worker admission](docs/distributed.md#waiting-for-workers)
+  for why a statement can wait even with slots apparently free.
 - **Cluster-wide views.** `hardcharger_cluster_query('<sql>')` runs the SQL on every live node
   (this one included, over its own cluster port) as the administrator and returns each node's
   rows with `node_name` and `node_url` in front; a node that doesn't answer is one row with
@@ -3069,12 +3123,21 @@ it keeps a node in the cluster while running its client queries locally by defau
   `DELETE ... USING`, `UPDATE ... FROM`, a `DELETE` or `UPDATE` without a `WHERE`, a write
   inside an open transaction, and a write to a table that is not a DuckLake table.
 
-  **Memory and waiting.** Rows a statement keeps on a node between its parts are let go
+  **Waiting for workers.** Once admitted locally, a distributed statement reserves
+  capacity on the nodes it needs. SQL Monitor can show it as **Queued** while
+  it still holds its local slot. The [worker wait](docs/distributed.md#waiting-for-workers)
+  has its own limit, `hardcharger.distribution_admission_timeout` (default 300 seconds
+  across nodes and retries, zero for unlimited). `hardcharger.max_queue_wait` applies
+  to the local statement queue.
+
+  **Memory.** Rows a statement keeps on a node between its parts are let go
   when the statement ends; `hardcharger_cluster_stages()` lists what a node holds. They are kept in the
   engine's buffer pool: they count against the node's memory limit, and DuckDB evicts them
-  to its `temp_directory` when it needs the room, like its own data. A cluster node sets a
-  sixteenth of its memory limit (at most 4 GiB) aside for the batches on their way between
-  nodes, and DuckDB's own `memory_limit` is the rest. The planner weighs what a plan
+  to its `temp_directory` when it needs the room, like its own data. At startup each
+  cluster node reserves 1/16 of its memory limit for batches in transit, raised to
+  64 MiB for small budgets and capped at both 1/8 of the limit and 4 GiB. DuckDB
+  gets the rest. A live `SET GLOBAL memory_limit` sets DuckDB's own limit directly
+  and leaves the stream reserve unchanged. The planner weighs what a plan
   holds in memory against that: a join's hash table and an aggregate's groups are built by
   the node that has their rows, and what would be over that node's memory DuckDB writes to
   its `temp_directory` and reads back, which the plan's cost counts as time, so a plan that
@@ -3135,22 +3198,28 @@ it keeps a node in the cluster while running its client queries locally by defau
   running keeps the same SQL racing, so a repeat never costs more than the one-node run. `0` starts both sides together and `-1` disables racing. SQL Monitor records the
   winner when both sides ran, and its statement document's `cluster_side` says how the
   cluster's side stood then: `won`, `running` (a measured loss, so the SQL races again) or `finished`.
-  The plan's own estimates skip races neither side can lose: a statement whose scans read fewer rows than
-  `hardcharger.race_min_rows` (default 1,000,000) runs on the asking node alone, and one
-  that reads more than `hardcharger.race_max_rows` rows of its tables (default 2,000,000,000;
-  `0`: no bound; every row a scan reads counts, whatever its filters keep) is planned across
-  the nodes at once, planned on its distinct-count sketches (taken first if missing), unless
-  the plan estimates one node at under half the cluster plan's cost (then it runs on the
-  asking node, and `reason` gives both estimates). `EXPLAIN DISTRIBUTED`'s `race` row gives the
+  The planner checks the upper bound first. If scans would read more than
+  `hardcharger.race_max_rows` rows before filtering (default 1,000,000,000, `0` for
+  no bound), it skips the race and plans across the nodes using distinct-count
+  sketches (taken first if missing). If the estimated cost on one node is less
+  than half the cluster cost, it runs locally and `reason` gives both estimates.
+  When the upper bound doesn't apply, scans estimated to keep fewer than
+  `hardcharger.race_min_rows` rows after filtering (default 1,000,000) run locally
+  without racing. `EXPLAIN DISTRIBUTED`'s `race` row gives the
   estimate and the choice, and its plan and `would_distribute` follow that choice. The
   race's cluster side takes the plan with a stage on the
   nodes whenever there is one (the race measures whether it pays). Writes never race.
-- **A lost node costs a retry, not the statement.** When a node
-  dies, freezes past `cluster_node_timeout_seconds` or is cut off while a distributed
-  `SELECT` runs, and no row has reached the client yet, the statement is planned again
-  without it, every lake read at the snapshot the first run read, and run again: at most
-  `hardcharger.stage_retries` times (default 2, `0`: never). Then it fails naming every
-  node it lost. Stages a node holds for a push exchange are let go when the statement
+- **Retry after a lost node.** If a node dies, freezes past
+  `cluster_node_timeout_seconds` or is cut off before a distributed `SELECT` returns
+  its first row, the coordinator can replace a lost share or replan without that
+  node. `hardcharger.stage_retries` limits whole-statement retries (default 2,
+  `0` disables them). Each retry keeps the original lake snapshots, including
+  reads through views. For example, a two-node aggregate can run without spare
+  [recovery slots](docs/distributed.md#waiting-for-workers). If its peer dies,
+  `auto` cannot preserve a pinned snapshot by rerunning the original SQL locally.
+  The statement fails in that case. A new submission can see later commits.
+
+  Stages a node holds for a push exchange are let go when the statement
   ends, is cancelled, or within twice `cluster_node_timeout_seconds` after its
   coordinator is gone (`hardcharger_cluster_exchange_endpoint()` counts `stages` and
   `stages_released_by_lease`). Every session a node opened on another (its fragments,
@@ -3251,9 +3320,11 @@ it keeps a node in the cluster while running its client queries locally by defau
   mints a throwaway cluster CA and node certificates at each start (keys 0600, the CA's key
   deleted once the certificates are made), and every worker listens on 127.0.0.1 only, on
   ports it picks. Each node gets a fair share of the threads and memory. The workers stop
-  when the server stops, crashes included. Everything lives in `--local-cluster-directory`
-  (default: `<database>-local-cluster` beside a database file): a folder and a log per
-  node, the certificates and the sample lakes. As an unrestricted administrator,
+  when the server stops, crashes included. The cluster keeps a folder and log per
+  node, the certificates and the sample lakes in `--local-cluster-directory`.
+  For a persistent database the default is `<database>-local-cluster` beside the
+  database file. An explicit `duckdb.temp_directory` changes only where the nodes
+  spill, with a separate subdirectory for each node. As an unrestricted administrator,
   `SELECT * FROM hardcharger_local_cluster()` lists the processes,
   `SELECT * FROM hardcharger_local_cluster_stop('node-3')` stops a worker (add `'kill'` to
   kill it as a crash would), `SELECT * FROM hardcharger_local_cluster_start('node-3')` starts
@@ -3279,7 +3350,7 @@ it keeps a node in the cluster while running its client queries locally by defau
   The lab's node certificates last 825 days: `hardcharger cluster init --overwrite` writes a
   new set (and a new password and secret key) when they run out.
 - **A cluster on Kubernetes, in one command.** The Helm chart in `helm/hardcharger` runs a
-  cluster as a StatefulSet: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.0 --set cluster.nodes=3` gives
+  cluster as a StatefulSet: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.1 --set cluster.nodes=3` gives
   three nodes named after their pods, a cluster CA and a certificate per node minted by the
   chart (kept across upgrades; the CA's key in a Secret no pod mounts), the peer list from the
   pods' stable names, a generated administrator password and secret key, and a Service for

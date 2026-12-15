@@ -1,3 +1,12 @@
+{{/* Values files may supply float64. Integer options reject exponential notation. */}}
+{{- define "hardcharger.envValue" -}}
+{{- if and (kindIs "float64" .) (eq . (floor .)) -}}
+{{- printf "%.0f" . | quote -}}
+{{- else -}}
+{{- . | quote -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "hardcharger.name" -}}
 {{- .Chart.Name -}}
 {{- end -}}
@@ -48,4 +57,26 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- $peers = append $peers (printf "https://%s:%d" (include "hardcharger.podDns" (dict "root" $root "index" $i)) (int $root.Values.cluster.port)) -}}
 {{- end -}}
 {{- join "," $peers -}}
+{{- end -}}
+
+{{/* Only rendered into the quickstart Secret. The server mounts just this entry. */}}
+{{- define "hardcharger.quickstartSql" -}}
+LOAD postgres;
+LOAD ducklake;
+INSTALL httpfs;
+LOAD httpfs;
+CREATE OR REPLACE SECRET lake_objects (
+  TYPE s3, ENDPOINT '{{ .s3 }}', REGION 'us-east-1', USE_SSL false, URL_STYLE 'path',
+  KEY_ID '{{ .user }}', SECRET '{{ .password }}', SCOPE 's3://lake/'
+);
+CREATE OR REPLACE SECRET lake_catalog (
+  TYPE postgres, HOST '{{ .pg }}', PORT 5432, DATABASE 'lake', USER 'lake', PASSWORD '{{ .catalog }}'
+);
+CREATE OR REPLACE SECRET shared_lake (
+  TYPE ducklake, METADATA_PATH '', DATA_PATH 's3://lake/', METADATA_SCHEMA 'public',
+  METADATA_PARAMETERS MAP {'TYPE': 'postgres', 'SECRET': 'lake_catalog'}
+);
+ATTACH 'ducklake:shared_lake' AS lake;
+USE lake;
+{{ .extra }}
 {{- end -}}

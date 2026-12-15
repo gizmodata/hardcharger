@@ -173,6 +173,21 @@ def test_cluster_setting_urls_redact_credentials(launcher, tmp_path):
     assert password not in json.dumps(rows) and token not in json.dumps(rows)
 
 
+def test_distribution_timeout_resets_to_startup_default(launcher):
+    server = launcher.start(args=["--cluster-distribution-admission-timeout", "37"])
+    admin = server.admin()
+    sql = "SELECT value FROM hardcharger_settings() WHERE name='hardcharger.distribution_admission_timeout'"
+    assert admin.scalar(sql=sql) == "37"
+    admin.execute(sql="SET GLOBAL hardcharger.distribution_admission_timeout=0")
+    assert admin.scalar(sql=sql) == "0"
+    admin.execute(sql="RESET GLOBAL hardcharger.distribution_admission_timeout")
+    assert admin.scalar(sql=sql) == "37"
+    for invalid in ("-1", "2147483648"):
+        refused = launcher.start(args=[f"--cluster-distribution-admission-timeout={invalid}"], expect_up=False)
+        assert refused.process.wait(timeout=20) != 0
+        assert "cluster_distribution_admission_timeout must be between" in refused.log()
+
+
 def test_exchange_bloom_limit_uses_server_global_and_session_defaults(launcher):
     server = launcher.start(args=["--cluster-exchange-bloom-max-bytes", "16777216"])
     admin = server.admin()

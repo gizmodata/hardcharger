@@ -15,6 +15,7 @@
 #include <duckdb/common/local_file_system.hpp>
 #include <duckdb/common/virtual_file_system.hpp>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <regex>
@@ -1613,7 +1614,8 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
   ARROW_RETURN_NOT_OK(Lock(turn));
   auto& conn = *link_;
   arrow::Status last;
-  // Replicas writing at once conflict on the version row; the loser retries.
+  // Replicas may prepare writes concurrently. Only one can commit from a
+  // given version. The loser re-reads the store and reruns the whole body.
   // Under steady contention a few attempts are not enough, so keep trying for
   // a while, with jitter so two replicas do not retry in lockstep.
   thread_local std::minstd_rand jitter(std::random_device{}());
@@ -1621,14 +1623,14 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
   for (int attempt = 0; attempt < kAttempts; ++attempt) {
     const auto began = std::chrono::steady_clock::now();
     ARROW_RETURN_NOT_OK(Redacted(Exec(conn, "BEGIN TRANSACTION")));
+    int64_t base = 0;
+    bool version_mismatch = false;
     auto body = [&]() -> arrow::Status {
-      // Bump the version first: the row lock serializes writers on every replica.
-      ARROW_RETURN_NOT_OK(Run(conn, "UPDATE " + T("meta") +
-                                        " SET value = CAST(CAST(value AS BIGINT) + 1 AS VARCHAR) "
-                                        "WHERE key = 'data_version'")
-                              .status());
-      ARROW_ASSIGN_OR_RAISE(auto bumped, VersionLocked());
-      if (version) *version = bumped;
+      // Pin the snapshot before checking permissions or writing canonical
+      // rows. Reload() can see this attempt's proposed version and changes.
+      ARROW_ASSIGN_OR_RAISE(base, VersionLocked());
+      if (base == std::numeric_limits<int64_t>::max()) return StoreError("cannot write", "data version exhausted");
+      const auto bumped = base + 1;
       StoreTransaction txn(*this, conn, bumped);
       ARROW_RETURN_NOT_OK(fn(txn));
       if (shared_by_servers()) {
@@ -1643,6 +1645,25 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
                   .status());
         }
       }
+      // Take the shared row last, after the mutation and its journal entry.
+      // A concurrent commit invalidates the entire attempt, including any
+      // decisions made from its old snapshot, even for disjoint writes.
+      const auto meta = shared_by_servers() ? "hardcharger_rbac.meta" : T("meta");
+      std::string update = "UPDATE " + meta +
+                           " SET value = $1 WHERE key = 'data_version' "
+                           "AND CAST(value AS BIGINT) = $2 RETURNING value";
+      if (shared_by_servers()) {
+        // An attached UPDATE can count matched rows even when a PostgreSQL
+        // trigger suppressed the change. Ask PostgreSQL what it wrote.
+        update = "SELECT * FROM postgres_query('rbac_store', " + Quote(update) +
+                 ", params := row($1::VARCHAR, $2::BIGINT), use_transaction := true)";
+      }
+      const auto next = std::to_string(bumped);
+      ARROW_ASSIGN_OR_RAISE(auto updated, Run(conn, update, {Text(next), BigInt(base)}));
+      if (RowCount(*updated) != 1 || GetString(*updated, 0, 0) != next) {
+        version_mismatch = true;
+        return StoreError("cannot write", "the store did not advance the data version");
+      }
       auto commit = Exec(conn, "COMMIT");
       if (!commit.ok() && commit.message().find("timed out after") != std::string::npos) {
         return arrow::Status::IOError(commit.message(),
@@ -1652,6 +1673,7 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
     };
     last = Redacted(body());
     if (last.ok()) {
+      if (version) *version = base + 1;
       CheckpointFile();
       return last;
     }
@@ -1659,7 +1681,17 @@ arrow::Status RbacStore::Transact(const std::function<arrow::Status(StoreTransac
     // once the statement returns. Neither that nor an unreachable store is retried.
     if (last.message().find("timed out after") != std::string::npos) return last;
     (void)Query(conn, "ROLLBACK");
-    if (IsStoreUnavailable(last) || !IsRetryableConflict(last.message())) return last;
+    if (IsStoreUnavailable(last)) return last;
+    if (!IsRetryableConflict(last.message())) {
+      // PostgreSQL checks uniqueness against concurrent commits, even those
+      // outside our snapshot. A competing insert of a name or journal version
+      // can therefore fail before we reach the version update. Retry only
+      // when another writer actually advanced the version.
+      const bool duplicate = last.message().find("duplicate key value violates unique constraint") != std::string::npos;
+      if (!shared_by_servers() || !base || (!version_mismatch && !duplicate)) return last;
+      ARROW_ASSIGN_OR_RAISE(auto current, Redacted(VersionLocked()));
+      if (current <= base) return last;
+    }
     // An attempt that waited on another writer's row lock fails only once that writer has
     // committed: the row is free, so retry at once (a writer taking turns quickly, such as a
     // first start's chunks, would otherwise take it again during the backoff). Conflicts found
@@ -2293,9 +2325,8 @@ constexpr std::size_t kRowsPerStatement = 64;
 
 }  // namespace
 
-// Rows inserted in one statement, a list of values per column: PostgreSQL gets them in one
-// write (a chunk of a first start's names was 64 statements, and its time holding the
-// store's version row was theirs).
+// Rows inserted in one statement, a list of values per column. PostgreSQL
+// receives one write per chunk instead of dozens of separate statements.
 static arrow::Status InsertColumns(StoreLink& conn, const std::string& table, const std::vector<std::string>& names,
                             std::vector<dd::vector<dd::Value>> columns) {
   // unnest() zips the lists row by row only while they are equally long (a shorter one would
@@ -2326,7 +2357,7 @@ arrow::Status StoreTransaction::AdoptNames(const std::vector<std::pair<ObjectPat
                                            const std::string& server) {
   if (owned.empty() && held.empty()) return arrow::Status::OK();
   if (store_.shared_by_servers()) {
-    // One remote command under the existing version-row lock. For the usual
+    // One remote command inside the current transaction. For the usual
     // first start the holder rows are exactly the newly inserted owner rows.
     const auto same = [](const auto& a, const auto& b) {
       return a.second == b.second && a.first.catalog == b.first.catalog && a.first.schema_path == b.first.schema_path &&
@@ -2432,7 +2463,11 @@ arrow::Result<std::map<std::string, StoreTransaction::NameState>> StoreTransacti
     for (const auto& key : keys) list.push_back(Text(key));
     param = dd::Value::LIST(dd::LogicalType::VARCHAR, std::move(list));
   }
-  const std::string matches = " WHERE object_key IN (SELECT object_key FROM wanted)";
+  // An IN subquery can become a hash semi-join with a full scan of each
+  // growing table per startup chunk, especially before PostgreSQL analyzes
+  // the new rows. An array lets it probe both object_key indexes directly.
+  const std::string matches = postgres ? " WHERE object_key = ANY(ARRAY(SELECT object_key FROM wanted))"
+                                       : " WHERE object_key IN (SELECT object_key FROM wanted)";
   const std::string schema = postgres ? "hardcharger_rbac" : kSchema;
   std::string sql = "WITH wanted(object_key) AS (" + wanted + ") SELECT object_key, true AS owned, owner_kind FROM " +
                     schema + ".owners" + matches + " UNION ALL SELECT object_key, false, server FROM " +

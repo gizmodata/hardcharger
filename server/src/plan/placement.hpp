@@ -61,6 +61,14 @@ struct Distribution {
   bool Partitioned() const { return kind == Kind::kArbitrary || kind == Kind::kHash || kind == Kind::kRange; }
 };
 
+// Work assigned to each task, before pruning. A row-number split counts the row groups
+// intersecting each range and describes the cuts. A whole-file split counts distinct files.
+struct ScanShare {
+  std::string source;
+  std::vector<size_t> counts;
+  std::string row_note;
+};
+
 // How a scan is shared out: one predicate per task, over ScanColumn() names; every row
 // satisfies exactly one.
 struct ScanSplit {
@@ -68,6 +76,7 @@ struct ScanSplit {
   std::string key;  // kRange: the table column the ranges are of
   int family = 0;
   std::vector<std::string> predicates;
+  ScanShare share;
 };
 
 struct ScanInfo {
@@ -98,6 +107,7 @@ struct Stage {
   Output output = Output::kResult;
   int key_columns = 0;  // kHash: the last columns (k0, k1, ...) are the hash keys, not passed on
   std::vector<int> inputs;
+  std::vector<ScanShare> shares;  // only the splits actually chosen for this stage
   std::string what;
   // With PlacementOptions::bind_exchange_stages, for a stage that feeds an exchange (kHash,
   // kBroadcast): its columns as its SQL binds (the rows' own, then a hash exchange's k0, k1,
@@ -109,10 +119,14 @@ struct Stage {
   // that reads it is planned again where it runs, and must be told: a source of unknown size
   // there has been joined first, by an inequality, against a large table.
   double rows = 0;
+  // Distinct non-null values per broadcast column, in export order. Zero
+  // means unknown. Empty if no column has an estimate.
+  std::vector<int64_t> distinct;
   // A runtime filter's build (PlacementOptions::runtime_filters): each task gives one row, its
   // filter of its rows' join keys (column f, PlacementOptions::RuntimeFilters::build_sql). It is
   // read only by the probes of later stages (`filters`), never as rows by `inputs`.
   bool filter = false;
+  bool partial_aggregate = false;  // sends states to a final aggregation
   // A hash exchange's stage whose sink also builds a runtime filter of the keys it sends (its key
   // columns, hashed as they are partitioned), of this many bytes (0: none): the probes of later
   // stages that list it in `filters` read that filter, merged over its tasks once they have all
@@ -212,6 +226,8 @@ struct PlacementOptions {
   // Prefer the cheapest plan with a stage on the tasks to a cheaper one without (a caller
   // that insists on the cluster); without such a plan, the cheapest.
   bool across = false;
+  // An unmeasured filter can make a semi join appear to keep too many groups.
+  std::set<const duckdb::LogicalOperator*> unmeasured_filters;
   // With `across`: the cheapest plan with nothing on the tasks is still taken when it costs
   // under the cheapest plan with a stage there divided by this (0: never). For a statement too
   // big to race, which the cluster usually wins but not always: TPC-DS Q67 at SF1000 gathers
@@ -279,7 +295,8 @@ struct PlacementOptions {
   // Rules not to use: "single-scan" (a scan that can be shared out is read whole in one
   // place), "replicated" (every task reads a table whole), "broadcast", "hash", "colocated",
   // "partial" (partial aggregates, limits and DISTINCTs), "local" (an aggregate, window or
-  // DISTINCT complete in each task), "runtime-filter", "ndv".
+  // DISTINCT complete in each task), "except" (EXCEPT on matching hash partitions),
+  // "runtime-filter", "ndv".
   std::set<std::string> off;
 };
 

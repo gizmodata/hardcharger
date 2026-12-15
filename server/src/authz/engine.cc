@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "authz/audit_fields.hpp"
+#include "authz/name_registration.hpp"
 #include "authz/password.hpp"
 #include "authz/policies.hpp"
 #include "authz/ranger/evaluator.hpp"
@@ -1311,17 +1312,11 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
   // The writes, a chunk of names per store transaction: each re-reads only its own names
   // (no snapshot load under the store's lock), and what it commits stays committed (the next
   // start or ATTACH goes on from there). All of it within a time budget.
-  //
-  // A chunk holds the store's version row, and with it every other server's writes, until it
-  // commits; so its size follows how long chunks take here (a loaded or slow host gets smaller
-  // ones), to hold the row about kChunkHold at most.
-  constexpr std::size_t kMaxNamesPerTransaction = 2000;
-  constexpr std::size_t kMinNamesPerTransaction = 250;
-  constexpr auto kChunkHold = std::chrono::milliseconds(250);
-  // Between chunks only (never on a statement's write): hands the store's version row to
-  // writers waiting on it (see the pause below).
-  constexpr auto kChunkGap = std::chrono::milliseconds(50);
-  std::size_t names_per_transaction = kMaxNamesPerTransaction;
+  const auto& server_state = current->server_state();
+  const bool has_peer = server_state && std::ranges::any_of(server_state->servers, [&](const auto& server) {
+                          return server.first != local && current->HolderRunning(server.first);
+                        });
+  NameRegistrationSchedule schedule(has_peer);
   const auto chunks_began = std::chrono::steady_clock::now();
   const auto deadline = chunks_began + std::chrono::seconds(60);
   std::map<std::size_t, std::size_t> chunk_sizes;
@@ -1336,68 +1331,70 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
       left = true;
       break;
     }
-    const std::size_t todo_end = std::min(todo.size(), next_todo + names_per_transaction);
-    const std::size_t release_end =
-        std::min(released.size(), next_release + (names_per_transaction - (todo_end - next_todo)));
+    const auto names_per_transaction = schedule.chunk_size();
+    auto todo_end = next_todo;
+    auto release_end = next_release;
     const auto chunk_began = std::chrono::steady_clock::now();
+    auto attempt_began = chunk_began;
     std::vector<std::pair<ObjectPath, ObjectType>> chunk_conflicts;
     std::size_t chunk_adopted = 0;
-    failed = store_->Write([&](StoreTransaction& txn) -> arrow::Status {
-                     chunk_conflicts.clear();
-                     chunk_adopted = 0;
-                     std::vector<std::string> keys;
-                     for (std::size_t i = next_todo; i < todo_end; ++i) keys.push_back(OwnerKey(todo[i]->type, todo[i]->object));
-                     if (!keys.empty()) ++keyed_reads;
-                     ARROW_ASSIGN_OR_RAISE(auto state, txn.ReadNameState(keys));
-                     // By holder: the names to own and to hold.
-                     std::map<std::string, std::pair<std::vector<std::pair<ObjectPath, ObjectType>>,
-                                                     std::vector<std::pair<ObjectPath, ObjectType>>>>
-                         by_here;
-                     for (std::size_t i = next_todo; i < todo_end; ++i) {
-                       const HeldObject& o = *todo[i];
-                       const auto it = state.find(keys[i - next_todo]);
-                       const bool owned = it != state.end() && it->second.owned;
-                       const Step step = decide(owned, owned ? it->second.owner_kind : OwnerKind::kSystem,
-                                                it != state.end() ? &it->second.holders : nullptr, here_of(o));
-                       if (step == Step::kConflict) {
-                         chunk_conflicts.emplace_back(o.object, o.type);
-                         continue;
-                       }
-                       if (step == Step::kNone) continue;
-                       auto& lists = by_here[here_of(o)];
-                       if (step == Step::kAdopt) {
-                         lists.first.emplace_back(o.object, o.type);
-                         ++chunk_adopted;
-                       }
-                       lists.second.emplace_back(o.object, o.type);
-                     }
-                     for (const auto& [here, lists] : by_here) {
-                       ++insert_batches;
-                       ARROW_RETURN_NOT_OK(txn.AdoptNames(lists.first, lists.second, here));
-                     }
-                     std::map<std::string, std::vector<std::pair<ObjectPath, ObjectType>>> release_by_here;
-                     for (std::size_t i = next_release; i < release_end; ++i) {
-                       release_by_here[released[i].second].push_back(released[i].first);
-                     }
-                     for (const auto& [here, list] : release_by_here) ARROW_RETURN_NOT_OK(txn.ReleaseHolders(list, here));
-                     return arrow::Status::OK();
-                   })
-                 .status();
-    if (!failed.ok()) break;
-    {
-      const auto held = std::chrono::steady_clock::now() - chunk_began;
-      const std::size_t was = names_per_transaction;
-      if (held > kChunkHold) {
-        names_per_transaction = std::max(kMinNamesPerTransaction, names_per_transaction / 2);
-      } else if (held < kChunkHold / 2) {
-        names_per_transaction = std::min(kMaxNamesPerTransaction, names_per_transaction * 2);
+    const auto committed = store_->Write([&](StoreTransaction& txn) -> arrow::Status {
+      attempt_began = std::chrono::steady_clock::now();
+      // A failed transaction rolled back the whole chunk. Recompute both
+      // ranges from the same starting positions and advance only after commit.
+      const auto limit = schedule.BeginAttempt(attempt_began - chunk_began);
+      todo_end = std::min(todo.size(), next_todo + limit);
+      release_end = std::min(released.size(), next_release + (limit - (todo_end - next_todo)));
+      chunk_conflicts.clear();
+      chunk_adopted = 0;
+      std::vector<std::string> keys;
+      for (std::size_t i = next_todo; i < todo_end; ++i) keys.push_back(OwnerKey(todo[i]->type, todo[i]->object));
+      if (!keys.empty()) ++keyed_reads;
+      ARROW_ASSIGN_OR_RAISE(auto state, txn.ReadNameState(keys));
+      // By holder: the names to own and to hold.
+      std::map<std::string, std::pair<std::vector<std::pair<ObjectPath, ObjectType>>,
+                                      std::vector<std::pair<ObjectPath, ObjectType>>>>
+          by_here;
+      for (std::size_t i = next_todo; i < todo_end; ++i) {
+        const HeldObject& o = *todo[i];
+        const auto it = state.find(keys[i - next_todo]);
+        const bool owned = it != state.end() && it->second.owned;
+        const Step step = decide(owned, owned ? it->second.owner_kind : OwnerKind::kSystem,
+                                 it != state.end() ? &it->second.holders : nullptr, here_of(o));
+        if (step == Step::kConflict) {
+          chunk_conflicts.emplace_back(o.object, o.type);
+          continue;
+        }
+        if (step == Step::kNone) continue;
+        auto& lists = by_here[here_of(o)];
+        if (step == Step::kAdopt) {
+          lists.first.emplace_back(o.object, o.type);
+          ++chunk_adopted;
+        }
+        lists.second.emplace_back(o.object, o.type);
       }
-      if (names_per_transaction != was) {
-        Log(LogLevel::kDebug, "names taken up per store transaction",
-            {{"names", std::to_string(names_per_transaction)},
-             {"last_chunk_ms",
-              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(held).count())}});
+      for (const auto& [here, lists] : by_here) {
+        ++insert_batches;
+        ARROW_RETURN_NOT_OK(txn.AdoptNames(lists.first, lists.second, here));
       }
+      std::map<std::string, std::vector<std::pair<ObjectPath, ObjectType>>> release_by_here;
+      for (std::size_t i = next_release; i < release_end; ++i) {
+        release_by_here[released[i].second].push_back(released[i].first);
+      }
+      for (const auto& [here, list] : release_by_here) ARROW_RETURN_NOT_OK(txn.ReleaseHolders(list, here));
+      return arrow::Status::OK();
+    });
+    if (!committed.ok()) {
+      failed = committed.status();
+      break;
+    }
+    const auto completed = std::chrono::steady_clock::now();
+    const auto held = completed - attempt_began;
+    const auto gap = schedule.AfterChunk(*committed, held, completed - chunk_began);
+    if (schedule.chunk_size() != names_per_transaction) {
+      Log(LogLevel::kDebug, "names taken up per store transaction",
+          {{"names", std::to_string(schedule.chunk_size())},
+           {"last_chunk_ms", std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(held).count())}});
     }
     ++chunk_sizes[(todo_end - next_todo) + (release_end - next_release)];
     adopted += chunk_adopted;
@@ -1408,13 +1405,10 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
       note_conflicts(chunk_conflicts, false);
       log_conflicts(chunk_conflicts);
     }
-    // A pause between chunks, so another server's write waiting on the store's version row
-    // gets its turn: its transaction began before this chunk committed, so PostgreSQL fails
-    // it ("could not serialize") the moment this one commits, and without a gap the next
-    // chunk takes the row again before its retry arrives, chunk after chunk, for the whole
-    // take-up (seconds for tens of thousands of names).
+    // A writer that lost to this chunk must retry from a fresh snapshot.
+    // Leave a gap so the next chunk is less likely to invalidate it again.
     if (next_todo < todo.size() || next_release < released.size()) {
-      std::this_thread::sleep_for(kChunkGap);
+      std::this_thread::sleep_until(std::min(deadline, std::chrono::steady_clock::now() + gap));
     }
   }
   const auto refresh_began = std::chrono::steady_clock::now();
@@ -1422,7 +1416,7 @@ arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& obje
   Publish(std::move(fresh));
   if (adopted > 0) {
     LogFields fields{{"count", std::to_string(adopted)}};
-    if (objects.size() >= kMaxNamesPerTransaction) {
+    if (objects.size() >= NameRegistrationSchedule::kMaxNames) {
       std::string sizes;
       for (const auto& [size, count] : chunk_sizes) {
         if (!sizes.empty()) sizes += ",";
@@ -1716,21 +1710,42 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
     if (t.user_id == user->id && IdentifiersEqual(t.name, c.name)) existing = &t;
   }
 
+  // The command can race a user drop or a parent revocation on another
+  // replica. Recheck the original identities inside every write attempt.
+  auto check_origin = [&](const Snapshot& now) -> arrow::Status {
+    ARROW_RETURN_NOT_OK(RequireStillSystemAdmin(now, actor, CommandKind(c)));
+    const auto* current = now.FindUserById(user->id);
+    if (!current) return AccessControlError("user " + user->name + " does not exist");
+    if (!actor.superuser && !current->enabled) return AccessControlError("user " + user->name + " is disabled");
+    if (actor.scope) {
+      if (auto reason = now.ScopeRefusal(actor.scope->id, current->id, NowSeconds())) {
+        return AccessControlError(*reason == "token_revoked" ? "this scoped token was revoked"
+                                                             : "this scoped token has expired");
+      }
+    }
+    return arrow::Status::OK();
+  };
+
   if (c.kind == ScopedTokenCommand::Kind::kDrop) {
     if (!existing) {
       return AccessControlError("user " + user->name + " has no scoped token named " + c.name);
     }
-    // The token and every token minted under it.
-    std::set<std::string> doomed{existing->id};
-    for (bool grew = true; grew;) {
-      grew = false;
-      for (const auto& t : snap->scoped_tokens()) {
-        if (!t.parent_id.empty() && doomed.count(t.parent_id) && doomed.insert(t.id).second)
-          grew = true;
-      }
-    }
+    size_t descendants = 0;
     ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& now) {
-      ARROW_RETURN_NOT_OK(RequireStillSystemAdmin(now, actor, CommandKind(c)));
+      ARROW_RETURN_NOT_OK(check_origin(now));
+      // A retry must include children minted since the previous snapshot,
+      // but never a replacement token with the same name.
+      if (!now.FindScopedToken(existing->id)) {
+        return AccessControlError("user " + user->name + " has no scoped token named " + c.name);
+      }
+      std::set<std::string> doomed{existing->id};
+      for (bool grew = true; grew;) {
+        grew = false;
+        for (const auto& t : now.scoped_tokens()) {
+          if (!t.parent_id.empty() && doomed.count(t.parent_id) && doomed.insert(t.id).second) grew = true;
+        }
+      }
+      descendants = doomed.size() - 1;
       for (const auto& id : doomed) ARROW_RETURN_NOT_OK(txn.DeleteScopedToken(id));
       return arrow::Status::OK();
     }));
@@ -1739,9 +1754,7 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
       Publish(std::move(fresh));
     }
     return Message("Scoped token " + existing->name + " of user " + user->name + " revoked" +
-                   (doomed.size() > 1
-                        ? " with " + std::to_string(doomed.size() - 1) + " token(s) minted under it"
-                        : ""));
+                   (descendants > 0 ? " with " + std::to_string(descendants) + " token(s) minted under it" : ""));
   }
 
   // CREATE
@@ -1800,7 +1813,7 @@ arrow::Result<CommandResult> RbacEngine::ExecuteScopedToken(const ScopedTokenCom
     token.parent_id = parent.id;
   }
   ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& now) {
-    ARROW_RETURN_NOT_OK(RequireStillSystemAdmin(now, actor, CommandKind(c)));
+    ARROW_RETURN_NOT_OK(check_origin(now));
     for (const auto& t : now.scoped_tokens()) {
       if (t.user_id == user->id && IdentifiersEqual(t.name, c.name)) {
         return AccessControlError("user " + user->name + " already has a scoped token named " +

@@ -311,6 +311,7 @@ class Session : public chargewire_duckdb::DuckDBSession {
   // Settings chosen with SET [SESSION] hardcharger.*; unset ones follow the server's.
   struct Settings {
     std::optional<int64_t> query_timeout;
+    std::optional<int64_t> distribution_admission_timeout;
     std::optional<int64_t> idle_in_transaction_session_timeout;  // seconds; 0 = never
     std::optional<LogLevel> query_log_level;
     std::optional<bool> bypass_queue;
@@ -385,8 +386,8 @@ class Session : public chargewire_duckdb::DuckDBSession {
   chargewire::StatementOutcome ExplainDistributed(const std::string& sql);
   // Runs the plan's stages here, in order, keeping each one's rows under its id
   // (runtime.stages) for the merge and the fragments after it.
-  void AdmitPlaced(const DistributedPlan& plan, bool replace_missing = false);
-  void RunStages(const DistributedPlan& plan, bool replace_missing = false);
+  void AdmitPlaced(const DistributedPlan& plan, bool replace_missing = false, bool can_retry = false);
+  void RunStages(const DistributedPlan& plan, bool replace_missing = false, bool can_retry = false);
   std::pair<std::string, std::string> RunFeedingStage(const DistributedStage& stage, const InternalStatement& query,
                                                       const std::string& token, Execution& execution);
   // A feed stage's end, as the stages that wait for it see it.
@@ -423,7 +424,7 @@ class Session : public chargewire_duckdb::DuckDBSession {
   void ReleaseOrphanStages(const DistributedPlan& plan);
   // A plan that would hold more than kMaxStagePartsPerNode parts at once on a node is not run
   // across the nodes (`plan` becomes ineligible, saying why).
-  void RefuseTooManyParts(DistributedPlan& plan);
+  void RefuseTooManyParts(DistributedPlan& plan, bool write_source = false);
   // Lets the plan's stages go (declared or run) when the execution running now closes,
   // or now, outside one.
   void ReleaseStagesOnClose(const DistributedPlan& plan);
@@ -624,7 +625,9 @@ class Session : public chargewire_duckdb::DuckDBSession {
   const SensitivePaths& sensitive_paths_;
   // A stage session's claim, taken out of the principal: what this session asks of other nodes
   // (fragments, stages of its own) is asked as the caller, never as this stage.
+  std::stop_token worker_cancellation_;
   std::shared_ptr<void> worker_slot_;  // remains pinned through destruction of this stage's sessions and rows
+  std::optional<std::stop_callback<std::function<void()>>> worker_interrupt_;
   const boost::json::value exchange_stage_claim_;
   const chargewire::Principal principal_;
   const bool access_controlled_;  // bound to access control (RBAC, or catalog_access rules only)

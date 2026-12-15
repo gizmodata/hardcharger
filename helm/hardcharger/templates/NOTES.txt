@@ -1,11 +1,18 @@
 Hardcharger cluster "{{ .Release.Name }}": {{ .Values.cluster.nodes }} node(s), cluster id {{ include "hardcharger.clusterId" . }}.
 
-Clients: the Service {{ include "hardcharger.fullname" . }} on port {{ .Values.server.port }} (sessions stick to a node).
+Forward the client Service in one terminal.
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "hardcharger.fullname" . }} {{ .Values.server.port }}
+In another, read the administrator password without displaying it and connect.
+  export HARDCHARGER_PASSWORD="$(kubectl -n {{ .Release.Namespace }} get secret {{ .Values.auth.existingSecret | default (printf "%s-auth" (include "hardcharger.fullname" .)) }} -o jsonpath='{.data.HARDCHARGER_ADMIN_PASSWORD}' | base64 -d)"
   hardcharger --no-tls --port {{ .Values.server.port }} --username {{ .Values.auth.adminUsername }}
-The administrator's password: kubectl -n {{ .Release.Namespace }} get secret {{ .Values.auth.existingSecret | default (printf "%s-auth" (include "hardcharger.fullname" .)) }} -o jsonpath='{.data.HARDCHARGER_ADMIN_PASSWORD}' | base64 -d
+  unset HARDCHARGER_PASSWORD
 
 See the cluster:  SELECT node_name, state, alive FROM hardcharger_cluster_members();
 Check it:         SELECT * FROM hardcharger_cluster_check() WHERE status <> 'ok';
-Membership:       {{ if or .Values.rbacStore.uri .Values.rbacStore.existingSecret }}the PostgreSQL store{{ else }}the peer list of the {{ .Values.cluster.nodes }} pods (set rbacStore.uri for a store){{ end }}.
+Membership:       {{ if or .Values.quickstart.enabled .Values.rbacStore.uri .Values.rbacStore.existingSecret }}the PostgreSQL store{{ else }}the peer list of the {{ .Values.cluster.nodes }} pods (set rbacStore.uri for a store){{ end }}.
+{{ if .Values.quickstart.enabled -}}
+Every node opens the shared DuckLake catalog named lake. Try SELECT current_database();
+Keep {{ .Release.Name }}-hc-quickstart with its storage claims. This quickstart is for disposable clusters.
+{{ else -}}
 Shared storage:   attach it in server.initSql (the nodes must see the same catalogs).
+{{ end -}}

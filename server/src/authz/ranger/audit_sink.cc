@@ -40,16 +40,6 @@ std::string IsoTime(int64_t ms) {
   return text;
 }
 
-// The URL without any user:password@ it holds, for the log.
-std::string LoggableUrl(const std::string& url) {
-  const auto scheme = url.find("://");
-  const size_t start = scheme == std::string::npos ? 0 : scheme + 3;
-  const auto at = url.find('@', start);
-  const auto slash = url.find('/', start);
-  if (at == std::string::npos || (slash != std::string::npos && at > slash)) return url;
-  return url.substr(0, start) + "***@" + url.substr(at + 1);
-}
-
 std::string RandomPrefix() {
   std::random_device device;
   std::mt19937_64 generator((static_cast<uint64_t>(device()) << 32) ^ device());
@@ -68,7 +58,7 @@ bool Retryable(int status) {
 }  // namespace
 
 std::unique_ptr<RangerAuditSink> RangerAuditSink::Start(AuditSinkOptions options, Poster poster) {
-  if (options.url.empty()) throw std::invalid_argument("the Ranger audit URL is empty");
+  if (!IsHttpBaseUrl(options.url)) throw std::invalid_argument("invalid Ranger audit base URL");
   if (options.batch_size == 0) throw std::invalid_argument("the Ranger audit batch size must be positive");
   if (options.queue_capacity == 0) throw std::invalid_argument("the Ranger audit queue capacity must be positive");
   if (options.timeout.count() <= 0) throw std::invalid_argument("the Ranger audit timeout must be positive");
@@ -234,9 +224,10 @@ bool RangerAuditSink::Post(const std::vector<std::string>& documents, std::strin
   HttpResponse response;
   try {
     response = poster_(post_url_, body, content_type, request_options_);
-  } catch (const std::exception& e) {
+  } catch (const std::exception&) {
     post_failures_++;
-    error = e.what();
+    // Transport exceptions can include the full request URL or a redirect target.
+    error = "Ranger audit request failed. Check the URL, network and TLS settings.";
     return false;
   }
   if (response.status < 200 || response.status >= 300) {
@@ -394,7 +385,6 @@ void RangerAuditSink::NoteAnswer(bool answered, const std::string& error) {
         options_.spool_dir.empty() ? "the Ranger audit store does not take audit events; they are dropped"
                                    : "the Ranger audit store does not take audit events; they are spooled",
         {{"ranger_service", options_.service_name},
-         {"url", LoggableUrl(options_.url)},
          {"error", error},
          {"dropped", std::to_string(dropped_.load())}});
     outage_logged_ms_ = now;

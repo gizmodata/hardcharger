@@ -12,6 +12,9 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#include <cerrno>
 #endif
 
 #include <arrow/scalar.h>
@@ -216,24 +219,6 @@ std::shared_ptr<hc::OAuthBrowserSignIn> MakeBrowserSignIn(const hc::Config& c, c
   return std::make_shared<hc::OAuthBrowserSignIn>(std::move(options));
 }
 
-double ParseBytes(const std::string& text) {
-  // DuckDB prints sizes such as "12.8 GiB" or "512.0 MiB".
-  double number = 0;
-  std::size_t used = 0;
-  try {
-    number = std::stod(text, &used);
-  } catch (const std::exception&) {
-    return NAN;
-  }
-  std::string unit = text.substr(used);
-  unit.erase(0, unit.find_first_not_of(' '));
-  static const std::map<std::string, double> kUnits = {
-      {"", 1},      {"bytes", 1}, {"B", 1},       {"KiB", 1024.0},     {"MiB", 1048576.0}, {"GiB", 1073741824.0},
-      {"TiB", 1099511627776.0},   {"KB", 1e3},  {"MB", 1e6},         {"GB", 1e9},        {"TB", 1e12}};
-  auto it = kUnits.find(unit);
-  return it == kUnits.end() ? NAN : number * it->second;
-}
-
 // Whether the last run of this database's server ended without a clean stop: a marker
 // beside the database file says "running" while a server runs and "clean" after it
 // stops. Only the process that can write the database (DuckDB lets one) keeps it; a
@@ -378,13 +363,16 @@ void InstallCollectors(hc::Runtime& runtime, hc::Backend& backend, const ExitMar
     {
       std::lock_guard lock(*mutex);
       try {
+        // current_setting('memory_limit') truncates for display. Use the live
+        // buffer manager limit, keeping NaN when the engine has no limit.
+        const auto bytes = hc::EngineMemoryLimitBytes(backend.instance());
+        if (bytes > 0) limit = static_cast<double>(bytes);
         const auto row = QueryRow(connection->get(),
-                                  "SELECT current_setting('memory_limit'), current_setting('threads')::DOUBLE, "
+                                  "SELECT current_setting('threads')::DOUBLE, "
                                   "coalesce(sum(temporary_storage_bytes), 0)::DOUBLE FROM duckdb_memory()");
-        if (row.size() != 3) throw std::runtime_error("no settings row");
-        limit = ParseBytes(row[0]);
-        threads = std::stod(row[1]);
-        temporary = std::stod(row[2]);
+        if (row.size() != 2) throw std::runtime_error("no settings row");
+        threads = std::stod(row[0]);
+        temporary = std::stod(row[1]);
         // duckdb_memory() reads its tags one after another. A busy pool can reuse the
         // same bytes under a different tag between reads; the engine tracks its total separately.
         usage = static_cast<double>(hc::EngineMemoryUsageBytes(backend.instance()));
@@ -529,8 +517,19 @@ int main(int argc, char** argv) {
     // (a ThreadSanitizer report in 2.7.0's gate).
     if (config.stop_on_stdin_close) {
       std::thread([&stop_signals] {
+#ifdef __linux__
+        // A blocking fgetc holds stdin's FILE lock. On glibc versions that
+        // acquire it during exit, SIGTERM then hangs while the parent keeps
+        // the pipe open. This thread is the pipe's sole reader.
+        char buffer[256];
+        ssize_t n;
+        do {
+          n = ::read(STDIN_FILENO, buffer, sizeof(buffer));
+        } while (n > 0 || (n < 0 && errno == EINTR));
+#else
         while (std::fgetc(stdin) != EOF) {
         }
+#endif
         hc::Log(hc::LogLevel::kInfo, "standard input closed; stopping (stop_on_stdin_close)");
         stop_signals.Wake();
       }).detach();
@@ -675,12 +674,9 @@ int main(int argc, char** argv) {
         hc::Log(hc::LogLevel::kInfo,
                 "Apache Ranger decides data access: object and column privileges, row filters and masks "
                 "come from its policies; object GRANT/REVOKE and row and masking policy DDL are refused",
-                {{"url", RedactUrl(config.rbac_ranger_url)},
-                 {"service", config.rbac_ranger_service_name},
+                {{"service", config.rbac_ranger_service_name},
                  {"policies_held", health && health->policies_held ? "true" : "false"},
-                 {"audit", config.rbac_ranger_audit_url.empty()
-                               ? std::string("off")
-                               : config.rbac_ranger_audit_type + " " + RedactUrl(config.rbac_ranger_audit_url)}});
+                 {"audit", config.rbac_ranger_audit_url.empty() ? "off" : config.rbac_ranger_audit_type}});
         if (health && !health->policies_held) {
           hc::Log(hc::LogLevel::kWarning,
                   "no Ranger policies are held yet (Ranger Admin did not answer, and there is no policy cache): "
@@ -1048,7 +1044,12 @@ int main(int argc, char** argv) {
             }
           }
         } else {
-          response.status = runtime.cluster->AdmissionRequest(std::string(node->as_string()), request.path);
+          hc::AdmissionBlock blocked;
+          response.status = runtime.cluster->AdmissionRequest(std::string(node->as_string()), request.path, &blocked);
+          // Older coordinators match the v1 response body byte for byte.
+          if (response.status == 202)
+            response.headers.emplace_back("Hardcharger-Admission-Wait",
+                                          blocked.resource + ":" + std::to_string(blocked.ahead));
           response.body = R"({"admission":1})";
         }
         co_return response;
@@ -1265,6 +1266,9 @@ int main(int argc, char** argv) {
       ready.emplace_back("cluster_membership", cluster->mode());
       ready.emplace_back("exchange_endpoint", exchange_service->network().endpoint());
     }
+    for (const auto& [name, value] : runtime.duckdb_startup) {
+      ready.emplace_back("duckdb." + name, hc::RedactCredentials(value));
+    }
     hc::LogSuccess("Hardcharger is ready", ready);
     if (config.web_ui) {
       hc::LogFields ui = url_fields("/ui/");
@@ -1353,6 +1357,9 @@ int main(int argc, char** argv) {
     // error may quote a connection string (the store's, an ATTACH's) or a credential, so it
     // gets the redaction the store's and the engine's errors get (and so does the app that
     // embeds the server).
+    // ValidateDuckSettings already rejects sensitive options and hides invalid
+    // values. Replacing public settings such as threads=1 corrupts unrelated
+    // file names and port numbers in the startup diagnostic.
     const std::string error = hc::RedactCredentials(e.what(), {config.rbac_store_uri});
     hc::LogFatal(error);
     hc::embedding::Failed(error);

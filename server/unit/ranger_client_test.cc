@@ -341,8 +341,14 @@ TEST(RangerClient, PollsInTheBackgroundUntilStopped) {
 TEST(RangerClient, RefusesOptionsItCannotUse) {
   FakeAdmin admin;
   auto options = Options();
-  options.url.clear();
-  EXPECT_THROW(RangerPolicyClient::Start(options, nullptr, admin.fetcher()), std::invalid_argument);
+  for (const char* bad : {"", "https:///path", "https://user@ranger.test", "https://ranger.test:65536",
+                          "http://ranger.test:", "http://ranger.test/?", "http://ranger.test/#fragment"}) {
+    options.url = bad;
+    EXPECT_THROW(RangerPolicyClient::Start(options, nullptr, admin.fetcher()), std::invalid_argument);
+  }
+  EXPECT_EQ(admin.calls(), 0u);
+  options.url = "https://[::1]:6182/ranger/";
+  EXPECT_NO_THROW(RangerPolicyClient::Start(options, nullptr, admin.fetcher()));
   options = Options();
   options.service_name.clear();
   EXPECT_THROW(RangerPolicyClient::Start(options, nullptr, admin.fetcher()), std::invalid_argument);

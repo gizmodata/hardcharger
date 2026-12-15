@@ -7,6 +7,7 @@ Where the stages run as the caller would not give that (row or masking policies,
 would apply a second time; a view read with its owner's rights), the statement runs on one node,
 and EXPLAIN DISTRIBUTED says why without naming any object, policy or value."""
 
+import json
 import uuid
 
 import pytest
@@ -152,6 +153,10 @@ def test_a_users_table_of_one_big_file_is_split_by_row_groups(lake_cluster, tmp_
         pat.rows(sql=f"SELECT count(*) FROM glob('{elsewhere.as_posix()}/*')")
     plan = explain(session=pat, sql=sql)
     assert "lake.main.big: 1 file shared out by row numbers cut at " in (plan.get("placement") or ""), plan
+    # A user can see the plan's share and slot counts but not engine settings.
+    workers = json.loads(s=plan["worker_capacity"])
+    assert set(workers) == {"node-a", "node-b"}
+    assert all(set(worker) == {"base_slots", "replacement_slots"} for worker in workers.values())
     distributed, alone = rows_both_ways(session=pat, sql=sql, mode="force")
     assert alone and distributed == alone
     # sam holds no grant: the refusal of one node, and nothing about the table's files.

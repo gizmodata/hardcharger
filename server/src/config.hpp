@@ -243,6 +243,7 @@ struct Config {
   int64_t cluster_exchange_object_retention_hours = 24;  // the sweeper removes statement prefixes older than this
   std::string cluster_distribution = "auto";  // auto | off | force: whether statements run across the nodes
   int64_t cluster_exchange_bloom_max_bytes = kDefaultBloomMaxBytes;
+  int64_t cluster_distribution_admission_timeout = 300;  // seconds across worker waits, zero disables the limit
   // A cap on the staged rows a node holds for distributed statements; past it they spill to
   // Arrow files in the server's private scratch directory (or under cluster_spill_directory).
   // 0: no cap of their own (they live in the engine's buffer pool, under the memory limit).
@@ -298,6 +299,9 @@ struct Config {
   std::string metrics_bind_address = "0.0.0.0";
 
   std::string config_file;  // the YAML file the rest came from, if any
+  // Built-in DuckDB settings by canonical name. memory_limit also supplies the
+  // existing node budget, so it goes to the engine only once.
+  std::map<std::string, std::string> duckdb;
 };
 
 // What an option left at its automatic value resolves to. The runtime and

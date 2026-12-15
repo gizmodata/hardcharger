@@ -47,6 +47,12 @@ int64_t ParseSetInt(const std::optional<std::string>& value, const std::string& 
   Invalid("Invalid value for " + name + ": '" + *value + "' is not a whole number");
 }
 
+int64_t AdmissionTimeout(const std::optional<std::string>& value) {
+  const auto seconds = ParseSetInt(value, "distribution_admission_timeout");
+  if (seconds > 2147483647) Invalid("distribution_admission_timeout exceeds 2147483647 seconds");
+  return seconds;
+}
+
 bool ParseSetBool(const std::optional<std::string>& value, const std::string& name) {
   if (!value) Invalid(name + " needs a value");
   const std::string v = Lower(*value);
@@ -265,6 +271,30 @@ std::vector<Setting> Build() {
                  r.exchange_bloom_max_bytes = value;
                }});
   s.push_back(
+      {.name = "distribution_admission_timeout",
+       .scope = SettingScope::kSessionOrGlobal,
+       .input_type = "INTEGER",
+       .option = "cluster_distribution_admission_timeout",
+       .default_value = number(kDefaults.cluster_distribution_admission_timeout),
+       .description =
+           "Seconds a statement can wait for distributed capacity across all nodes and attempts (0: unlimited).",
+       .get_session = [](const Session& x) -> O {
+         auto v = x.settings().distribution_admission_timeout;
+         return v ? O(std::to_string(*v)) : std::nullopt;
+       },
+       .get_global = [](const Runtime& r) -> O { return std::to_string(r.distribution_admission_timeout.load()); },
+       .set_session =
+           [](Session& x, const O& v) {
+             std::optional<int64_t> seconds;
+             if (v) seconds = AdmissionTimeout(v);
+             x.UpdateSettings([&](Session::Settings& s) { s.distribution_admission_timeout = seconds; });
+           },
+       .set_global =
+           [](Runtime& r, const O& v) {
+             r.distribution_admission_timeout =
+                 v ? AdmissionTimeout(v) : r.config.cluster_distribution_admission_timeout;
+           }});
+  s.push_back(
       {.name = "race_delay_ms",
        .scope = SettingScope::kSession,
        .input_type = "INTEGER",
@@ -301,24 +331,24 @@ std::vector<Setting> Build() {
              if (rows && *rows < 0) throw Error(ErrorCode::kSqlError, "race_min_rows must be 0 or more", "22023");
              x.UpdateSettings([&](Session::Settings& s) { s.race_min_rows = rows; });
            }});
-  s.push_back(
-      {.name = "race_max_rows",
-       .scope = SettingScope::kSession,
-       .input_type = "BIGINT",
-       .default_value = "2000000000",
-       .description = "A statement whose scans read more rows of their tables than this (whatever their filters "
-                      "keep) is planned across the cluster at once, with no race: one node can't win it (0: no bound).",
-       .get_session = [](const Session& x) -> O {
-         auto v = x.settings().race_max_rows;
-         return v ? O(std::to_string(*v)) : std::nullopt;
-       },
-       .set_session =
-           [](Session& x, const O& v) {
-             std::optional<int64_t> rows;
-             if (v) rows = ParseSetInt(v, "race_max_rows");
-             if (rows && *rows < 0) throw Error(ErrorCode::kSqlError, "race_max_rows must be 0 or more", "22023");
-             x.UpdateSettings([&](Session::Settings& s) { s.race_max_rows = rows; });
-           }});
+  s.push_back({.name = "race_max_rows",
+               .scope = SettingScope::kSession,
+               .input_type = "BIGINT",
+               .default_value = number(kDefaultRaceMaxRows),
+               .description = "Above this estimated number of rows before scan filters, skip the race and compare "
+                              "distributed and single-node costs (0 disables the upper bound).",
+               .get_session = [](const Session& x) -> O {
+                 auto v = x.settings().race_max_rows;
+                 return v ? O(std::to_string(*v)) : std::nullopt;
+               },
+               .set_session =
+                   [](Session& x, const O& v) {
+                     std::optional<int64_t> rows;
+                     if (v) rows = ParseSetInt(v, "race_max_rows");
+                     if (rows && *rows < 0)
+                       throw Error(ErrorCode::kSqlError, "race_max_rows must be 0 or more", "22023");
+                     x.UpdateSettings([&](Session::Settings& s) { s.race_max_rows = rows; });
+                   }});
   s.push_back(
       {.name = "stage_retries",
        .scope = SettingScope::kSession,
@@ -858,9 +888,9 @@ const std::vector<Setting>& Settings() {
 void CheckReadOnlySetting(const Session& session, const SettingCommand& command) {
   if (!session.read_only_session()) return;
   const bool local = command.scope != SettingCommand::Scope::kGlobal;
-  const bool allowed = command.name == "query_timeout" ||
-                       command.name == "idle_in_transaction_session_timeout" ||
-                       command.name == "session_tag" || command.name == "query_tag";
+  const bool allowed = command.name == "query_timeout" || command.name == "distribution_admission_timeout" ||
+                       command.name == "idle_in_transaction_session_timeout" || command.name == "session_tag" ||
+                       command.name == "query_tag";
   if (!local || !allowed) {
     throw Error(ErrorCode::kReadOnly,
                 "This Hardcharger setting is not allowed in a read-only session", "25006");
@@ -943,6 +973,23 @@ std::shared_ptr<arrow::RecordBatch> SettingsTable(const Session& session) {
     (void)default_value.Append(s.default_value);
     opt(env_var, env);
     (void)description.Append(s.description);
+  }
+  // These are the settings supplied at startup, after DuckDB has normalized
+  // them. A subsequent SET affects current_setting(), not this record.
+  if (session.full_admin()) {
+    for (const auto& [setting, effective] : session.runtime().duckdb_startup) {
+      (void)name.Append("hardcharger.duckdb." + setting);
+      (void)value.Append(effective);
+      (void)session_value.AppendNull();
+      (void)global_value.Append(effective);
+      (void)scope.Append("STARTUP");
+      (void)settable.Append(false);
+      (void)cli_flag.Append("--duckdb");
+      (void)input_type.Append("VARCHAR");
+      (void)default_value.AppendNull();
+      (void)env_var.Append("HARDCHARGER_DUCKDB_" + Upper(setting));
+      (void)description.Append("DuckDB " + setting + " at server startup.");
+    }
   }
   std::vector<std::shared_ptr<arrow::Array>> columns(11);
   (void)name.Finish(&columns[0]);

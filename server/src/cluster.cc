@@ -269,7 +269,7 @@ int ClusterPortEngineThreads() {
   return std::max(128, 16 * static_cast<int>(std::thread::hardware_concurrency()));
 }
 
-int ClusterRegistry::AdmissionRequest(const std::string& owner, std::string_view path) {
+int ClusterRegistry::AdmissionRequest(const std::string& owner, std::string_view path, AdmissionBlock* blocked) {
   const std::string prefix = std::string(kAdmissionPath) + "/";
   if (!path.starts_with(prefix)) return 404;
   path.remove_prefix(prefix.size());
@@ -284,10 +284,11 @@ int ClusterRegistry::AdmissionRequest(const std::string& owner, std::string_view
   int slots = 0;
   const auto [end, error] = std::from_chars(path.data(), path.data() + path.size(), slots);
   if (error != std::errc{} || end != path.data() + path.size()) return 400;
-  return UpdatePartBudget({owner, id}, action, slots);
+  return UpdatePartBudget({owner, id}, action, slots, nullptr, blocked);
 }
 
-int ClusterRegistry::UpdatePartBudget(const ClusterPartBudget::Key& key, std::string_view action, int slots) {
+int ClusterRegistry::UpdatePartBudget(const ClusterPartBudget::Key& key, std::string_view action, int slots,
+                                      GatherRecovery* recovery, AdmissionBlock* blocked) {
   if (action != "acquire") return part_budget_.Update(key, action, slots);
   int64_t bytes = options_.memory_limit_bytes.value_or(0);
   int32_t threads = options_.threads;
@@ -295,7 +296,8 @@ int ClusterRegistry::UpdatePartBudget(const ClusterPartBudget::Key& key, std::st
     if (const auto live = options_.resources()) std::tie(threads, bytes) = *live;
   }
   return part_budget_.Update(key, action, slots, ClusterPartBudget::Clock::now(),
-                             ClusterPartBudget::MemoryCapacity(bytes, threads), key.first == options_.node_name);
+                             ClusterPartBudget::MemoryCapacity(bytes, threads), key.first == options_.node_name,
+                             recovery, blocked);
 }
 
 namespace {
@@ -305,7 +307,7 @@ namespace {
 // own workers if the coordinator dies or can no longer reach it.
 class PartReservations {
  public:
-  using Request = std::function<int(const std::string&, std::string_view, int)>;
+  using Request = std::function<int(const std::string&, std::string_view, int, GatherRecovery*, AdmissionBlock*)>;
   explicit PartReservations(Request request) : request_(std::move(request)) {}
   // Unlike the worker sessions' pins this one uses memory only. The local
   // DuckDB reducer and streaming result live in the coordinator's own session.
@@ -318,45 +320,71 @@ class PartReservations {
     changed_.notify_all();
     if (renewer_.joinable()) renewer_.join();
     for (const auto& node : contacted_) {
-      try { request_(node, "release", 0); } catch (const std::exception&) {
+      try {
+        request_(node, "release", 0, nullptr, nullptr);
+      } catch (const std::exception&) {
         // This node's monotonic lease reclaims its idle slots.
       }
     }
   }
 
-  void Acquire(const std::map<std::string, int>& parts, std::stop_token stop, std::vector<std::string>* replace) {
+  void Acquire(const std::map<std::string, int>& parts, std::stop_token stop, GatherRecovery* recovery,
+               AdmissionWait& wait) {
     // map order is the same on every coordinator. No work starts while holding
     // only a prefix, so a waiter can never need a node earlier than one it holds.
     for (const auto& [node, slots] : parts) {
       if (!slots) continue;
       contacted_.push_back(node);
-      bool waiting = false;
+      std::optional<AdmissionBlock> previous;
+      auto last = AdmissionWait::Clock::now();
+      auto check_wait = [&] {
+        if (stop.stop_requested())
+          throw Error(ErrorCode::kStatementCancelled, "distributed admission cancelled", "57014");
+        if (!previous) return;
+        const auto now = AdmissionWait::Clock::now();
+        wait.elapsed += now - last;
+        last = now;
+        if (wait.limit.count() && wait.elapsed >= wait.limit) {
+          const std::string ahead = previous->ahead > 0 ? ", " + std::to_string(previous->ahead) + " ahead" : "";
+          throw Error(ErrorCode::kStatementTimeout,
+                      "distributed admission timed out waiting on " + node + " (" + previous->resource + ahead +
+                          ", requested " + std::to_string(slots) +
+                          " slots, hardcharger.distribution_admission_timeout=" + std::to_string(wait.limit.count()) +
+                          "s)",
+                      "57014");
+        }
+      };
       for (;;) {
-        if (stop.stop_requested()) throw Error(ErrorCode::kStatementCancelled, "distributed admission cancelled", "57014");
-        const int status = request_(node, "acquire", slots);
+        check_wait();
+        AdmissionBlock blocked;
+        const int status = request_(node, "acquire", slots, recovery, &blocked);
+        check_wait();
         if (status == -1) {
           // No stage has opened on this node. If acquire reached it but its
           // reply was lost, the lease already bounds the idle reservation.
           // Do not make a failed acquire spend a second peer timeout on release.
           contacted_.pop_back();
-          if (!replace) throw Error(ErrorCode::kExecutionError, "node " + node + " has not answered on its cluster port");
-          replace->push_back(node);
+          if (!recovery || !recovery->CanReplacePeer())
+            throw Error(ErrorCode::kExecutionError, "node " + node + " has not answered on its cluster port");
+          recovery->unavailable.push_back(node);
           break;
         }
         if (status == 404) throw AdmissionUnsupported("node " + node + " does not support distributed admission");
         if (status == 200) {
           std::lock_guard lock(mutex_);
           held_.push_back(node);
-          if (!renewer_.joinable()) renewer_ = std::thread([this] { Renew(); });
+          if (!renewer_.joinable()) renewer_ = std::thread([this, stop] { Renew(stop); });
           break;
         }
         if (status != 202) {
           throw Error(ErrorCode::kExecutionError, "node " + node + " refused distributed admission (HTTP " + std::to_string(status) + ")");
         }
-        if (!waiting) {
-          waiting = true;
+        if (!previous) {
+          last = AdmissionWait::Clock::now();
           Log(LogLevel::kInfo, "distributed statement waiting for worker capacity", {{"node", node}, {"slots", std::to_string(slots)}});
         }
+        if (previous != blocked && wait.report) wait.report(node, slots, blocked);
+        previous = std::move(blocked);
         std::unique_lock lock(mutex_);
         changed_.wait_for(lock, stop, std::chrono::milliseconds(50), [this] { return failed_; });
         if (failed_) throw Error(ErrorCode::kExecutionError, "a distributed admission lease expired while waiting");
@@ -367,16 +395,25 @@ class PartReservations {
   }
 
  private:
-  void Renew() {
+  void Renew(std::stop_token stop) {
     std::unique_lock lock(mutex_);
-    while (!changed_.wait_for(lock, ClusterPartBudget::lease / 4, [this] { return finished_; })) {
+    for (;;) {
+      changed_.wait_for(lock, stop, ClusterPartBudget::lease / 4, [this] { return finished_; });
+      const bool cancelled = stop.stop_requested();
+      if (finished_ && !cancelled) return;
       const auto nodes = held_;
       lock.unlock();
       bool lost = false;
       for (const auto& node : nodes) {
-        try { if (request_(node, "renew", 0) != 200) lost = true; }
-        catch (const std::exception&) { lost = true; }
+        try {
+          // A single control request reaches every pinned session on this
+          // node, even if the per-statement cancel missed its submission.
+          if (request_(node, cancelled ? "cancel" : "renew", 0, nullptr, nullptr) != 200) lost = true;
+        } catch (const std::exception&) {
+          lost = true;
+        }
       }
+      if (cancelled) return;
       lock.lock();
       if (lost) {
         failed_ = true;
@@ -449,40 +486,58 @@ std::string ClusterRegistry::StageSpec(const std::string& coordinator, const std
 }
 
 std::shared_ptr<void> ClusterRegistry::Admit(const std::string& attempt, const std::map<std::string, int>& parts,
-                                              std::stop_token stop, std::vector<std::string>* replace) {
+                                             std::stop_token stop, GatherRecovery* recovery, AdmissionWait* wait) {
   std::map<std::string, std::string> urls;
   for (const auto& member : Members()) {
     if (parts.contains(member.node_name) && Alive(member)) urls[member.node_name] = member.url;
   }
-  auto request = [this, attempt, urls = std::move(urls)](const std::string& node, std::string_view action, int slots) {
-    if (node == options_.node_name) return UpdatePartBudget({node, attempt}, action, slots);
+  auto request = [this, attempt, urls = std::move(urls)](const std::string& node, std::string_view action, int slots,
+                                                         GatherRecovery* recovery_state, AdmissionBlock* blocked) {
+    if (node == options_.node_name) return UpdatePartBudget({node, attempt}, action, slots, recovery_state, blocked);
     auto target = urls.find(node);
     if (target == urls.end()) return -1;
     // A running worker's wait probe already established that this node has
     // stopped answering. Its lease will reclaim the grant and retain active
     // worker pins. Do not spend another peer timeout on cleanup before retry.
-    if (action == "release" && SilentFor(Link(target->second, node), false) >= options_.node_timeout) return -1;
+    if ((action == "release" || action == "cancel") &&
+        SilentFor(Link(target->second, node), false) >= options_.node_timeout)
+      return -1;
     const auto reply = PeerControl(node, target->second, std::string(kAdmissionPath) + "/" + std::string(action) +
                                    "/" + attempt + "/" + std::to_string(slots));
     // An older listener's fallback response cannot authorize opening sessions.
     if ((reply.status == 200 || reply.status == 202) && reply.body != R"({"admission":1})") return 409;
+    if (blocked && reply.status == 202) {
+      const std::string_view snapshot = reply.admission_wait;
+      const auto split = snapshot.find(':');
+      const auto resource = snapshot.substr(0, split);
+      if (split != std::string_view::npos && (resource == "fifo" || resource == "memory" || resource == "slots")) {
+        int64_t ahead = 0;
+        const auto end = snapshot.data() + snapshot.size();
+        const auto [ptr, ec] = std::from_chars(snapshot.data() + split + 1, end, ahead);
+        if (ec == std::errc{} && ptr == end && ahead >= 0) *blocked = {std::string(resource), ahead};
+      }
+    }
     return reply.status;
   };
   auto grants = std::make_shared<PartReservations>(std::move(request));
-  grants->Acquire(parts, stop, replace);
+  AdmissionWait defaults;
+  grants->Acquire(parts, stop, recovery, wait ? *wait : defaults);
   grants->coordinator_pin = part_budget_.Pin({options_.node_name, attempt}, ClusterPartBudget::Clock::now(), true);
   if (!grants->coordinator_pin) throw Error(ErrorCode::kExecutionError, "the local distributed memory reservation expired before dispatch");
   return grants;
 }
 
-std::shared_ptr<void> ClusterRegistry::PinForwardedSession(const chargewire::Principal& principal) {
+std::shared_ptr<void> ClusterRegistry::PinForwardedSession(const chargewire::Principal& principal,
+                                                           std::stop_token& cancellation) {
   const auto* claim = principal.claims.if_contains(kAdmissionClaim);
   if (claim && !(claim->is_string() && claim->as_string() == "forwarded")) {
     if (claim->is_object()) {
       const auto* node = claim->as_object().if_contains("node");
       const auto* id = claim->as_object().if_contains("id");
       if (node && node->is_string() && id && id->is_string()) {
-        if (auto pin = part_budget_.Pin({std::string(node->as_string()), std::string(id->as_string())})) return pin;
+        if (auto pin = part_budget_.Pin({std::string(node->as_string()), std::string(id->as_string())},
+                                        ClusterPartBudget::Clock::now(), false, &cancellation))
+          return pin;
       }
     }
     throw Error(ErrorCode::kExecutionError, "no reserved stage slot is available for this plan attempt");
@@ -995,8 +1050,8 @@ ClusterMember ClusterRegistry::Self() const {
       if (live->second > 0) self.memory_limit_bytes = live->second;
     }
   }
-  self.fragment_slots = 0;
-  self.running_fragments = 0;
+  self.fragment_slots = part_budget_.capacity();
+  self.running_fragments = part_budget_.active();
   return self;
 }
 
@@ -2452,9 +2507,11 @@ std::vector<NodeStream> ClusterRegistry::AskAsStreams(const std::string& token, 
   }
   std::vector<std::thread> workers;
   workers.reserve(streams.size());
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
   for (NodeStream& stream : streams) {
-    stream.sql = LoggableSql(query.sql, kInternalSqlLimit);
-    stream.parameters = InternalParameters(query);
+    stream.sql = sql;
+    stream.parameters = parameters;
     if (!stream.error.empty()) continue;
     workers.emplace_back([this, &stream, &query, &token, partitions, progress, &stage] {
       try {
@@ -2520,10 +2577,12 @@ std::vector<HeldStatement> ClusterRegistry::HoldAs(const std::string& token, con
   }
   std::vector<std::thread> workers;
   workers.reserve(held.size());
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
   for (std::size_t i = 0; i < held.size(); ++i) {
     HeldStatement& one = held[i];
-    one.sql = LoggableSql(query.sql, kInternalSqlLimit);
-    one.parameters = InternalParameters(query);
+    one.sql = sql;
+    one.parameters = parameters;
     if (!one.error.empty()) continue;
     const int64_t partition = first_partition + static_cast<int64_t>(i);
     workers.emplace_back([this, &one, &query, &token, &serve_as_prefix, partition, progress] {
@@ -2713,9 +2772,13 @@ std::vector<NodeAnswer> ClusterRegistry::AskAs(const std::string& token, const I
       answers.push_back(std::move(answer));
     }
   }
+  // Every node receives the same statement. Redact it once even when the
+  // worker SQL includes the complete snapshot's list of file names.
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
   for (auto& answer : answers) {
-    answer.sql = LoggableSql(query.sql, kInternalSqlLimit);
-    answer.parameters = InternalParameters(query);
+    answer.sql = sql;
+    answer.parameters = parameters;
   }
   if (started) started(answers);
   std::stop_source siblings(std::nostopstate);

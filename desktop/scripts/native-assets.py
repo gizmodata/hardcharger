@@ -35,6 +35,7 @@ servers = list(stage.glob(f"*/bin/hardcharger-server{suffix}"))
 if len(servers) != 1:
     raise SystemExit("Expected exactly one server in the native archive")
 server = servers[0].resolve()
+client = server.parent / f"hardcharger{suffix}"
 root = Path(__file__).resolve().parents[2]
 expected_version = json.loads((root / "desktop/src-tauri/tauri.conf.json").read_text())["version"]
 reported = subprocess.check_output([str(server), "--version"], text=True).strip()
@@ -45,3 +46,4 @@ subprocess.run(["node", "scripts/prepare.mjs"], cwd=Path(__file__).resolve().par
 if os.getenv("GITHUB_ENV"):
     with open(os.environ["GITHUB_ENV"], "a") as output:
         output.write(f"HARDCHARGER_DESKTOP_TEST_SERVER={server}\n")
+        output.write(f"HARDCHARGER_DESKTOP_TEST_CLIENT={client}\n")

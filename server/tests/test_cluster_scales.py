@@ -1,7 +1,9 @@
 """The race against one node, joins with runtime filters, grouping and ranking on keys of any
 type, outer joins across the nodes and row-range splits of big Parquet files."""
 
+import json
 import re
+import shutil
 import time
 import uuid
 
@@ -204,11 +206,19 @@ def test_one_big_file_is_split_by_row_groups(three, tmp_path):
     write_parquet(path=path, rows=3000000)
     sql = f"SELECT g, count(*) AS n, sum(i) AS s, min(i) AS lo, max(i) AS hi FROM read_parquet('{path}') GROUP BY g ORDER BY g"
     client.execute(sql=BY_ROWS)
-    plan = explain(client, sql)
+    plan = explain(client=client, sql=sql)
     assert plan["would_distribute"] == "true", plan
     assert "read_parquet(...): 1 file shared out by row numbers cut at " in plan["placement"], plan
+    # A single worker statement can use the node's engine pool. The coordinator's
+    # two extra reservations are for lost shares, not extra parallel scans.
+    capacity = json.loads(s=plan["worker_capacity"])
+    assert capacity == {
+        "n0": {"base_slots": 1, "replacement_slots": 2, "engine_threads": 2},
+        "n1": {"base_slots": 1, "replacement_slots": 0, "engine_threads": 2},
+        "n2": {"base_slots": 1, "replacement_slots": 0, "engine_threads": 2},
+    }
     # Every node reads a run of the file's row groups, and the answer is one node's.
-    document = same_as_one_node(client, sql, BY_ROWS)
+    document = same_as_one_node(client=client, sql=sql, settings=BY_ROWS)
     assert len({f["node"] for f in document["distribution"]["fragments"]}) == 3, document
     # A run, not the file: each node's reader skips the row groups of the other nodes' ranges.
     scanned = []
@@ -224,15 +234,173 @@ def test_one_big_file_is_split_by_row_groups(three, tmp_path):
     assert groups > 30 and all(of == groups for _, of in scanned), scanned
     assert all(groups / 4 < one < groups / 2 for one, _ in scanned), scanned
     assert sum(one for one, _ in scanned) <= groups + 3, scanned
+    # No secondary predicate here, so the ranges predict the actual groups read.
+    expected = ", ".join(f"n{i}={one}" for i, (one, _) in enumerate(iterable=scanned))
+    assert f"scan read_parquet(...) (stage 0) row groups: {expected}\n" in plan["placement"]
+    client.execute(sql="SET GLOBAL threads = 4")
+    changed = json.loads(s=explain(client=client, sql=sql)["worker_capacity"])
+    capacity["n0"]["engine_threads"] = 4
+    assert changed == capacity
     # Rows, not aggregates of them: each is read by exactly one node.
     rows = f"SELECT i, g FROM read_parquet('{path}') WHERE i % 1000 = 7 ORDER BY i"
-    assert same_as_one_node(client, rows, BY_ROWS).get("distribution")
+    assert same_as_one_node(client=client, sql=rows, settings=BY_ROWS).get("distribution")
     # A statement that asks the reader for the row numbers itself is shared out by them too.
     numbered = (f"SELECT g, count(*) AS n, sum(file_row_number) AS s, max(file_row_number) AS hi "
                 f"FROM read_parquet('{path}', file_row_number = true) GROUP BY g ORDER BY g")
     client.execute(sql=BY_ROWS)
-    assert "shared out by row numbers" in explain(client, numbered)["placement"]
-    assert same_as_one_node(client, numbered, BY_ROWS).get("distribution")
+    assert "shared out by row numbers" in explain(client=client, sql=numbered)["placement"]
+    assert same_as_one_node(client=client, sql=numbered, settings=BY_ROWS).get("distribution")
+
+
+def test_file_lists_distinguish_paths_equal_under_the_default_collation(three, tmp_path):
+    """Two non-first tasks must never select the same file through different names."""
+    nodes, client = three
+    files = tmp_path / "accented"
+    files.mkdir()
+    for group, stem in enumerate(iterable=("e", "é", "è", "ê", "ë", "ě")):
+        source = tmp_path / "source.parquet"
+        write_parquet(path=source, rows=5000, columns=f"range AS i, {group} AS g")
+        source.rename(target=files / f"{stem}'雪-hardcharger_cluster_node().parquet")
+    sql = f"SELECT g, count(*) AS n, sum(i) AS total FROM read_parquet('{files}/*.parquet') GROUP BY g ORDER BY g"
+    sessions = [node.running.admin() for node in nodes]
+    try:
+        client.execute(sql="SET hardcharger.ndv_estimates=false")
+        for collation in (None, "nocase", "noaccent"):
+            if collation:
+                for session in sessions:
+                    session.execute(sql=f"SET GLOBAL default_collation='{collation}'")
+            doc = same_as_one_node(client=client, sql=sql, settings=BY_ROWS)
+            fragments = doc["distribution"]["fragments"]
+            assert len(fragments) == 3
+            fragment = fragments[0]
+            assert 'filename COLLATE "binary" IN' in fragment["sql"]
+            assert "雪" not in fragment["sql"]
+            assert sum("雪" in p["value"] for p in fragment["parameters"]) == 4
+    finally:
+        for session in sessions:
+            session.close()
+            session.client.close()
+
+
+@pytest.mark.parametrize(argnames="ducklake", argvalues=[False, True])
+def test_large_file_ranges_prune_before_open_under_nocase(three, tmp_path, launcher, ducklake):
+    nodes, client = three
+    source = tmp_path / "source.parquet"
+    write_parquet(path=source, rows=100)
+    files = tmp_path / "many"
+    files.mkdir()
+    for i in range(1056):
+        prefix = "Z" if i % 2 else "a"
+        shutil.copyfile(src=source, dst=files / f"{prefix}'雪-hardcharger_cluster_node()-{i:04d}.parquet")
+    table = f"read_parquet('{files}/*.parquet')"
+    if ducklake:
+        attach = f"ATTACH 'ducklake:{tmp_path / 'many.ducklake'}' AS lake"
+        writer = launcher.start(args=["--init-sql-commands", "SET threads=2"])
+        setup = writer.admin()
+        setup.execute(sql=attach)
+        setup.execute(sql="CREATE TABLE lake.main.weather(i BIGINT, g BIGINT)")
+        setup.execute(sql=f"CALL ducklake_add_data_files('lake','weather','{files}/*.parquet', schema => 'main')")
+        setup.execute(sql="DETACH lake")
+        writer.stop()
+        table = "lake.main.weather"
+    sql = f"SELECT g, sum(i) AS s, count(*) AS n FROM {table} GROUP BY g ORDER BY g"
+    sessions = [node.running.admin() for node in nodes]
+    try:
+        for session in sessions:
+            if ducklake:
+                session.execute(sql=attach + " (READ_ONLY)")
+            session.execute(sql="SET GLOBAL default_collation='nocase'; SET hardcharger.distribution='off'")
+        client.execute(sql=BY_ROWS + "; SET hardcharger.ndv_estimates=false")
+        plan = explain(client=client, sql=sql)
+        fragment = plan["fragment_sql"]
+        assert plan["would_distribute"] == "true"
+        assert 'filename COLLATE "binary" <' in fragment and 'filename COLLATE "binary" IN' not in fragment
+        doc = same_as_one_node(client=client, sql=sql, settings=BY_ROWS)
+        actual = doc["distribution"]["fragments"][0]
+        assert "雪" not in actual["sql"]
+        parameters = {p["name"]: p["value"] for p in actual["parameters"]}
+        assert sum("雪" in path for path in parameters.values()) == 2
+        for session in sessions:
+            profile = session.rows(sql="EXPLAIN ANALYZE " + actual["sql"], parameters=parameters)
+            text = "\n".join(str(object=v) for row in profile for v in row.values())
+            read = re.findall(pattern=r"Total Files Read:\s*(\d+)", string=text)
+            if ducklake:
+                assert read == ["352"]
+                assert re.findall(pattern=r"Total Files Skipped:\s*(\d+)", string=text) == ["704"]
+            else:
+                # A reader can open the first file for its schema as well as its 352 assigned files.
+                assert len(read) == 1 and 352 <= int(read[0]) <= 353, read
+    finally:
+        for session in sessions:
+            session.close()
+            session.client.close()
+
+
+def test_equal_row_cuts_are_reported_for_each_scan(three, tmp_path):
+    _, client = three
+    path = tmp_path / "same.parquet"
+    write_parquet(path=path, rows=600000)
+    client.execute(sql=BY_ROWS)
+    sql = (f"SELECT sum(i) FROM (SELECT i FROM read_parquet('{path}') UNION ALL "
+           f"SELECT i + 1 FROM read_parquet('{path}')) u")
+    plan = explain(client=client, sql=sql)
+    # Both scans use the same file and cuts. A map keyed by the first cut loses one.
+    assert plan["placement"].count("1 file shared out by row numbers cut at ") == 2
+    assert plan["placement"].count("row groups: n0=") == 2
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+
+
+def test_shared_join_ranges_need_two_eligible_sources(three, tmp_path):
+    _, client = three
+    # Six files allow two samples per worker. A single file on the other
+    # side of the join rules out shared ranges before opening any footers.
+    with duckdb.connect() as writer:
+        for part in range(6):
+            writer.execute(query=f"COPY (SELECT range AS i FROM range({part * 10000}, {(part + 1) * 10000})) "
+                                 f"TO '{tmp_path / f'part-{part}.parquet'}' (FORMAT PARQUET)")
+        writer.execute(query=f"COPY (SELECT range AS i FROM range(60000)) "
+                             f"TO '{tmp_path / 'small.parquet'}' (FORMAT PARQUET)")
+    client.execute(sql=BY_ROWS)
+    parts = f"read_parquet('{tmp_path / 'part-*.parquet'}')"
+    small = f"read_parquet('{tmp_path / 'small.parquet'}')"
+    sql = f"SELECT sum(a.i) FROM {parts} a JOIN {small} b ON a.i=b.i"
+    assert "skipped bounds lookup for a single eligible source" in explain(client=client, sql=sql)["placement"]
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+    # A third source can use matching cuts even though the second cannot.
+    joined = sql + f" JOIN {parts} c ON c.i=a.i"
+    assert "2 of 3 sources can be read in key ranges" in explain(client=client, sql=joined)["placement"]
+    assert same_as_one_node(client=client, sql=joined, settings=BY_ROWS).get("distribution")
+
+
+def test_join_columns_share_a_footer_sample_but_keep_their_own_bounds(three, tmp_path):
+    _, client = three
+    # The last file has only NULLs in the second column. Its name also
+    # exercises SQL quoting and the delimiter used for packed bounds.
+    other = '"offset\'#value"'
+    with duckdb.connect() as writer:
+        for part in range(6):
+            writer.execute(query=f"COPY (SELECT range AS i, CASE WHEN range < 25000 THEN range + 50001 END AS {other} "
+                                 f"FROM range({part * 5000}, {(part + 1) * 5000})) "
+                                 f"TO '{tmp_path / f'part-{part}.parquet'}' (FORMAT PARQUET)")
+    source = f"read_parquet('{tmp_path / 'part-*.parquet'}')"
+    sql = (f"SELECT sum(a.i) FROM {source} a JOIN {source} b ON a.i=b.i "
+           f"JOIN {source} c ON a.{other}=c.{other}")
+    client.execute(sql=BY_ROWS)
+    placement = explain(client=client, sql=sql)["placement"]
+    assert placement.count("one sample of 6 Parquet footers requested for 2 join columns") == 1
+    assert ".i: 2 of 2 sources can be read in key ranges cut at 10000, 20000" in placement
+    assert ".offset'#value: 2 of 2 sources can be read in key ranges cut at 60001, 70001" in placement
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
+    # A seventh file lacks the second column. Refuse that column alone.
+    with duckdb.connect() as writer:
+        writer.execute(query=f"COPY (SELECT range AS i FROM range(30000, 35000)) "
+                             f"TO '{tmp_path / 'part-6.parquet'}' (FORMAT PARQUET)")
+    sql = sql.replace(source, f"read_parquet('{tmp_path / 'part-*.parquet'}', union_by_name=true)")
+    placement = explain(client=client, sql=sql)["placement"]
+    assert "one sample of 7 Parquet footers requested for 2 join columns" in placement
+    assert ".i: 2 of 2 sources can be read in key ranges cut at 15000, 25000" in placement
+    assert ".offset'#value: no key ranges, fewer than two of its sources have every file's bounds of it (0 of 2)" in placement
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
 
 
 def test_a_files_footer_is_read_once_for_its_plans(three, tmp_path):
@@ -329,26 +497,28 @@ def test_files_that_row_numbers_cannot_share_out_are_read_whole(three, tmp_path)
     for path in (whole, own):
         sql = select.format(path)
         client.execute(sql=BY_ROWS)
-        plan = explain(client, sql)
+        plan = explain(client=client, sql=sql)
         assert plan["would_distribute"] == "false" and plan["reason"] == "nothing in it can be shared out over the nodes", plan
-        assert same_as_one_node(client, sql, one_node).get("distribution") is None
+        assert plan["worker_capacity"] is None
+        assert same_as_one_node(client=client, sql=sql, settings=one_node).get("distribution") is None
     # Six files alike over three nodes are shared out whole, two to a node: no footer is read to plan it.
     for f in range(6):
         write_parquet(path=tmp_path / f"even-{f}.parquet", rows=200000, columns=f"range + {f * 200000} AS i, range % 7 AS g")
     sql = select.format(tmp_path / "even-*.parquet")
     client.execute(sql=BY_ROWS)
-    plan = explain(client, sql)
+    plan = explain(client=client, sql=sql)
     assert plan["would_distribute"] == "true" and "row numbers" not in plan["placement"], plan
+    assert "scan read_parquet(...) (stage 0) files: n0=2, n1=2, n2=2\n" in plan["placement"]
     assert "filename" in plan["fragment_sql"] and "file_row_number" not in plan["fragment_sql"], plan
-    assert same_as_one_node(client, sql, BY_ROWS).get("distribution")
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
     # Three of them and one with twice their rows together, which would be most of one node's work: by row numbers.
     write_parquet(path=tmp_path / "most.parquet", rows=1200000, columns="range + 1200000 AS i, range % 7 AS g")
     listed = ", ".join(f"'{tmp_path / name}'" for name in ("even-0.parquet", "even-1.parquet", "even-2.parquet", "most.parquet"))
     sql = select.replace("'{}'", "[" + listed + "]")
     client.execute(sql=BY_ROWS)
-    plan = explain(client, sql)
+    plan = explain(client=client, sql=sql)
     assert "read_parquet(...): 4 files shared out by row numbers cut at " in plan["placement"], plan
-    assert same_as_one_node(client, sql, BY_ROWS).get("distribution")
+    assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
     # A footer is a read at plan time: 16 files' are read (or two for each node), not 17's.
     for f in range(16):
         write_parquet(path=tmp_path / f"many-{f:02d}.parquet", rows=20000, columns=f"range + {2400000 + f * 20000} AS i, range % 7 AS g")
@@ -356,10 +526,10 @@ def test_files_that_row_numbers_cannot_share_out_are_read_whole(three, tmp_path)
     for count, by_rows in ((17, False), (16, True)):
         sql = select.replace("'{}'", "[" + ", ".join(f"'{tmp_path / name}'" for name in names[:count]) + "]")
         client.execute(sql=BY_ROWS)
-        plan = explain(client, sql)
+        plan = explain(client=client, sql=sql)
         assert plan["would_distribute"] == "true", plan
         assert (f"read_parquet(...): {count} files shared out by row numbers cut at " in plan["placement"]) == by_rows, (count, plan)
-        assert same_as_one_node(client, sql, BY_ROWS).get("distribution")
+        assert same_as_one_node(client=client, sql=sql, settings=BY_ROWS).get("distribution")
 
 
 def test_default_race_avoids_a_large_residual_anti_join_build(launcher, tmp_path):

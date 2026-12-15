@@ -40,8 +40,15 @@ uv run --with ds-store==1.3.3 python scripts/create-dmg.py \
 ```
 
 On Windows, `npm run desktop:build -- --bundles msi` builds the installer. Run native builds
-and tests on each architecture; the first preview targets macOS Apple silicon and Windows
-x64/Arm64. Linux packaging and testing are follow-up work.
+and tests on each architecture. For Linux x86-64 and Arm64 use Ubuntu 22.04 and the
+dependencies listed in `.github/workflows/desktop.yml`. Run
+`npm run desktop:build -- --bundles deb,appimage` to create native packages. The Tauri
+bundler adds the GTK, WebKitGTK and AppIndicator dependencies automatically.
+Test each package under an ordinary account with no running server on port 31337 using
+`dbus-run-session -- xvfb-run -a bash scripts/smoke-linux.sh /absolute/path/to/executable`.
+The script uses Openbox without a tray and a temporary data directory. It starts the
+bundled server, opens and closes the SQL workspace, checks zoom in both windows, then
+minimizes the dashboard, reopens the existing instance and verifies a clean shutdown.
 
 ## Behavior and boundaries
 
@@ -79,7 +86,7 @@ x64/Arm64. Linux packaging and testing are follow-up work.
   page sees them, by the character the layout types, so they work in the SQL editor and type
   nothing; the View menu (Bigger, Smaller, Actual Size) shows them and is the mouse's way, and
   Settings has a Text size control. macOS's Accessibility Text size can't be read by apps, so
-  it isn't followed.
+  it isn't followed. Linux handles Ctrl+=, Ctrl+− and Ctrl+0 through GTK in each webview.
 - **Connect from another computer** has Web UI, Python/ADBC, JDBC, CLI and JavaScript
   tabs with copyable examples generated from the saved endpoint and TLS mode. Examples
   use Hardcharger URI schemes and client credential environment variables; saved secrets
@@ -107,13 +114,15 @@ x64/Arm64. Linux packaging and testing are follow-up work.
   only `Hardcharger-local-CA.crt`, never `server.key`. Clients can trust that public CA;
   the CLI also accepts `--tls-roots /path/to/Hardcharger-local-CA.crt`, or the explicit
   `--tls-skip-verify` option for temporary development tests. System trust is never
-  changed automatically. Open SQL workspace offers an approval prompt when its generated
-  CA is not yet trusted, showing the CA fingerprint and server address. **Trust CA and
+  changed automatically. Open SQL workspace shows the CA fingerprint and server address
+  when the generated CA is not yet trusted. **Trust CA and
   open workspace** requests user-domain SSL trust for that address on macOS, or opens
   Windows' current-user Root certificate import wizard, then retries the workspace.
-  Cancel leaves trust unchanged. Linux uses its certificate manager and a retry button.
-  Only the selected server's generated CA can be imported; its actual certificate bytes,
-  chain and fingerprint must match the prompt. Connection failures and invalid TLS names
+  On Linux Preview, choose **Show certificate** and ask an administrator to verify
+  the fingerprint and review `Hardcharger-local-CA.crt` for manual installation.
+  **Retry workspace** checks trust again. Hardcharger cannot install a CA on Linux.
+  On macOS and Windows, import requires the selected server's generated CA, whose
+  certificate bytes, chain and fingerprint must match the prompt. Connection failures and invalid TLS names
   or expiry do not offer a trust override. Regeneration requires trusting the new CA.
 - **Open SQL workspace** opens the server's actual `/ui/` in its own window, automatically
   signed in using the same token handoff contract as iOS. The query interface is not
@@ -127,8 +136,8 @@ x64/Arm64. Linux packaging and testing are follow-up work.
   A confirmed workspace close also closes its inspectors, awaiting their own cleanup
   before the workspace is destroyed. A disconnected or unresponsive view has a bounded
   close deadline; the server's idle eviction remains the fallback for unreachable sessions.
-- Closing the dashboard hides it and leaves the server and bull-head menu-bar/tray icon
-  running. The icon and Dock/Start-menu shortcut reopen the app. **Quit Hardcharger** drains
+- Closing the dashboard hides it on macOS and Windows and minimizes it on Linux so it
+  remains accessible even without an AppIndicator host. The server keeps running. The icon and Dock/Start-menu shortcut reopen the app. **Quit Hardcharger** drains
   running queries and stops the child before exiting. Stop/restart closes the query window.
 - Launch at login is opt-in and starts quietly using `--background`.
 - The app's identifier is `com.gizmodata.hardcharger.desktop`, and its database, log, and
@@ -145,10 +154,16 @@ x64/Arm64. Linux packaging and testing are follow-up work.
   sign the packages with the `TAURI_SIGNING_PRIVATE_KEY` secret (desktop.yml), and
   `.github/scripts/updater_feed.py` verifies them before the release job writes the feed.
   `HARDCHARGER_DESKTOP_UPDATE_FEED` points the app at another feed for testing; its packages
-  must still carry a valid signature.
+  must still carry a valid signature. On Linux, installing a signed `.deb`
+  updates system files. The updater requests administrator privileges with
+  `pkexec` and can fall back to `sudo`. Administrators manage CA trust separately.
 - Settings groups, option names, defaults, and descriptions come from the bundled server's
   `--print-options-json`. Custom values are type-checked before saving; the server performs
   semantic validation at its next start. Settings can change while the server is stopped.
+- In the `duckdb` option enter one startup setting per line, for example `threads=4`
+  and `preserve_insertion_order=false`. YAML import accepts a `duckdb` mapping or
+  a list of assignments. Export uses the list form. The bundled server provides
+  the supported names and validates the values when it opens the database.
 - Standalone / Join changes `cluster_enabled`, preserving the saved cluster fields and
   credential-store key. Disabled cluster settings survive YAML import/export and app
   reloads; re-enabling validates membership/transport before joining on the next start.
@@ -158,7 +173,7 @@ x64/Arm64. Linux packaging and testing are follow-up work.
   include the port and custom public server options, and omit secrets. Importing an export
   retains existing saved secrets. Desktop-only preferences such as launch at login are not
   server YAML options.
-- Sensitive options use macOS Keychain or Windows Credential Manager. Native APIs return
+- Sensitive options use macOS Keychain, Windows Credential Manager or Linux Secret Service. Native APIs return
   a placeholder, not a stored secret. Secret values enter the child environment, not its
   command line or generated YAML. Preferences and generated server YAML use private files.
 - The preview owns the local listener, built-in web UI, local administrator credential,
@@ -182,12 +197,16 @@ npm test
 cd src-tauri
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
-HARDCHARGER_DESKTOP_TEST_SERVER=/absolute/path/to/bin/hardcharger-server cargo test --locked
+HARDCHARGER_DESKTOP_TEST_SERVER=/absolute/path/to/bin/hardcharger-server \
+HARDCHARGER_DESKTOP_TEST_CLIENT=/absolute/path/to/bin/hardcharger cargo test --locked
+cargo test --locked --release workspace_passwords::tests::only_the_workspace_on_its_origin_reaches_the_commands -- --exact
 ```
 
-The native lifecycle test uses a real server and CLI: port collisions, custom configuration,
-unknown/managed options, authenticated SQL, a write surviving shutdown/restart, and port
-release. Browser tests cover the blue controller, themes, navigation, minimum width, and
+Use a CLI built with the web UI embedded. The workspace test launches that CLI, loads
+the UI over loopback and checks that stopping the workspace releases its port. The
+server lifecycle tests cover port collisions, custom configuration, unknown and managed
+options, authenticated SQL, a write surviving a restart and port release.
+Browser tests cover the blue controller, themes, navigation, minimum width, and
 typed YAML import/export with secret omission. `npm run dev` with `?preview=1` is a clearly
 labeled **design preview**, with sample status and native controls disabled; it generates
 `artifacts/desktop-light.png` and `desktop-dark.png` during tests.

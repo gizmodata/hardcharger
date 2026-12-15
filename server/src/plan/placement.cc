@@ -2,23 +2,24 @@
 
 #include <duckdb/common/type_visitor.hpp>
 #include <duckdb/main/client_context.hpp>
+#include <duckdb/main/settings.hpp>
+#include <duckdb/parallel/task_scheduler.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/bound_expression_sql_exporter.hpp>
+#include <duckdb/planner/column_binding_map.hpp>
 #include <duckdb/planner/expression/bound_aggregate_expression.hpp>
 #include <duckdb/planner/expression/bound_cast_expression.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression/bound_window_expression.hpp>
-#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/filter/conjunction_filter.hpp>
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/filter/optional_filter.hpp>
-#include <duckdb/planner/column_binding_map.hpp>
-#include <duckdb/storage/statistics/string_stats.hpp>
 #include <duckdb/planner/operator/logical_comparison_join.hpp>
 #include <duckdb/planner/operator/logical_cteref.hpp>
-#include <duckdb/parallel/task_scheduler.hpp>
 #include <duckdb/planner/operator/logical_distinct.hpp>
 #include <duckdb/planner/operator/logical_expression_get.hpp>
 #include <duckdb/planner/operator/logical_limit.hpp>
@@ -28,7 +29,7 @@
 #include <duckdb/planner/operator/logical_top_n.hpp>
 #include <duckdb/planner/operator/logical_window.hpp>
 #include <duckdb/planner/planner.hpp>
-#include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/storage/statistics/string_stats.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -141,6 +142,14 @@ bool HashesByValue(const dd::LogicalType& type) {
   return !dd::TypeVisitor::Contains(type, [](const dd::LogicalType& child) {
     return child.id() == dd::LogicalTypeId::MAP || child.id() == dd::LogicalTypeId::UNION || child.id() == dd::LogicalTypeId::VARIANT;
   });
+}
+
+// A binary set operation compares rows using null-safe equality. A collation
+// from either child could equate strings with different hashes. Keep nested
+// values on the existing route too, since fields may carry collations.
+bool BinarySetColumn(const dd::LogicalType& type) {
+  return !type.IsNested() && HashesByValue(type) &&
+         (type.id() != dd::LogicalTypeId::VARCHAR || dd::StringType::GetCollation(type).empty());
 }
 
 double EstimatedRows(const dd::LogicalOperator& op) {
@@ -372,6 +381,12 @@ class Placer {
   StagePlan Run(OptimizedPlan& plan);
 
  private:
+  const dd::LogicalOperator* UncertainSemiGroups() const;
+  // Re-estimate the inputs of exactly one uncertain aggregate.
+  // Keep counted filters, other branches and the original memory bounds.
+  std::set<const dd::LogicalOperator*> rechecked_;
+  bool hashed_input_ = false;
+  void Recheck(const dd::LogicalOperator& op);
   bool On(const char* rule) const { return options_.tasks > 1 && !options_.off.count(rule); }
   // The optimizer's estimate of an operator's rows, or the one the placement uses instead (an
   // aggregate whose groups are guessed).
@@ -463,9 +478,9 @@ class Placer {
     return moved / rates_.exchange_bytes_per_s;
   }
 
-  std::vector<Alt> Place(dd::LogicalOperator& op);
+  std::vector<Alt> Place(dd::LogicalOperator& op, bool align_distinct = false);
   std::vector<Alt> Scan(dd::LogicalGet& get);
-  std::vector<Alt> RowLocal(dd::LogicalOperator& op);
+  std::vector<Alt> RowLocal(dd::LogicalOperator& op, bool align_distinct);
   std::vector<Alt> Aggregate(dd::LogicalAggregate& aggregate);
   std::vector<Alt> Join(dd::LogicalOperator& op);
   // A join side's alternatives, as exchange inputs only where DuckDB misjudges its rows and an
@@ -473,10 +488,11 @@ class Placer {
   std::vector<Alt> AsInputs(dd::LogicalOperator& side_op, std::vector<Alt> alts, const std::vector<Alt>& others);
   std::vector<Alt> Limit(dd::LogicalOperator& op);
   std::vector<Alt> Window(dd::LogicalWindow& window);
-  std::vector<Alt> Distinct(dd::LogicalDistinct& distinct);
+  std::vector<Alt> Distinct(dd::LogicalDistinct& distinct, bool align_distinct);
+  std::vector<Alt> Except(dd::LogicalOperator& op);
   std::vector<Alt> Union(dd::LogicalOperator& op);
   std::vector<Alt> Values(dd::LogicalOperator& op);
-  std::vector<Alt> AllSingle(dd::LogicalOperator& op);
+  std::vector<Alt> AllSingle(dd::LogicalOperator& op, const std::vector<std::vector<Alt>>& inputs = {});
 
   // Enforcers: the alternative `alt` of `op` under another distribution, when it can be had.
   std::optional<Alt> ToSingle(const Alt& alt, dd::LogicalOperator& op);
@@ -810,7 +826,7 @@ std::optional<Alt> Placer::BestResult(const std::vector<Alt>& alts, dd::LogicalO
 // ---------------------------------------------------------------------------------------------
 // Operators
 
-std::vector<Alt> Placer::AllSingle(dd::LogicalOperator& op) {
+std::vector<Alt> Placer::AllSingle(dd::LogicalOperator& op, const std::vector<std::vector<Alt>>& inputs) {
   Alt out;
   // For a caller that insists on the tasks (PlacementOptions::across): when the cheapest
   // inputs leave all the work here, the same with the one input whose work on the tasks
@@ -821,7 +837,8 @@ std::vector<Alt> Placer::AllSingle(dd::LogicalOperator& op) {
   double swap_more = 0;
   for (size_t i = 0; i < op.children.size(); i++) {
     auto& child = *op.children[i];
-    const auto alts = Place(child);
+    const auto placed = inputs.empty() ? Place(child) : std::vector<Alt>{};
+    const auto& alts = inputs.empty() ? placed : inputs[i];
     auto single = BestSingle(alts, child);
     if (!single) throw NotPlaced("no placement for " + dd::LogicalOperatorToString(child.type));
     if (options_.across && !single->fragment.across) {
@@ -1012,10 +1029,10 @@ std::vector<Alt> Placer::Scan(dd::LogicalGet& get) {
 }
 
 // Filters and projections: each row on its own, wherever it is.
-std::vector<Alt> Placer::RowLocal(dd::LogicalOperator& op) {
+std::vector<Alt> Placer::RowLocal(dd::LogicalOperator& op, bool align_distinct) {
   std::vector<Alt> alts;
   const bool is_volatile = Volatile(op);
-  auto placed = Place(*op.children[0]);
+  auto placed = Place(*op.children[0], align_distinct);
   if (op.type == dd::LogicalOperatorType::LOGICAL_PROJECTION) {
     auto& projection = op.Cast<dd::LogicalProjection>();
     for (size_t i = 0; i < projection.expressions.size(); ++i) {
@@ -1122,7 +1139,9 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
   // two sums) 163-175 ms against 96-101 ms. Where some group column's distinct count is known,
   // the groups are at least as many as it gives alone (TPC-H Q10: the customer key among text
   // columns), and that is the fewer of the two.
-  const double estimated = EstimatedRows(aggregate);
+  const double estimated = rechecked_.count(&aggregate) && estimates_.optimizer_rows.count(&aggregate)
+                               ? estimates_.optimizer_rows.at(&aggregate)
+                               : EstimatedRows(aggregate);
   const bool guessed = !aggregate.groups.empty() && !estimates_.counted_groups.count(&aggregate);
   std::vector<double> scenarios = {estimated};
   // At least as many groups as a group column whose distinct count is known gives alone.
@@ -1169,10 +1188,14 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
   // What the groups held where `dist` puts them are over the node's memory (one state, with no
   // groups, is nothing). With as many groups as the optimizer says, guessed or not: taking them
   // to be few is a bet on time, and a node that cannot hold them fails the statement.
-  auto held = [&](const Distribution& dist, const std::function<double(double)>& rows) {
-    return aggregate.groups.empty() ? 0 : Spill(dist, rows(estimated), group_bytes);
+  auto held = [&](const Distribution& dist, bool partial = false) {
+    if (aggregate.groups.empty()) return 0.0;
+    // A less expensive estimate must not suppress an expected spill. A
+    // partial group fits at most once per task and once per input row.
+    const double groups = std::max(estimated, EstimatedRows(aggregate));
+    const double input = rechecked_.empty() ? in : std::max(in, EstimatedRows(child));
+    return Spill(dist, partial ? options_.tasks * std::min(groups, input * Share()) : groups, group_bytes);
   };
-  auto all = [](double groups) { return groups; };
   std::vector<Alt> alts;
   // Complete in each task: rows of a group are all in one task.
   auto local = [&](Alt alt) -> std::optional<Alt> {
@@ -1183,7 +1206,7 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
     }
     alt.dist.keys = std::move(mapped);
     alt.cost += mean([&](double groups) { return Work(alt.dist, in, per_input_row(groups * per_task)); });
-    Hold(alt, held(alt.dist, all));
+    Hold(alt, held(alt.dist));
     return alt;
   };
   // After an exchange by the groups the keys are the groups themselves, plain columns or not.
@@ -1201,7 +1224,7 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
       Alt out = alt;
       if (out.dist.kind == Kind::kReplicated && Volatile(aggregate)) continue;
       out.cost += mean([&](double groups) { return Work(out.dist, in, per_input_row(groups)); });
-      Hold(out, held(out.dist, all));
+      Hold(out, held(out.dist));
       Keep(alts, AfterHolding(std::move(out)));
       continue;
     }
@@ -1211,14 +1234,14 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
       Alt partial = alt;
       partial.cost += mean([&](double groups) { return Work(alt.dist, in, per_input_row(std::min(groups, in * per_task))); });
       // Each task holds its rows' groups; then the asking node, or the tasks again, all of them.
-      Hold(partial, held(alt.dist, states));
+      Hold(partial, held(alt.dist, true));
       Alt out = Closed(partial, aggregate, Output::kGather, Pending::What::kPartialAggregate);
       out.fragment.boundaries[0].what = Boundary::What::kFinal;
       out.cost += mean([&](double groups) {
         return GatherSeconds(states(groups) * group_bytes) + (options_.combine_states ? states(groups) * rates_.gathered_state : 0) +
                Work(Gathered(), states(groups), per_row(groups));
       });
-      Hold(out, held(Distribution{}, all));
+      Hold(out, held(Distribution{}));
       Keep(alts, std::move(out));
       // In two phases: the states go to the task of their groups (they cross an exchange as
       // they are), each task finishes its groups. Bounded whatever the groups: few groups are
@@ -1230,7 +1253,7 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
         hashed.cost += mean([&](double groups) {
           return HashSeconds(states(groups) * group_bytes, false) + Work(hashed.dist, states(groups), per_row(groups * per_task));
         });
-        Hold(hashed, held(hashed.dist, all));
+        Hold(hashed, held(hashed.dist));
         Keep(alts, std::move(hashed));
       }
     }
@@ -1239,13 +1262,13 @@ std::vector<Alt> Placer::Aggregate(dd::LogicalAggregate& aggregate) {
       if (auto hashed = ToHash(alt, child, Pointers(aggregate.groups), false)) {
         by_groups(*hashed);
         hashed->cost += mean([&](double groups) { return Work(hashed->dist, in, per_input_row(groups * per_task)); });
-        Hold(*hashed, held(hashed->dist, all));
+        Hold(*hashed, held(hashed->dist));
         Keep(alts, std::move(hashed));
       }
     }
     if (auto single = ToSingle(alt, child)) {
       single->cost += mean([&](double groups) { return Work(single->dist, in, per_input_row(groups)); });
-      Hold(*single, held(single->dist, all));
+      Hold(*single, held(single->dist));
       Keep(alts, AfterHolding(std::move(*single)));
     }
   }
@@ -1354,7 +1377,8 @@ std::optional<Alt> Placer::Joined(const dd::LogicalOperator& op, dd::JoinType ty
              Work(out.dist, Rows(op), rates_.row);
   // The hash table is held where the right side's rows are.
   out.spill = left.spill + right.spill;
-  Hold(out, Spill(right.dist, build_rows, RowBytes(*op.children[1])));
+  const double held = rechecked_.empty() ? build_rows : std::max(build_rows, EstimatedRows(*op.children[1]));
+  Hold(out, Spill(right.dist, held, RowBytes(*op.children[1])));
   // The two sides' stages run at once.
   out.latency = std::max(left.latency, right.latency);
   return out;
@@ -1774,12 +1798,28 @@ std::vector<Alt> Placer::Window(dd::LogicalWindow& window) {
   return alts;
 }
 
-std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct) {
+std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct, bool align_distinct) {
   auto& child = *distinct.children[0];
   const bool plain = distinct.distinct_type == dd::DistinctType::DISTINCT && !distinct.order_by;
+  // EXCEPT may need the DISTINCT rows on the same task as matching rows
+  // from its other side. Repartition before dropping duplicates. Each task
+  // then has every occurrence of a row, including any NULLs in that row.
+  const bool align =
+      align_distinct && plain && On("local") &&
+      std::all_of(distinct.distinct_targets.begin(), distinct.distinct_targets.end(), [](const auto& target) {
+        return target->GetExpressionClass() == dd::ExpressionClass::BOUND_COLUMN_REF &&
+               BinarySetColumn(target->GetReturnType());
+      });
   std::vector<Alt> alts;
   for (const auto& alt : Place(child)) {
     if (alt.dist.Partitioned()) {
+      if (align) {
+        if (auto hashed = ToHash(alt, child, Pointers(distinct.distinct_targets), true)) {
+          hashed->cost += Work(hashed->dist, Rows(child), rates_.build_row);
+          Hold(*hashed, Spill(hashed->dist, Rows(distinct), RowBytes(distinct)));
+          Keep(alts, std::move(*hashed));
+        }
+      }
       if (On("local") && KeysWithin(alt.dist, Images(distinct.distinct_targets))) {
         Alt out = alt;
         out.cost += Work(out.dist, Rows(child), rates_.build_row);
@@ -1790,7 +1830,11 @@ std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct) {
         Alt partial = alt;
         partial.cost += Work(alt.dist, Rows(child), rates_.build_row);
         const double sent = std::min(Rows(distinct) * options_.tasks, Rows(child));
-        Hold(partial, Spill(alt.dist, sent, RowBytes(distinct)));
+        const double held =
+            rechecked_.empty()
+                ? sent
+                : std::max(sent, std::min(EstimatedRows(distinct) * options_.tasks, EstimatedRows(child)));
+        Hold(partial, Spill(alt.dist, held, RowBytes(distinct)));
         Alt out = Closed(partial, distinct, Output::kGather);
         out.fragment.boundaries[0].op = &child;
         out.cost += GatherSeconds(sent * RowBytes(distinct)) + Work(Gathered(), sent, rates_.build_row);
@@ -1810,6 +1854,56 @@ std::vector<Alt> Placer::Distinct(dd::LogicalDistinct& distinct) {
     }
   }
   if (alts.empty()) throw NotPlaced("no placement for a DISTINCT");
+  return alts;
+}
+
+std::vector<Alt> Placer::Except(dd::LogicalOperator& op) {
+  if (!On("except") || op.Cast<dd::LogicalSetOperation>().setop_all || !On("colocated") || !On("hash") ||
+      !On("local") || op.children.size() != 2 || op.types.empty())
+    return AllSingle(op);
+  if (!dd::Settings::Get<dd::DefaultCollationSetting>(context_).empty() ||
+      !std::all_of(op.types.begin(), op.types.end(), BinarySetColumn))
+    return AllSingle(op);
+  for (auto& child : op.children) {
+    if (child->types != op.types || !std::all_of(child->types.begin(), child->types.end(), BinarySetColumn))
+      return AllSingle(op);
+  }
+  // Plan each child once, even for a chain of EXCEPTs. Keep the asking
+  // node's alternatives alongside the fully partitioned one.
+  std::vector<std::vector<Alt>> inputs;
+  for (auto& child : op.children) inputs.push_back(Place(*child, true));
+  auto alts = AllSingle(op, inputs);
+  Alt out;
+  out.dist.kind = Kind::kHash;
+  const auto output = op.GetColumnBindings();
+  if (output.size() != op.types.size()) return alts;
+  for (size_t k = 0; k < output.size(); ++k) out.dist.keys.push_back({KeyColumn{output[k], op.types[k].ToString()}});
+  // Both sides must hash all output columns in the same order and type.
+  // An optimizer's compressed representation isn't enough to align them.
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const auto bindings = op.children[i]->GetColumnBindings();
+    if (bindings.size() != output.size()) return alts;
+    const Alt* best = nullptr;
+    for (const auto& alt : inputs[i]) {
+      if (alt.dist.kind != Kind::kHash || alt.dist.keys.size() != bindings.size() || alt.fragment.Pinned()) continue;
+      bool aligned = true;
+      for (size_t k = 0; k < bindings.size(); ++k) {
+        const auto* have = Find(alt.dist.keys[k], bindings[k]);
+        if (!have || !have->exact || have->hashed_as != out.dist.keys[k].front().hashed_as) {
+          aligned = false;
+          break;
+        }
+      }
+      if (aligned && (!best || alt.Total() < best->Total())) best = &alt;
+    }
+    if (!best) return alts;
+    out.cost += best->cost + Work(best->dist, Rows(*op.children[i]), rates_.build_row);
+    out.spill += best->spill;
+    out.latency = std::max(out.latency, best->latency);
+    out.dist.busiest = std::max(out.dist.busiest, best->dist.busiest);
+    Merge(out.fragment, best->fragment);
+  }
+  Keep(alts, std::move(out));
   return alts;
 }
 
@@ -1953,7 +2047,7 @@ double Placer::RowBytes(const dd::LogicalOperator& op) const {
   return std::max(bytes, 1.0);
 }
 
-std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
+std::vector<Alt> Placer::Place(dd::LogicalOperator& op, bool align_distinct) {
   switch (op.type) {
     case dd::LogicalOperatorType::LOGICAL_GET:
       return Scan(op.Cast<dd::LogicalGet>());
@@ -1982,7 +2076,7 @@ std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
       return Values(op);
     case dd::LogicalOperatorType::LOGICAL_PROJECTION:
     case dd::LogicalOperatorType::LOGICAL_FILTER:
-      return RowLocal(op);
+      return RowLocal(op, align_distinct);
     case dd::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
       return Aggregate(op.Cast<dd::LogicalAggregate>());
     case dd::LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
@@ -1997,7 +2091,9 @@ std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
     case dd::LogicalOperatorType::LOGICAL_WINDOW:
       return Window(op.Cast<dd::LogicalWindow>());
     case dd::LogicalOperatorType::LOGICAL_DISTINCT:
-      return Distinct(op.Cast<dd::LogicalDistinct>());
+      return Distinct(op.Cast<dd::LogicalDistinct>(), align_distinct);
+    case dd::LogicalOperatorType::LOGICAL_EXCEPT:
+      return Except(op);
     case dd::LogicalOperatorType::LOGICAL_UNION:
       return Union(op);
     case dd::LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
@@ -2007,7 +2103,7 @@ std::vector<Alt> Placer::Place(dd::LogicalOperator& op) {
       return alts;
     }
     default:
-      // Sorts, EXCEPT and INTERSECT, and whatever has no rule yet: on the asking node, over
+      // Sorts, INTERSECT, and whatever has no rule yet: on the asking node, over
       // whatever its inputs could do across the nodes.
       return AllSingle(op);
   }
@@ -2091,7 +2187,15 @@ int Placer::Write(const PendingPtr& pending) {
   Stage stage;
   for (const auto& boundary : pending->fragment.boundaries) {
     if (boundary.stage) stage.inputs.push_back(Write(boundary.stage));
+    if (boundary.what == Boundary::What::kScan && !boundary.split.share.counts.empty()) {
+      stage.shares.push_back(boundary.split.share);
+    }
   }
+  // Follow logical operator identity. A different join elsewhere in the
+  // statement can have its own hash stage without helping this semi join.
+  if (pending->on_workers && pending->output == Output::kHash && !stage.shares.empty() &&
+      rechecked_.count(pending->root))
+    hashed_input_ = true;
   for (const auto& probe : pending->probes) stage.filters.push_back(Write(probe.filter));
   pending->id = stage.id = static_cast<int>(out_.stages.size());
   try {
@@ -2180,6 +2284,7 @@ void Placer::WriteTasks(const PendingPtr& pending, Stage& stage) {
         auto& aggregate = root.Cast<dd::LogicalAggregate>();
         pending->split = SplitAggregate(context_, aggregate, Export(context_, aggregate, replacements));
         sql = pending->split.partial_sql;
+        stage.partial_aggregate = true;
         if (task == 0) stage.what = "partial " + stage.what;
         if (task == 0 && options_.combine_states && pending->output == Output::kGather) {
           // The states' bound types, from the partial half as the tasks will bind it.
@@ -2207,6 +2312,19 @@ void Placer::WriteTasks(const PendingPtr& pending, Stage& stage) {
         const auto names = StageColumns(root.GetColumnBindings().size());
         auto exported = Export(context_, root, replacements, &names);
         pending->fields = exported.fields;
+        // Every broadcast reader sees the same rows. Hash readers see a subset
+        // whose key distribution need not resemble the source's.
+        if (task == 0 && stage.output == Output::kBroadcast && pending->what == Pending::What::kRows &&
+            !estimates_.distinct.empty()) {
+          for (size_t i = 0; i < exported.fields.size(); ++i) {
+            const auto& binding = exported.fields[i].source_binding;
+            auto found = estimates_.distinct.find({binding.table_index.index, binding.column_index.GetIndex()});
+            if (found == estimates_.distinct.end()) continue;
+            if (stage.distinct.empty()) stage.distinct.resize(exported.fields.size());
+            const double count = std::min(stage.rows, found->second);
+            if (count >= 1 && count < static_cast<double>(INT64_MAX)) stage.distinct[i] = static_cast<int64_t>(count);
+          }
+        }
         if (pending->what == Pending::What::kPartialLimit) {
           sql = PartialLimitSql(std::move(exported), pending->limit);
         } else {
@@ -2325,6 +2443,7 @@ StagePlan Placer::Run(OptimizedPlan& plan) {
   for (int attempt = 0; attempt < 24; ++attempt) {
     try {
       out_ = StagePlan{};
+      hashed_input_ = false;
       return Once(plan);
     } catch (const StageFailed& failed) {
       // Plan again without that stage.
@@ -2333,6 +2452,44 @@ StagePlan Placer::Run(OptimizedPlan& plan) {
     }
   }
   throw NotPlaced(why);
+}
+
+// A semi join keeps matching values together. Treating its filters as
+// independent row samples can inflate the estimated number of groups.
+const dd::LogicalOperator* Placer::UncertainSemiGroups() const {
+  const dd::LogicalOperator* match = nullptr;
+  const auto unmeasured = [&](auto& self, const dd::LogicalOperator& op) -> bool {
+    if (options_.unmeasured_filters.count(&op)) return true;
+    for (const auto& child : op.children) {
+      if (self(self, *child)) return true;
+    }
+    return false;
+  };
+  for (const auto* group : estimates_.counted_groups) {
+    auto before = estimates_.optimizer_rows.find(group);
+    if (before == estimates_.optimizer_rows.end() || EstimatedRows(*group) < kMisjudged * before->second) continue;
+    auto* input = group->children[0].get();
+    while (input->type == dd::LogicalOperatorType::LOGICAL_PROJECTION) input = input->children[0].get();
+    if (input->type != dd::LogicalOperatorType::LOGICAL_COMPARISON_JOIN) continue;
+    const auto type = input->Cast<dd::LogicalComparisonJoin>().join_type;
+    if (type != dd::JoinType::SEMI && type != dd::JoinType::RIGHT_SEMI) continue;
+    if (!unmeasured(unmeasured, *input->children[type == dd::JoinType::SEMI ? 1 : 0])) continue;
+    if (match) return nullptr;  // Ambiguous: keep the first plan.
+    match = group;
+  }
+  return match;
+}
+
+void Placer::Recheck(const dd::LogicalOperator& op) {
+  rechecked_.insert(&op);
+  auto before = estimates_.optimizer_rows.find(&op);
+  // A projection over a measured filter still has exactly the measured row count.
+  if (before != estimates_.optimizer_rows.end() && !Counted(op) &&
+      op.type != dd::LogicalOperatorType::LOGICAL_DISTINCT) {
+    rows_[&op] = before->second;
+    estimates_.counted_groups.erase(&op);
+  }
+  for (const auto& child : op.children) Recheck(*child);
 }
 
 StagePlan Placer::Once(OptimizedPlan& plan) {
@@ -2376,6 +2533,33 @@ StagePlan Placer::Once(OptimizedPlan& plan) {
   if (!best) throw NotPlaced("no placement gives the result on the asking node");
   if (best->Total() >= kBanned) {
     throw NotPlaced(held_back_.empty() ? "every placement needs a stage that cannot be written as SQL" : held_back_);
+  }
+  // When costing copies of a common subquery, the winner so far can be
+  // a cheaper local evaluation of that subquery just once.
+  const double local = std::min(best->Total(), options_.cost_to_beat);
+  if (!options_.unmeasured_filters.empty() && !options_.across && rechecked_.empty() &&
+      (!best->fragment.across || best->Total() >= options_.cost_to_beat) && local >= 0.5 && held_back_.empty()) {
+    if (const auto* group = UncertainSemiGroups()) {
+      // Keep the local choice unless rechecking the same pinned subtree
+      // saves a third and partitions its scans without a predicted spill.
+      auto options = options_;
+      options.cost_to_beat = local / 1.5;
+      Placer other(context_, options, estimates_);
+      // The same logical operators still cannot use the stages that failed to bind.
+      other.banned_ = banned_;
+      other.Recheck(*group);
+      try {
+        auto alternative = other.Run(plan);
+        if (alternative.held_back.empty() && alternative.memory.empty() && other.hashed_input_) {
+          alternative.estimates.emplace_back(
+              "used DuckDB estimates for a grouped semi join with unmeasured filters and retained the larger memory "
+              "estimates");
+          return alternative;
+        }
+      } catch (const NotPlaced&) {
+        // The original local plan is still valid.
+      }
+    }
   }
   if (best->Total() >= options_.cost_to_beat) {
     out_.cost = best->Total();

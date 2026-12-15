@@ -49,12 +49,31 @@ class QueryProgress {
         const auto* state = f.as_object().if_contains("state");
         if (state && *state == "succeeded") ++done;
       }
-      if (total) {
-        const auto filled = done * 20 / total;
-        line << '[' << std::string(filled, '=') << std::string(20 - filled, ' ') << "] ";
+      // A race lists only the cluster contender. Its cancellation means
+      // the local answer won, even though zero worker tasks succeeded.
+      if (const auto* winner = d.if_contains("winner"); winner && (*winner == "one node" || *winner == "cluster")) {
+        line << (*winner == "cluster" ? "Cluster" : "This node") << " answered first | receiving results";
+      } else if (const auto* wait = d.if_contains("admission"); wait && wait->is_object()) {
+        const auto& detail = wait->as_object();
+        const auto* resource = detail.if_contains("resource");
+        line << "Waiting for "
+             << (resource && *resource == "memory"  ? "memory"
+                 : resource && *resource == "slots" ? "worker slots"
+                                                    : "capacity");
+        if (const auto* node = detail.if_contains("node"); node && node->is_string()) {
+          line << " on ";
+          for (unsigned char c : node->as_string()) line << (c >= 32 && c < 127 ? static_cast<char>(c) : '?');
+        }
+        if (const auto* ahead = detail.if_contains("ahead"); ahead && ahead->is_int64() && ahead->as_int64() > 0)
+          line << " | " << ahead->as_int64() << " ahead";
+      } else {
+        if (total) {
+          const auto filled = done * 20 / total;
+          line << '[' << std::string(filled, '=') << std::string(20 - filled, ' ') << "] ";
+        }
+        line << "Distributed: " << done << '/' << total << " tasks complete";
+        if (total && done == total) line << (named_stage && !final_stage ? " | next stage" : " | merging / receiving");
       }
-      line << "Distributed: " << done << '/' << total << " tasks complete";
-      if (total && done == total) line << (named_stage && !final_stage ? " | next stage" : " | merging / receiving");
     } else {
       double fraction = -1;
       if (const auto* p = doc.document.if_contains("progress"); p && p->is_object()) {

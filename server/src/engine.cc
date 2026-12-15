@@ -156,6 +156,9 @@ chargewire_duckdb::DuckDBBackend::Options EngineOptions(const Config& config) {
   if (!config.memory_limit.empty()) {
     options.instance_options.emplace_back("memory_limit", config.memory_limit);
   }
+  for (const auto& [name, value] : config.duckdb) {
+    if (name != "memory_limit") options.instance_options.emplace_back(name, value);
+  }
   if (config.allow_unsigned_extensions) {
     options.instance_options.emplace_back("allow_unsigned_extensions", "true");
   }
@@ -533,6 +536,9 @@ class Execution {
   }
 
   std::stop_source fragment_cancellation;
+  // Charged only after a worker answers 202. Replanning or retrying a stage
+  // on this execution must not restart the statement's wait budget.
+  AdmissionWait::Clock::duration admission_elapsed{};
 
   // The engine has the outcome (rows to read, or the update done).
   void Produced() {
@@ -594,15 +600,45 @@ class Execution {
   // A distributed statement's fragments by node, as they stand (hardcharger_cluster_fragments).
   void SetDistribution(std::string json) {
     std::lock_guard lock(distribution_mutex_);
-    if (!internal_sql_.empty()) {
-      auto document = boost::json::parse(json).as_object();
-      if (!internal_sql_.empty()) document["internal_sql"] = internal_sql_;
-      if (internal_sql_omitted_) document["internal_sql_omitted"] = internal_sql_omitted_;
-      json = boost::json::serialize(document);
+    if (!json.empty() && !internal_sql_.empty()) {
+      auto document = boost::json::parse(json);
+      PublishDistribution(document.as_object());
+    } else {
+      StoreDistribution(std::move(json));
     }
+  }
+  // Under distribution_mutex_. A worker update already has the document in
+  // memory. Attach the coordinator SQL before serializing it, not by parsing
+  // and serializing the entire set of fragments a second time.
+  void PublishDistribution(boost::json::object& document) {
+    if (!internal_sql_.empty()) document["internal_sql"] = internal_sql_;
+    if (internal_sql_omitted_) document["internal_sql_omitted"] = internal_sql_omitted_;
+    StoreDistribution(boost::json::serialize(document));
+  }
+  void StoreDistribution(std::string json) {
     session_.RememberDistribution(record_.statement_id, record_.execution_id, json);
     record_.distribution = std::move(json);
     if (!closed_) if (auto* instrumentation = Instr()) instrumentation->ExecutionProgress(record_);
+  }
+  void AdmissionProgress(const std::string& node, int slots, const AdmissionBlock& blocked) {
+    std::lock_guard lock(distribution_mutex_);
+    if (!before_wait_) before_wait_.emplace(record_.status, record_.distribution);
+    auto document = before_wait_->second.empty() ? json::object{} : json::parse(before_wait_->second).as_object();
+    if (!document.contains("fragments")) document["fragments"] = json::array{};
+    json::object detail{{"node", node}, {"slots", slots}, {"resource", blocked.resource}};
+    if (blocked.ahead >= 0) detail["ahead"] = blocked.ahead;
+    document["admission"] = std::move(detail);
+    document["state"] = "queued";
+    record_.status = "queued";
+    PublishDistribution(document);
+  }
+  void EndAdmissionWait() {
+    std::lock_guard lock(distribution_mutex_);
+    if (!before_wait_) return;
+    auto previous = std::move(*before_wait_);
+    before_wait_.reset();
+    record_.status = std::move(previous.first);
+    SetDistribution(std::move(previous.second));
   }
   // Coordinator statements captured at execution, not speculative planner output.
   void NoteInternalSql(const std::string& node, const std::string& kind, const InternalStatement& query, const std::string& stage) {
@@ -620,6 +656,9 @@ class Execution {
   void SetDistributionPart(const std::string& stage, boost::json::object part) {
     std::lock_guard lock(distribution_mutex_);  // the exchanges' keeps write from their own threads
     parts_[stage] = std::move(part);
+    PublishParts();
+  }
+  void PublishParts() {
     boost::json::array fragments, stages;
     std::set<std::string> nodes;
     bool running = false;
@@ -671,22 +710,33 @@ class Execution {
         if (parts_.at("").contains(key)) document[key] = parts_.at("").at(key);
       }
     }
-    SetDistribution(boost::json::serialize(document));
+    PublishDistribution(document);
   }
   // Progress changes only status fields, retaining captured SQL and partition metadata.
   void FragmentProgress(const std::string& stage, const std::string& node, const boost::json::object& doc) {
     std::lock_guard lock(distribution_mutex_);
     auto found = parts_.find(stage);
     if (found == parts_.end()) return;
-    auto part = found->second;
+    auto& part = found->second;
+    const auto* state = doc.if_contains("state");
+    const auto* progress = doc.if_contains("progress");
+    const auto* fraction = progress && progress->is_object() ? progress->as_object().if_contains("fraction") : nullptr;
+    bool changed = false;
     bool running = false;
     for (auto& value : part.at("fragments").as_array()) {
       auto& fragment = value.as_object();
       if (fragment.at("node").as_string() == node) {
-        if (auto status = doc.if_contains("state")) fragment["state"] = *status;
-        fragment.erase("progress");
-        if (auto progress = doc.if_contains("progress"); progress && progress->is_object()) {
-          if (auto fraction = progress->as_object().if_contains("fraction")) fragment["progress"] = *fraction;
+        if (state && fragment.at("state") != *state) {
+          fragment["state"] = *state;
+          changed = true;
+        }
+        const auto* previous = fragment.if_contains("progress");
+        if (fraction && (!previous || *previous != *fraction)) {
+          fragment["progress"] = *fraction;
+          changed = true;
+        } else if (!fraction && previous) {
+          fragment.erase("progress");
+          changed = true;
         }
       }
       const auto status = fragment.at("state").as_string();
@@ -695,9 +745,18 @@ class Execution {
     // Worker execution may finish while its Arrow batches are still in flight.
     // The stream reader publishes the normal stage's merging state at EOF. A
     // pass-through stage has no coordinator reader for the remote partitions.
-    if (running) part["state"] = "running";
-    else if (part.if_contains("plan") && part.at("plan") == "pass_through") part["state"] = "merging";
-    SetDistributionPart(stage, std::move(part));
+    if (running && part.at("state") != "running") {
+      part["state"] = "running";
+      changed = true;
+    } else if (!running && part.if_contains("plan") && part.at("plan") == "pass_through" &&
+               part.at("state") != "merging") {
+      part["state"] = "merging";
+      changed = true;
+    }
+    // Polling and the result stream can report the same transition. A
+    // duplicate must not rebuild every node's SQL and parameters on the
+    // critical path of the next batch.
+    if (changed) PublishParts();
   }
 
   // What each stage is (in the planner's words, and for the plan-based planner its kind,
@@ -799,6 +858,7 @@ class Execution {
   bool ended_ = false;
   bool closed_ = false;
   std::recursive_mutex distribution_mutex_;
+  std::optional<std::pair<std::string, std::string>> before_wait_;
   boost::json::array internal_sql_;
   int64_t internal_sql_omitted_ = 0;
   std::map<std::string, boost::json::object> parts_;  // the distribution document by stage
@@ -820,7 +880,8 @@ namespace {
 #ifdef HARDCHARGER_TEST_HOOKS
 // A worker with this fixture holds the named plan stage until released, failed or cancelled.
 // The stage number is stable across equivalent statements. Their generated prefixes differ.
-void WaitForTestStage(const std::string& node, const std::string& query_tag, std::stop_token stop, bool streaming = false) {
+void WaitForTestStage(const std::string& node, const std::string& query_tag, std::stop_token stop,
+                      bool streaming = false, ClusterRegistry* cluster = nullptr, const json::value* grant = nullptr) {
   const char* file = std::getenv("HARDCHARGER_TEST_STAGE_FILE");
   if (!file || query_tag.empty()) return;
   auto tag = json::parse(query_tag);
@@ -834,6 +895,7 @@ void WaitForTestStage(const std::string& node, const std::string& query_tag, std
     std::string line;
     while (std::getline(in, line)) {
       if (line == hold) return 1;
+      if (cluster && grant && line == target + ":cancel-at-start") return 3;
       if (!streaming && line == target + ":fail") return 2;
     }
     return 0;
@@ -849,6 +911,15 @@ void WaitForTestStage(const std::string& node, const std::string& query_tag, std
     current = action();
   }
   if (current == 2) throw Error(ErrorCode::kExecutionError, "injected stage failure on " + node);
+  if (current == 3) {
+    // Deliver only the reservation cancel, between Track's check and DuckDB
+    // startup. The coordinator keeps reading and never closes the session early.
+    const auto& claim = grant->as_object();
+    const std::string path = std::string(kAdmissionPath) + "/cancel/" + std::string(claim.at("id").as_string()) + "/0";
+    if (cluster->AdmissionRequest(std::string(claim.at("node").as_string()), path) != 200)
+      throw Error(ErrorCode::kExecutionError, "could not inject attempt cancel");
+    Log(LogLevel::kInfo, "test hook: delivered attempt cancel");
+  }
 }
 
 // Hold after two batches so the coordinator has opened the stream and the worker still owns its part.
@@ -1271,6 +1342,16 @@ Backend::Backend(Runtime& runtime, std::shared_ptr<authz::AccessControl> access)
   // After the init SQL, which attaches the catalogs the defaults name, and after the
   // instrumentation and log catalogs are known (neither can be the default).
   ResolveDefaultLocation();
+  // Read back the engine's effective startup values (including any init SQL and
+  // the node's memory reservation). Use a fresh connection like a new session.
+  if (!runtime.config.duckdb.empty()) {
+    chargewire_duckdb::Connection fresh;
+    chargewire_duckdb::Call([&](auto* err) { return duckdb_v2_connection_create(instance(), fresh.out(), err); });
+    for (const auto& [name, _] : runtime.config.duckdb) {
+      runtime.duckdb_startup[name] =
+          chargewire_duckdb::QueryText(fresh.get(), "SELECT current_setting(" + SqlLiteral(name) + ")::VARCHAR");
+    }
+  }
   // Both after the init SQL, which may attach their catalogs.
   if (catalog_log_) {
     catalog_log_->Start();
@@ -1608,12 +1689,11 @@ chargewire::Principal WithoutStageClaim(chargewire::Principal principal) {
 }  // namespace
 
 Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb_v2_instance_handle instance,
-                 chargewire::Principal principal, std::string id, bool capped,
-                 authz::AccessControl* access)
+                 chargewire::Principal principal, std::string id, bool capped, authz::AccessControl* access)
     : DuckDBSession(instance, static_cast<std::size_t>(runtime.config.result_batch_rows)),
       runtime_(runtime),
       sensitive_paths_(sensitive_paths),
-      worker_slot_(runtime.cluster ? runtime.cluster->PinForwardedSession(principal) : nullptr),
+      worker_slot_(runtime.cluster ? runtime.cluster->PinForwardedSession(principal, worker_cancellation_) : nullptr),
       exchange_stage_claim_(StageClaimOf(principal)),
       principal_(WithoutStageClaim(std::move(principal))),
       // A rules-only administrator without catalog_access rules is unchecked and runs no
@@ -1621,9 +1701,8 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
       // plan check's per-statement work to an unrestricted session. One whose token
       // carries rules is held to them (as GizmoSQL 1.x does, whatever the role), so it is
       // bound. An RBAC administrator keeps its guard (it runs GRANT, CREATE USER, ...).
-      access_controlled_(access != nullptr &&
-                         !(access->catalog_rules_only() && principal_.role == "admin" &&
-                           !IdentityOf(principal_).catalog_access)),
+      access_controlled_(access != nullptr && !(access->catalog_rules_only() && principal_.role == "admin" &&
+                                                !IdentityOf(principal_).catalog_access)),
       rbac_(access != nullptr && !access->catalog_rules_only()),
       access_(access),
       instance_(instance),
@@ -1716,6 +1795,16 @@ Session::Session(Runtime& runtime, const SensitivePaths& sensitive_paths, duckdb
   else if (!exchange_stage_claim_.is_null()) {
     throw Error(ErrorCode::kPermissionDenied, "this exchange stage session is refused: this node runs no exchange network", "42501");
   }
+  // Each worker session belongs to one attempt. Cancel its Chargewire
+  // statements so a pre-start interrupt cleared by DuckDB is retried until
+  // that statement ends. Track also rejects submissions after retirement.
+  if (worker_cancellation_.stop_possible()) {
+    worker_interrupt_.emplace(worker_cancellation_, [this] {
+      if (!CancelSessionWork(runtime_, id_, chargewire::SessionCancelReason::kCancelled).value_or(0)) {
+        DuckDBSession::Interrupt();
+      }
+    });
+  }
   runtime_.sessions.Add(this, capped);
   runtime_.metrics.CountSessionOpened();
   if (runtime_.instrumentation != nullptr) runtime_.instrumentation->SessionStarted(*this);
@@ -1757,6 +1846,7 @@ std::string Session::OriginSessionId() const {
 }
 
 Session::~Session() {
+  worker_interrupt_.reset();
   // The guard may outlive this session briefly (the store's listener holds it while it
   // walks the sessions); it must not reach the connection once the base class closes it.
   if (guard_) guard_->Detach();
@@ -2403,6 +2493,8 @@ chargewire::StatementOutcome Session::Track(StatementKind kind, const TrackedTex
   // The coordinator holds the caller's statement quota. Charging its pinned
   // workers again can make the statement wait on the very slot it owns.
   const bool admitted_worker = worker_slot_ && grant && grant->is_object();
+  if (admitted_worker && worker_cancellation_.stop_requested())
+    throw Error(ErrorCode::kStatementCancelled, "distributed attempt cancelled before worker execution", "57014");
   if (!admitted_worker && queue.Limit() > 0) {
     const auto mine = settings();
     // Admins skip the queue unless they asked not to; nobody else can skip it.
@@ -2484,13 +2576,19 @@ chargewire::StatementOutcome Session::Track(StatementKind kind, const TrackedTex
   chargewire::StatementOutcome outcome;
   try {
 #ifdef HARDCHARGER_TEST_HOOKS
-    if (runtime_.cluster) WaitForTestStage(runtime_.cluster->options().node_name, request_query_tag_, execution->fragment_cancellation.get_token());
+    if (runtime_.cluster)
+      WaitForTestStage(runtime_.cluster->options().node_name, request_query_tag_,
+                       execution->fragment_cancellation.get_token(), false, runtime_.cluster,
+                       admitted_worker ? grant : nullptr);
 #endif
     outcome = work();
   } catch (const Error& error) {
     const std::string_view error_class = ClassifyStatementError(error.what());
     const std::string logged_error = text.Error(error.what());
-    execution->End(error.code() == ErrorCode::kStatementCancelled ? "cancelled" : "error", error_class, logged_error);
+    execution->End(error.code() == ErrorCode::kStatementCancelled ? "cancelled"
+                   : error.code() == ErrorCode::kStatementTimeout ? "timeout"
+                                                                  : "error",
+                   error_class, logged_error);
     LogFailed(id_fields, logged, logged_error);
     if (killed_) throw KilledError();
     if (read_only_function_refused_.exchange(false)) {
@@ -2900,7 +2998,7 @@ bool Session::RaceCandidate(std::string_view sql, RaceSkip* skip) {
     // rows read for about 100 million kept by DuckDB's guess, raced and took 35 s on one node).
     if (const auto rows = PlanScanRows(context, sql)) {
       const int64_t min_rows = settings().race_min_rows.value_or(1000000);
-      const int64_t max_rows = settings().race_max_rows.value_or(2000000000);
+      const int64_t max_rows = settings().race_max_rows.value_or(kDefaultRaceMaxRows);
       const std::string about = "its scans read about " + std::to_string(static_cast<int64_t>(rows->kept)) + " rows by the plan's estimate";
       // First: however few rows the filters keep, reading this many is not one node's work.
       if (max_rows > 0 && rows->read > static_cast<double>(max_rows)) {
@@ -3136,6 +3234,15 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
   const int64_t retries = settings().stage_retries.value_or(2);
   const std::string self = runtime_.cluster ? runtime_.cluster->options().node_name : std::string();
   std::vector<std::string> lost;
+  // Only the placed plan's scans carry the snapshot pins, including scans
+  // inside views. Rebinding the original SQL after a lost attempt could
+  // silently read a concurrent commit on the surviving node.
+  auto check_local_retry = [&] {
+    if (!lost.empty() && !plan.snapshots.empty()) {
+      throw Error(ErrorCode::kExecutionError, "the distributed statement lost " + JoinNames(lost) +
+                                                  " and cannot preserve the original lake snapshot on a local retry");
+    }
+  };
   for (int64_t attempt = 0;; ++attempt) {
     std::string error;
     std::exception_ptr failure;
@@ -3143,7 +3250,7 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
       // The plan's own stages first (its runtime filters): a node lost under one of them
       // costs a retry like any other, and a plan made again has stages of its own, under
       // ids of its own, that nothing has run yet.
-      RunStages(plan, plan.replaceable_gathers_only && plan.local_replacements);
+      RunStages(plan, plan.replaceable_gathers_only && plan.local_replacements, attempt < retries);
       const auto bound = BindInternal(plan.merge_sql);
       NoteInternalSql("merge", bound);
       auto outcome = DuckDBSession::Execute(bound.sql, bound.parameters);
@@ -3165,6 +3272,7 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
     } catch (const AdmissionUnsupported&) {
       // Acquiring the attempt failed before starting any stage. Auto can use
       // the caller's ordinary single-node execution against a mixed cluster.
+      check_local_retry();
       return Guarded(sql, false, [&] { return DuckDBSession::Execute(sql, {}); });
     } catch (const Error& e) {
       if (e.code() == ErrorCode::kStatementCancelled || e.code() == ErrorCode::kStatementTimeout) throw;
@@ -3229,8 +3337,7 @@ chargewire::StatementOutcome Session::RunPlaced(std::string_view sql, Distribute
     retry_snapshots_.clear();
     if (again.merge_sql.empty()) {
       if (mode == 1) {
-        // Auto: what is left is cheaper on one node (or can't be shared out): it runs here,
-        // as one statement, at the lakes' current snapshots.
+        check_local_retry();
         Log(LogLevel::kInfo, "distributed statement lost a node: runs on one node",
             {{"session_id", id_}, {"lost", JoinNames(lost)}, {"why", why}});
         return DuckDBSession::Execute(std::string(sql), boost::json::value());
@@ -3291,14 +3398,26 @@ PlannerContext Session::PlannerContextHere() {
   return context;
 }
 
-// Shapes the planning declared for stages the plan does not run (a nested plan that failed,
-// and was staged as written instead): let go at once.
-void Session::RefuseTooManyParts(DistributedPlan& plan) {
+void Session::RefuseTooManyParts(DistributedPlan& plan, bool write_source) {
   if (!plan.eligible || runtime_.cluster == nullptr) return;
   std::string node;
   int parts = StagePartsOnBusiestNode(plan, runtime_.cluster->options().node_name, &node);
   if (parts <= kMaxStagePartsPerNode) return;
   if (plan.local_replacements && !plan.replacement_slots.empty()) {
+    // Before dropping every spare, try covering one lost peer across all concurrent
+    // readers. The cap is per gather even when admission grants this request in full.
+    if (!write_source && plan.replaceable_gathers_only && !plan.merges_partial_aggregate &&
+        plan.replacement_slots_per_peer > 0) {
+      const auto& self = runtime_.cluster->options().node_name;
+      auto& slots = plan.replacement_slots.at(self);
+      const int full = slots;
+      slots = plan.replacement_slots_per_peer;
+      if (StagePartsOnBusiestNode(plan, self) <= kMaxStagePartsPerNode) {
+        plan.one_replacement_per_gather = true;
+        return;
+      }
+      slots = full;
+    }
     // Without the slots for running lost shares here, it may fit: distributed, a lost node
     // then retries the statement (as a stage that reads an exchange always does).
     plan.local_replacements = false;
@@ -3320,6 +3439,8 @@ void Session::RefuseTooManyParts(DistributedPlan& plan) {
   Log(LogLevel::kInfo, "not distributed", {{"session_id", id_}, {"user", principal_.name}, {"why", plan.reason}});
 }
 
+// Shapes the planning declared for stages the plan does not run (a nested plan that failed,
+// and was staged as written instead): let go at once.
 void Session::ReleaseOrphanStages(const DistributedPlan& plan) {
   for (const std::string& id : plan.declared) {
     const bool runs = std::any_of(plan.stages.begin(), plan.stages.end(), [&](const DistributedStage& s) { return s.id == id; });
@@ -3403,38 +3524,97 @@ std::optional<chargewire::StatementOutcome> Session::RunPassThrough(const Distri
   return outcome;
 }
 
-void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing) {
+static std::map<std::string, int> PlacedSlots(const DistributedPlan& plan, const std::string& self, bool replacements) {
+  auto parts = StagePartsPerNode(plan, self, replacements);
+  // Even a placement that sends all parts elsewhere has a local execution or result.
+  auto& local = parts[self];
+  local = std::max(1, local);
+  return parts;
+}
+
+void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, bool can_retry) {
   if (!runtime_.cluster) throw Error(ErrorCode::kInternalError, "placed statement requires a cluster");
   if (const auto* grant = principal_.claims.if_contains(kAdmissionClaim); grant && grant->is_object()) {
     throw Error(ErrorCode::kExecutionError, "a reserved worker session cannot coordinate a nested plan");
   }
   const auto owner = current_execution_.lock();
   if (!owner) throw Error(ErrorCode::kInternalError, "placed statement requires an active execution");
-  auto parts = StagePartsPerNode(plan, runtime_.cluster->options().node_name);
-  // Even a placement that sends all parts elsewhere has a local execution or result.
-  auto& local = parts[runtime_.cluster->options().node_name];
-  local = std::max(1, local);
+  const auto& self = runtime_.cluster->options().node_name;
+  // A partitioned result uses no gather readers. Keep the previous base-only
+  // reservation for pass-through plans that exceed the all-peer part limit.
+  const bool reserve_replacements = plan.local_replacements && (!plan.one_replacement_per_gather || replace_missing);
+  auto parts = PlacedSlots(plan, self, reserve_replacements);
+  const auto local = parts.at(self);
   for (const auto& [node, count] : parts) {
     if (count > kMaxStagePartsPerNode) throw Error(ErrorCode::kExecutionError, "placed statement exceeds the part limit on node " + node);
   }
   auto id = RandomUuid();
-  std::vector<std::string> unavailable;
+  GatherRecovery recovery;
+  // A partial aggregate can give up all spares only while the statement
+  // can retry. Streaming gathers and final attempts keep one spare per
+  // reader: replacing an unread share does not replay the statement.
+  // Preserve the base-only fallback for plans already capped at the part limit.
+  if (replace_missing && !plan.replacement_slots.empty()) {
+    const int base = PlacedSlots(plan, self, false).at(self);
+    if ((can_retry && plan.merges_partial_aggregate) || plan.one_replacement_per_gather) {
+      recovery.required_slots = base;
+    } else if (plan.replacement_slots_per_peer > 0) {
+      recovery.required_slots = base + plan.replacement_slots_per_peer;
+      recovery.spare_if_reduced = true;
+    }
+  }
   std::shared_ptr<void> grants;
+  AdmissionWait wait;
+  wait.limit = std::chrono::seconds(
+      settings().distribution_admission_timeout.value_or(runtime_.distribution_admission_timeout.load()));
+  wait.elapsed = owner->admission_elapsed;
+  wait.report = [&](const std::string& node, int slots, const AdmissionBlock& blocked) {
+    {
+      MutexLock lock(activity_mutex_);
+      if (!activity_.queued_since_us) activity_.queued_since_us = NowMicros();
+    }
+    owner->AdmissionProgress(node, slots, blocked);
+  };
+  auto finish_wait = [&] {
+    owner->admission_elapsed = wait.elapsed;
+    {
+      MutexLock lock(activity_mutex_);
+      activity_.queued_since_us = 0;
+    }
+    owner->EndAdmissionWait();
+  };
   try {
-    grants = runtime_.cluster->Admit(id, parts, owner->fragment_cancellation.get_token(), replace_missing ? &unavailable : nullptr);
+    grants = runtime_.cluster->Admit(id, parts, owner->fragment_cancellation.get_token(),
+                                     replace_missing ? &recovery : nullptr, &wait);
   } catch (const AdmissionUnsupported& e) {
+    finish_wait();
     if (DistributionMode() != 1) throw Error(ErrorCode::kExecutionError, e.what());
     throw;
+  } catch (...) {
+    finish_wait();
+    throw;
   }
+  finish_wait();
   json::object claim{{"node", runtime_.cluster->options().node_name}, {"id", std::move(id)}};
-  if (!unavailable.empty()) claim["unavailable"] = json::value_from(unavailable);
-  // No slots were held here for lost shares: a gather must not run them on this node.
-  if (!plan.local_replacements) claim["replacements"] = false;
+  if (!recovery.unavailable.empty()) claim["unavailable"] = json::value_from(recovery.unavailable);
+  if (!recovery.reserved) {
+    Log(LogLevel::kInfo,
+        recovery.spare_if_reduced ? "admitted with one replacement per gather"
+                                  : "admitted without local replacement slots",
+        {{"session_id", id_},
+         {"requested", std::to_string(local)},
+         {"granted", std::to_string(recovery.required_slots)}});
+  }
+  if (!reserve_replacements || (!recovery.reserved && !recovery.spare_if_reduced)) {
+    claim["replacements"] = false;
+  } else if (!recovery.reserved || plan.one_replacement_per_gather) {
+    claim["one_replacement_per_gather"] = true;
+  }
   owner->Reserve(std::move(claim), std::move(grants));
 }
 
-void Session::RunStages(const DistributedPlan& plan, bool replace_missing) {
-  AdmitPlaced(plan, replace_missing);  // includes plans with only a gathered result and no feeding stage
+void Session::RunStages(const DistributedPlan& plan, bool replace_missing, bool can_retry) {
+  AdmitPlaced(plan, replace_missing, can_retry);  // includes plans with only a gathered result and no feeding stage
   if (plan.stages.empty()) return;
   // The planner emits dependencies before consumers. Start each exchange at its place
   // in that order; materialized stages after it can then consume its streaming shares.
@@ -3729,6 +3909,9 @@ DistributedPlan Session::DistributedRewriteIn(std::string_view sql, int mode, do
   }
   auto context = PlannerContextHere();
   context.one_node_margin = one_node_margin;
+  // On retry the context already excludes lost workers and pins the original
+  // snapshots. Recheck costs on the survivors before declining distribution.
+  context.reconsider_local = mode == 1 && !settings().ndv_estimates;
   // Too big to race: planned once its distinct-count sketches are in (taken now, over the nodes,
   // if missing). Its choice of one node or many rests on them, and taking them costs seconds of
   // a statement that reads billions of rows: TPC-DS Q67 at SF1000 on fresh nodes, planned on
@@ -4484,7 +4667,7 @@ DistributedPlan Session::PlanWriteSource(PlannerContext context, const std::stri
   // its rows stage, in a session of that stage), so its stages may.
   if (!exchanges) context.exchange_statement.clear();
   DistributedPlan plan = PlanByPlacement(context, select, mode == 2);
-  RefuseTooManyParts(plan);
+  RefuseTooManyParts(plan, /*write_source=*/true);
   return plan;
 }
 
@@ -4934,7 +5117,7 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
   std::optional<DistributedModify> modify;
   std::string modify_why;
   RaceSkip skip;
-  bool races = false, across = false;
+  bool races = false, planned_with_margin = false;
   const std::vector<Piece> pieces = SplitStatements(connection(), sql);
   const bool is_modify = !pieces.empty() && !pieces[0].tokens.empty() &&
                          (pieces[0].tokens[0].IsWord("DELETE") || pieces[0].tokens[0].IsWord("UPDATE") ||
@@ -4976,14 +5159,17 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
           context.ndv_background = false;  // as it will run (DistributedRewriteIn)
           plan = PlanByPlacement(context, sql, true);
           RefuseTooManyParts(plan);
+          // Execution keeps this decision even when the planner declines.
+          // Only a planning error falls back to the ordinary auto path.
+          planned_with_margin = true;
         } catch (const Error&) {
           plan = {};
         }
-        for (const std::string& id : plan.declared) runtime_.stages.Remove(id);
-        across = plan.eligible || plan.reason.rfind("one node: estimated at", 0) == 0;  // that plan, either way
       }
-      if (!across) {
+      if (!planned_with_margin) {
         auto context = PlannerContextHere();
+        context.reconsider_local =
+            !races && skip.run_on != "one node" && DistributionMode() == 1 && !settings().ndv_estimates;
         plan = PlanByPlacement(context, sql, DistributionMode() == 2);
         RefuseTooManyParts(plan);
       }
@@ -5000,7 +5186,8 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
   row("placement", plan.placement);
   row("mode", DistributionMode() == 0 ? "off" : DistributionMode() == 2 ? "force" : DistributionMode() == 3 ? "cluster" : "auto");
   row("live_nodes", std::to_string(size));
-  const bool worth = DistributionMode() == 2 || across || (!plan.NothingToShareOut() && plan.not_worth.empty());
+  const bool worth =
+      DistributionMode() == 2 || planned_with_margin || (!plan.NothingToShareOut() && plan.not_worth.empty());
   // A statement the race rule keeps on one node without a race (too few rows for the nodes
   // to win) is not distributed, whatever plan there is for it.
   row("would_distribute", plan.eligible && DistributionMode() != 0 && (size >= 2 || DistributionMode() == 2) && worth &&
@@ -5031,12 +5218,38 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
     row("shares", shares);
   }
   {
+    // A slot admits a statement on a node. Its DuckDB scheduler can run many threads
+    // on one statement and shares those threads with every other statement there.
+    json::object workers;
+    if (plan.eligible && runtime_.cluster) {
+      const auto& self = runtime_.cluster->options().node_name;
+      auto base = PlacedSlots(plan, self, false);
+      for (const auto& [node, total] : PlacedSlots(plan, self, true)) {
+        workers[node] = json::object{{"base_slots", base[node]}, {"replacement_slots", total - base[node]}};
+      }
+      // Per-node engine settings have the same visibility as hardcharger_cluster_members().
+      if (full_admin()) {
+        for (auto& worker : workers) worker.value().as_object()["engine_threads"] = nullptr;
+        for (const auto& member : runtime_.cluster->Members()) {
+          if (!member.threads || (member.source != "self" && !runtime_.cluster->Alive(member))) continue;
+          if (auto* worker = workers.if_contains(member.node_name))
+            worker->as_object()["engine_threads"] = *member.threads;
+        }
+      }
+    }
+    row("worker_capacity", workers.empty() ? "" : json::serialize(workers));
+  }
+  {
     const int64_t race = settings().race_delay_ms.value_or(1000);
-    row("race", races ? "one node first; the cluster joins after " + std::to_string(race) + " ms"
+    const char* run_on = "on one node";
+    if (planned_with_margin && plan.eligible) {
+      run_on = "across the cluster, unless one node is estimated at under half its cost";
+    } else if (!planned_with_margin && skip.run_on == "cluster") {
+      run_on = "in auto mode after a cluster planning error";
+    }
+    row("race", races                 ? "one node first; the cluster joins after " + std::to_string(race) + " ms"
                 : skip.run_on.empty() ? std::string("no")
-                                      : "no: " + skip.why + "; runs " +
-                                            (skip.run_on == "cluster" ? "across the cluster, unless one node is estimated at under half its cost"
-                                                                      : "on one node"));
+                                      : "no: " + skip.why + "; runs " + run_on);
   }
   row("estimated_split_source_bytes", plan.source_bytes > 0 ? std::to_string(plan.source_bytes) : "");
   row("aggregates", plan.eligible ? std::to_string(plan.aggregates) : "");
@@ -5405,9 +5618,11 @@ namespace {
 NodeProgress TrackFragmentProgress(std::weak_ptr<Execution> execution, std::string stage,
                                    const std::vector<std::string>& nodes, const InternalStatement& query) {
   boost::json::array fragments;
-  for (const auto& node : nodes) fragments.push_back(boost::json::object{
-      {"node", node}, {"state", "queued"}, {"sql", LoggableSql(query.sql, kInternalSqlLimit)},
-      {"parameters", InternalParameters(query)}});
+  const auto sql = LoggableSql(query.sql, kInternalSqlLimit);
+  const auto parameters = InternalParameters(query);
+  for (const auto& node : nodes)
+    fragments.push_back(
+        boost::json::object{{"node", node}, {"state", "queued"}, {"sql", sql}, {"parameters", parameters}});
   if (auto current = execution.lock()) current->SetDistributionPart(stage,
       {{"plan", "fragments"}, {"nodes", static_cast<int64_t>(nodes.size())},
        {"state", "running"}, {"fragments", std::move(fragments)}});

@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "linux": {
+      "deb": {
+        "depends": ["libssl3", "ca-certificates", "openssl"],
+        "recommends": ["pkexec | policykit-1", "gnome-keyring"]
+      }
+    }
+  }
+}

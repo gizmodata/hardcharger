@@ -42,7 +42,7 @@ class Postgres:
         self.port = free_port()
         subprocess.run(args=["docker", "run", "-d", "--name", self.name, "-e", "POSTGRES_USER=hardcharger",
                              "-e", f"POSTGRES_PASSWORD={self.password}", "-e", "POSTGRES_DB=hardcharger",
-                             "-p", f"127.0.0.1:{self.port}:5432", "postgres:17-alpine"],
+                             "-p", f"127.0.0.1:{self.port}:5432", "postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67"],
                        check=True, capture_output=True, timeout=300)
         self.wait_ready()
         self.uri = f"postgresql://hardcharger:{self.password}@127.0.0.1:{self.port}/hardcharger"

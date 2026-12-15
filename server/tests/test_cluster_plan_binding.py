@@ -136,6 +136,42 @@ def test_a_statement_its_session_may_not_bind_is_refused_before_it_is_planned(pa
 
 
 @pytest.mark.test_hooks
+def test_collated_set_inputs_stay_on_one_node(launcher, tmp_path):
+    """A collation can live only on the right input. A gather strips it from
+    Arrow's VARCHAR and changes which pairs of rows DuckDB compares equal."""
+    h.assert_test_hooks()
+    cluster = h.start_cluster(launcher=launcher, count=3, threads=2, memory="1GiB", env_for=lambda name: h.PLAN_AS_LARGE)
+    with duckdb.connect() as writer:
+        for part in range(6):
+            writer.execute(query=f"""
+                COPY (SELECT i, i % 11 AS g, i % 31 AS n,
+                             CASE WHEN i % 17 <> 0 THEN repeat('A' || (i % 13)::VARCHAR, 12) END AS s,
+                             CASE WHEN i % 19 <> 0 THEN DATE '2024-01-01' + (i % 137)::INT END AS t
+                      FROM range({part * 24000}, {(part + 1) * 24000}) AS x(i))
+                TO '{tmp_path / f"part-{part}.parquet"}' (FORMAT parquet)
+            """)
+    source = f"read_parquet('{tmp_path / '*.parquet'}')"
+    session = cluster.coordinator.running.admin()
+    try:
+        session.execute(sql="SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false")
+        for op in ("EXCEPT", "EXCEPT ALL", "INTERSECT", "INTERSECT ALL", "UNION", "UNION ALL"):
+            for distinct in ("DISTINCT ", ""):
+                left = f"SELECT {distinct}s,t FROM {source} WHERE i%3<>2"
+                right = f"SELECT {distinct}lower(s) COLLATE nocase,t FROM {source} WHERE i%3=2 AND g<3 AND n>5"
+                sql = f"SELECT count(*) AS n FROM (({left}) {op} ({right}))"
+                session.execute(sql="SET hardcharger.distribution='off'")
+                expected = session.scalar(sql=sql)
+                session.execute(sql="SET hardcharger.distribution='auto'")
+                plan = h.explain(session=session, sql=sql)
+                assert session.scalar(sql=sql) == expected, (op, distinct)
+                assert plan["eligible"] == "false" and "collation" in plan["reason"], (op, distinct)
+                session.execute(sql="SET hardcharger.distribution='force'")
+                assert "collation" in session.error(sql=sql)["detail"], (op, distinct)
+    finally:
+        session.close()
+
+
+@pytest.mark.test_hooks
 def test_planning_starts_no_stage_and_a_run_starts_each_stage_once(launcher, tmp_path):
     """A scalar subquery over the files: its aggregate is computed on the nodes, gathered and finished on the
     asking node, and the one row is sent to every node for the outer query. The stage that sends it is bound

@@ -13,7 +13,11 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 import pathlib
+import secrets
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -268,6 +272,14 @@ def ranger():
     admin.stop()
 
 
+@pytest.fixture
+def isolated_ranger():
+    """Bad credentials and rejected downloads must not alter the shared Admin's history."""
+    admin = FakeRangerAdmin()
+    yield admin
+    admin.stop()
+
+
 @pytest.fixture(scope="module")
 def solr():
     service = FakeSolr()
@@ -350,6 +362,65 @@ def test_ranger_options_are_checked_at_startup(launcher, store, env, store_neede
     running = launcher.start(env=env, expect_up=False)
     assert running.process.wait(timeout=20) == 2
     assert message in running.log()
+
+
+@pytest.mark.parametrize(argnames="option", argvalues=["rbac_ranger_url", "rbac_ranger_audit_url"])
+@pytest.mark.parametrize(argnames="component", argvalues=["userinfo", "query", "fragment"])
+def test_ranger_requires_base_urls(launcher, store, ranger, option, component):
+    marker = secrets.token_hex(nbytes=12)
+    invalid = {
+        "userinfo": f"http://user:{marker}@127.0.0.1",
+        "query": f"http://127.0.0.1/path?q={marker}",
+        "fragment": f"http://127.0.0.1/path#{marker}",
+    }
+    env = ranger_env(admin=ranger, HARDCHARGER_RBAC_STORE_URI=store.new_database())
+    env["HARDCHARGER_" + option.upper()] = invalid[component]
+    running = launcher.start(env=env, expect_up=False)
+    assert running.process.wait(timeout=20) == 2
+    assert f"{option} must be an http:// or https:// URL" in running.log()
+    assert marker not in running.log()
+
+
+def test_ranger_transport_errors_omit_endpoint_paths(launcher, store, ranger):
+    marker = secrets.token_hex(nbytes=12)
+    endpoint = f"http://127.0.0.1:{free_port()}/{marker}"
+    env = ranger_env(admin=ranger, HARDCHARGER_RBAC_RANGER_URL=endpoint)
+    unavailable = start_rbac_server(launcher=launcher, store_uri=store.new_database(), env=env)
+    assert "Ranger Admin request failed" in unavailable.log()
+    assert marker not in unavailable.log()
+
+    env = ranger_env(admin=ranger, HARDCHARGER_RBAC_RANGER_AUDIT_URL=endpoint,
+                     HARDCHARGER_RBAC_RANGER_AUDIT_FLUSH_MS="100")
+    auditing = start_rbac_server(launcher=launcher, store_uri=store.new_database(), env=env)
+    setup_data(admin=auditing.admin())
+    assert not as_user(server=auditing, name="dave", sql="SELECT id FROM orders")
+    eventually(check=lambda: "Ranger audit request failed" in auditing.log(), what="audit transport error")
+    assert marker not in auditing.log()
+
+
+def test_ranger_authentication_errors_omit_credentials(launcher, store, isolated_ranger):
+    marker = secrets.token_hex(nbytes=12)
+    env = ranger_env(admin=isolated_ranger, HARDCHARGER_RBAC_RANGER_PASSWORD=marker)
+    rejected = start_rbac_server(launcher=launcher, store_uri=store.new_database(), env=env)
+    assert "HTTP 401" in rejected.log()
+    assert marker not in rejected.log()
+    assert basic(user=PLUGIN_USER, password=marker) not in rejected.log()
+
+    env.update(HARDCHARGER_RBAC_STORE_URI=store.new_database(), HARDCHARGER_RBAC_RANGER_USERNAME="")
+    invalid = launcher.start(env=env, expect_up=False)
+    assert invalid.process.wait(timeout=20) == 2
+    assert marker not in invalid.log()
+
+
+def test_registration_script_rejects_credentials_in_url():
+    script = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "ranger-register-servicedef.py"
+    marker = secrets.token_hex(nbytes=12)
+    result = subprocess.run(args=[sys.executable, script, "--ranger-url", f"http://user:{marker}@127.0.0.1"],
+                            env={**os.environ, "RANGER_ADMIN_PASSWORD": secrets.token_hex(nbytes=12)},
+                            capture_output=True, text=True, timeout=20)
+    assert result.returncode != 0
+    assert "base URL" in result.stderr
+    assert marker not in result.stderr + result.stdout
 
 
 # ---- Access policies ----
@@ -524,6 +595,27 @@ def test_metrics_say_how_the_download_is_doing(server, ranger):
 
 
 # ---- Ranger Admin down ----
+
+def test_wrong_service_download_never_replaces_the_last_good_policy_set(launcher, store, isolated_ranger):
+    ranger = isolated_ranger
+    wrong = {"serviceName": "different_service"}
+    ranger.set_policies(policies=baseline_policies(), extra=wrong)
+    env = ranger_env(admin=ranger, HARDCHARGER_RBAC_RANGER_MAX_POLICY_AGE_SECONDS="1")
+    server = start_rbac_server(launcher=launcher, store_uri=store.new_database(), env=env)
+    admin = server.admin()
+    setup_data(admin=admin)
+    query = "SELECT id FROM orders"
+    assert "no policies" in as_user(server=server, name="dave", sql=query)
+    ranger.set_policies(policies=baseline_policies())
+    eventually(check=lambda: not as_user(server=server, name="dave", sql=query), what="valid policies")
+    version = metric(admin=admin, name="hardcharger_ranger_policy_version")
+    ranger.set_policies(policies=baseline_policies(), extra=wrong)
+    eventually(check=lambda: "has not answered" in as_user(server=server, name="dave", sql=query),
+               what="the last valid policies to expire")
+    assert metric(admin=admin, name="hardcharger_ranger_policy_version") == version
+    ranger.set_policies(policies=baseline_policies())
+    eventually(check=lambda: not as_user(server=server, name="dave", sql=query), what="recovery")
+
 
 def test_no_policies_and_no_answer_refuse_store_users(launcher, store):
     admin_fake = FakeRangerAdmin()

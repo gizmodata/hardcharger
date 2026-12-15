@@ -7,12 +7,69 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2.15.1] - 2026-12-15
+
 ### Added
 
-- **Apache Ranger can decide data access (opt-in).** With `rbac_ranger_url` and
-  `rbac_ranger_service_name` set, along with `rbac_store_uri`, the server downloads the policies
-  of a Ranger service of the new `hardcharger` type from Ranger Admin and enforces them in its
-  plan check.
+- **Hardcharger Desktop for Linux (Preview)** includes DEB and AppImage downloads
+  for x86-64-v3 and Arm64, signed in-app updates, a dashboard that stays accessible
+  without a system tray, and administrator-managed certificate trust for local TLS.
+  Packaging tests open the SQL workspace and check zoom shortcuts in both windows.
+  See the [Linux installation guide](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/desktop-app.md#install-on-linux).
+  [#82](https://github.com/gizmodata/hardcharger/issues/82)
+- The [`duckdb` configuration section](https://github.com/gizmodata/hardcharger/blob/v2.15.1/README.md#duckdb-startup-settings) applies
+  built-in DuckDB settings such as `threads` at startup. It also accepts
+  `HARDCHARGER_DUCKDB_<SETTING>` and repeated `--duckdb setting=value` flags.
+  Desktop and Helm expose the same settings. A local cluster divides the thread
+  and memory budgets among its nodes. Startup settings exclude HTTP proxy URLs
+  and credentials to keep them out of public configuration and logs.
+  [#113](https://github.com/gizmodata/hardcharger/issues/113)
+- The [Kubernetes quickstart](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/kubernetes-in-five-minutes.md) installs
+  PostgreSQL and MinIO with the Helm chart and opens a shared DuckLake on
+  every node. Enable it with `quickstart.enabled=true` for a disposable demo.
+  [#117](https://github.com/gizmodata/hardcharger/issues/117)
+- [`EXPLAIN DISTRIBUTED`](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/distributed.md#reading-explain-distributed)
+  shows files or row groups per node for each split scan and reports worker
+  statement slots separately from recovery slots. Unrestricted administrators
+  also see each node's shared DuckDB thread count.
+  [#137](https://github.com/gizmodata/hardcharger/issues/137)
+- The [local cluster diagnostic](https://github.com/gizmodata/hardcharger/blob/v2.15.1/bench/cluster-progress.md) records worker CPU,
+  memory, fragment progress and admission waits during paired queries.
+- A three-node regression checks that cancelling a blocked result stream
+  releases worker slots and lets a queued query on another coordinator
+  finish while the first client still holds its response open.
+  [#134](https://github.com/gizmodata/hardcharger/issues/134)
+- An opt-in [scan memory profile](https://github.com/gizmodata/hardcharger/blob/v2.15.1/bench/cluster-progress.md#profiling-repeated-scans)
+  compares worker RSS with DuckDB memory and external file cache usage during
+  repeated scans and after cache eviction.
+  [#123](https://github.com/gizmodata/hardcharger/issues/123)
+- Distributed statements waiting for worker slots, memory or an earlier request
+  report the blocked node in query progress, SQL Monitor and the interactive
+  client. Previously a statement could wait indefinitely for workers. The new
+  default is 300 seconds across all nodes and retries. Set
+  `cluster_distribution_admission_timeout` at startup or change
+  `hardcharger.distribution_admission_timeout` per session or globally.
+  Zero removes that limit. [#135](https://github.com/gizmodata/hardcharger/issues/135)
+- The interactive client and SQL Monitor identify which side won an automatic
+  race. A worker wait on the cluster side leaves the statement running while
+  the local query makes progress. A regression test checks that a local win
+  releases reservations and clears the worker queue before the client fetches
+  its result. [#135](https://github.com/gizmodata/hardcharger/issues/135)
+- A [fragment progress benchmark](https://github.com/gizmodata/hardcharger/blob/v2.15.1/server/tests/bench_fragment_progress.py)
+  measures coordinator CPU while workers report unchanged progress and
+  verifies the next worker completion and cancellation. [#134](https://github.com/gizmodata/hardcharger/issues/134)
+- A regression test checks that ten concurrent ClickBench-style Parquet
+  aggregations wait for two statement slots and return the expected answers
+  under a shared 256 MiB DuckDB memory limit. [#74](https://github.com/gizmodata/hardcharger/issues/74)
+
+- **Apache Ranger can decide data access (opt-in).** Chris Harrison contributed
+  the [Ranger integration](https://github.com/gizmodata/hardcharger/pull/110).
+  Set `rbac_ranger_url`, `rbac_ranger_service_name` and `rbac_store_uri` to download
+  policies from a `hardcharger` service in Ranger Admin. The server enforces those
+  policies when it checks each query plan.
+  - Use HTTP or HTTPS base URLs for Ranger Admin and its audit store. Paths are supported.
+    Supply credentials through the separate authentication settings and omit query strings
+    and fragments from both URLs.
   - **Access policies** decide object and column privileges, with allow and deny items and
     their exceptions, override priority, validity schedules, groups, Ranger roles, `{USER}` and
     `{OWNER}`. Access is denied when no policy decides.
@@ -53,6 +110,150 @@ own changelog in `python/CHANGELOG.md`.
 - **HTTP client:** custom headers, client certificates (mutual TLS), a custom CA bundle,
   conditional requests (`304 Not Modified`), millisecond timeouts and POST with a body. The Ranger
   client and the audit sink use them.
+
+### Changed
+
+- Hardcharger Engine v2.0.5 keeps the DuckDB v2.0.1 extension ABI. When combining
+  exported aggregate states, use the same function name and input types on
+  both sides, including aliases such as `arg_max` and `max_by`. For indexed
+  and nested columns, `UPDATE ... FROM` checks `NOT NULL` and `CHECK` on every
+  source match. The optimizer preserves the placement of expressions wrapped
+  by compressed materialization.
+- In automatic distribution mode, scans estimated to read more than one
+  billion rows before filtering now skip the race between one node and the
+  cluster. The previous threshold was two billion. Set
+  `hardcharger.race_max_rows` to override it, or use `0` to disable the upper bound.
+- Distributed scans, top-N queries and partial aggregates can run alongside
+  other work even on a final attempt or with `hardcharger.stage_retries = 0`.
+  Under pressure, each eligible gather reader keeps one spare slot on its
+  last attempt instead of reserving a fallback slot for every worker.
+  When full recovery would exceed 64 simultaneous parts per statement on
+  one node, a read can still run without spares if only its base work fits.
+  [#136](https://github.com/gizmodata/hardcharger/issues/136)
+- For correlated aggregates over Parquet such as TPC-H Q17, the distributed
+  planner can skip a redundant scan when both sides read the same unfiltered
+  integer column. Workers filter the facts before exchanging rows.
+- The [distributed query guide](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/distributed.md#checking-worker-capacity)
+  explains how to check live thread and memory budgets, interpret worker
+  slots and distinguish worker waits from the local statement queue.
+- PostgreSQL 17 Alpine and 18 integration test containers use pinned
+  multi-architecture image digests. [#131](https://github.com/gizmodata/hardcharger/issues/131)
+- CI checks the Engine SDK checksum manifest against the digest pinned
+  alongside the engine source before installing a release archive.
+  [#130](https://github.com/gizmodata/hardcharger/issues/130)
+- Multi-node Helm installations route clients to pod 0 so sessions survive
+  source IP changes behind a proxy. Reconnect after upgrading. The headless
+  Service still includes all nodes. [#132](https://github.com/gizmodata/hardcharger/issues/132)
+- Statements with collated text in either input of `EXCEPT`, `INTERSECT` or
+  `UNION` stay on one node. A distributed query could previously lose the
+  right input's collation and return incorrect rows.
+
+- With direct exchange, workers can compute `EXCEPT` on matching partitions of two `SELECT DISTINCT`
+  inputs. For queries such as TPC-DS Q87, the coordinator can then gather
+  one partial count per worker.
+  [#126](https://github.com/gizmodata/hardcharger/issues/126)
+
+- Distributed DuckLake and Parquet scans with more than 1,024 distinct files use compact filename
+  ranges when their byte balance is close to the greedy file assignment.
+  This avoids evaluating long lists of filenames before opening each file.
+  Worker retries preserve SQL-like text in quoted paths and comments.
+  [#137](https://github.com/gizmodata/hardcharger/issues/137)
+- Distributed DuckLake planning batches the catalog lookups for grouping
+  and join columns and reuses identical file and delete listings within
+  the same plan and snapshot. Each column still has its own distinct count.
+- When only one source in a join can use matching ranges, the planner
+  skips the Parquet footer or DuckLake catalog lookup for those ranges.
+  Join columns that need the same Parquet files share one footer sample.
+  `EXPLAIN DISTRIBUTED` shows how many columns shared each sample.
+- When planning waits for distinct counts, workers can sketch up to four
+  columns in one scan of the same Parquet files. Each column keeps its own
+  cached estimate and excludes its own NULLs.
+- Startup checks ownership and name holders through PostgreSQL's object
+  indexes while registering large catalogs. The [first-start benchmark](https://github.com/gizmodata/hardcharger/blob/v2.15.1/server/tests/bench_rbac_startup.py)
+  measures startup and scan counts at 30,000 and one million names.
+  [#124](https://github.com/gizmodata/hardcharger/issues/124)
+- Access-control updates take the shared version row only after writing the
+  changes and their journal entry. Other replicas can commit while a large
+  catalog is being registered. A writer that loses a race rechecks permissions
+  against the new version. Revoking a scoped token removes children created
+  concurrently, and a pending request to mint a child stops if its parent
+  was revoked. [#125](https://github.com/gizmodata/hardcharger/issues/125)
+- The release workflow assigns ThreadSanitizer test files consistently and
+  runs the Windows serial and parallel suites on separate standard runners
+  against the same binaries. Each Windows test job creates its own PostgreSQL
+  database for access-control tests. Both suites must pass before signing.
+  [#118](https://github.com/gizmodata/hardcharger/issues/118)
+- Cancelling a distributed attempt also cancels the statements on its
+  reserved worker sessions. Chargewire retries the interrupt if cancellation
+  arrives before DuckDB starts executing. Worker capacity remains charged
+  until the session releases it. [#134](https://github.com/gizmodata/hardcharger/issues/134)
+
+### Fixed
+
+- Reconsider expensive single-node plans for grouped semi joins when a
+  DuckLake filter exceeds the planning budget and distinct-count estimates
+  disagree sharply with the optimizer. Recheck only the affected inputs,
+  retaining measured filter counts through projections and the larger
+  estimate for memory use. If a stage cannot be written as SQL, the
+  planner can still compare plans that avoid it. After a worker loss, a
+  retry also rechecks the cost on the remaining nodes while keeping the
+  original lake snapshot. Explicit NDV settings are unchanged.
+- `EXPLAIN DISTRIBUTED` now follows the execution decision for queries too
+  large to race, including when the planner keeps the query on one node.
+- Local clusters give each node a separate spill directory below an explicit
+  `duckdb.temp_directory`. Startup errors retain file names and port numbers
+  that contain digits used in DuckDB settings. [#113](https://github.com/gizmodata/hardcharger/issues/113)
+- The Helm chart renders whole numbers in `server.duckdb` and `server.extraEnv`
+  as decimal integers so large byte limits pass startup validation. Quickstart
+  stops with recovery instructions if an earlier installation left data
+  volumes without their matching Secret. [#117](https://github.com/gizmodata/hardcharger/issues/117)
+- Local clusters choose exchange, client and cluster ports together. An
+  exchange could otherwise take another node's port during startup and leave
+  the cluster a worker short.
+- Startup and `ATTACH` give competing writers more time between batches of
+  object registrations on a shared PostgreSQL access-control store. This
+  reduces repeated retries of concurrent `CREATE TABLE` statements.
+  Repeated conflicts during registration now shrink the uncommitted batch
+  so it can finish between writes on another replica.
+- Distributed scans compare file paths byte for byte. A case- or accent-insensitive
+  default collation could previously assign the same file to multiple workers
+  and count its rows more than once.
+- After a worker loss, `auto` refuses a local retry that would drop the original
+  lake snapshot. A two-node aggregate without spare recovery slots could
+  previously include a later commit, even when reading through a view.
+- The hash exchange retry test now waits for a worker to send data before
+  stopping it. A faster repeat could previously finish before the timed
+  stop and report a missing retry.
+- SQL Monitor counts time waiting for workers as execution time. The local
+  queue duration stays fixed once the statement starts, even while its
+  status shows **Queued** for workers.
+- `hardcharger_duckdb_memory_limit_bytes` now reports the engine's exact
+  byte limit after a cluster node reserves stream memory and after a live
+  `SET GLOBAL memory_limit`. Both Prometheus and SQL use this value.
+- An idle connection to the metrics port no longer holds up other scrapes
+  or prevents the server from stopping. [#13](https://github.com/gizmodata/hardcharger/issues/13)
+- The coordinator no longer replays every previously completed stream when
+  another worker finishes. It reports each completion once and publishes
+  the final rows and timings together when the last stream ends.
+- Repeated worker status reports leave the progress document untouched
+  when neither state nor progress changed. The coordinator redacts each
+  shared statement once before recording the per-node SQL and parameters.
+- Cluster tests reserve the port used to re-enable a saved configuration
+  and wait for every replica to load the setup policies before testing
+  distributed writes. Mid-query access revocation still interrupts work.
+- The browser test records distributed worker counts while it takes a
+  screenshot, so a quick second stage no longer goes unobserved.
+- Gather recovery tests verify the replacement worker and the completed
+  fragment even when a connection fails before its first batch arrives.
+- Failed iOS simulator tests retain device diagnostics and report simulator
+  service crashes separately from XCTest failures. The original test failure
+  still blocks release. [#128](https://github.com/gizmodata/hardcharger/issues/128)
+- The desktop command access test now checks all five workspace commands in both
+  debug and release builds, including rejections from other windows and origins.
+  [#129](https://github.com/gizmodata/hardcharger/issues/129)
+- A Linux server with `--stop-on-stdin-close` can now exit on SIGTERM while
+  its parent still holds the pipe open. On Fedora 43, closing the desktop
+  app could previously hang after the server reported it had stopped.
 
 ## [2.15.0] - 2026-12-11
 

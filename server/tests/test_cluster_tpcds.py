@@ -29,7 +29,7 @@ pytestmark = pytest.mark.serial
 DISTRIBUTED_QUERIES = {
     1, 2, 3, 6, 7, 8, 9, 13, 15, 16, 17, 19, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31,
     32, 33, 34, 36, 39, 40, 41, 42, 43, 44, 45, 46, 48, 50, 52, 54, 55, 56, 58, 59,
-    60, 61, 62, 64, 68, 71, 72, 78, 81, 83, 85, 88, 90, 91, 92, 93, 94, 95, 96, 99,
+    60, 61, 62, 64, 68, 71, 72, 78, 81, 83, 85, 87, 88, 90, 91, 92, 93, 94, 95, 96, 99,
 }
 
 
@@ -231,6 +231,13 @@ def test_tpcds_matches_single_node(tpcds, number):
             assert case["distributed"], f"Q{number} lost its established distributed coverage: {plan}"
         if number == 7:
             assert case["distributed"] and case["exchanged"], "This join must exercise an exchange"
+        if number == 87:
+            # The EXCEPT chain and DISTINCTs stay on the workers. Only a
+            # partial count per node should reach the final gather.
+            dist = detail["distribution"]
+            gathers = {stage["stage"] for stage in dist["stages"] if stage["kind"] == "gather"}
+            rows = [f["rows"] for f in dist["fragments"] if f["stage"] in gathers]
+            assert case["exchanged"] and rows == [1] * len(tpcds["nodes"])
         assert_same_result(expected=expected, actual=actual)
         case["status"] = "passed"
     except Exception as error:

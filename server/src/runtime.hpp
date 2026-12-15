@@ -53,6 +53,7 @@ struct Runtime {
         instance_id(std::move(instance_id)),
         sessions(config.max_sessions),
         query_timeout_seconds(config.query_timeout_seconds),
+        distribution_admission_timeout(config.cluster_distribution_admission_timeout),
         idle_in_transaction_session_timeout(config.idle_in_transaction_session_timeout),
         query_log_level(ParseLogLevel(config.query_log_level)),
         auth_log_level(ParseLogLevel(config.auth_log_level)),
@@ -69,6 +70,7 @@ struct Runtime {
   }
 
   const Config& config;
+  std::map<std::string, std::string> duckdb_startup;  // effective settings after init SQL, before clients
   const std::string instance_id;  // a UUID, new for every process
 
   SessionRegistry sessions;
@@ -124,6 +126,7 @@ struct Runtime {
 
   // Live-adjustable with SET GLOBAL.
   std::atomic<int64_t> query_timeout_seconds;
+  std::atomic<int64_t> distribution_admission_timeout;
   std::atomic<int64_t> idle_in_transaction_session_timeout;  // seconds; 0 = never
   std::atomic<LogLevel> query_log_level;
   const LogLevel auth_log_level;

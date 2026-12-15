@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <numeric>
 
 namespace hardcharger::plan {
 
@@ -73,6 +74,54 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
     shares[least].push_back(file);
     weight[least] += sized ? std::max<int64_t>(file->bytes, 1) : 1;
   }
+  // Paths identify exact files, even when the caller's default collation
+  // considers distinct names equal. Use the same byte ordering as std::string.
+  const std::string path = "filename COLLATE \"binary\"";
+  // DuckDB evaluates a filename filter against each candidate file before opening
+  // it. A long IN list makes even an idle reader copy and evaluate that whole
+  // expression per file. Try one contiguous path range per node for large lists,
+  // retaining the greedy split if the ranges would unbalance the bytes.
+  const size_t count = static_cast<size_t>(tasks);
+  if (order.size() > 1024 && order.size() > 2 * count) {
+    std::sort(order.begin(), order.end(), [](const ScanFile* a, const ScanFile* b) { return a->path < b->path; });
+    const int64_t total = std::accumulate(weight.begin(), weight.end(), int64_t{0});
+    std::vector<int64_t> prefix{0};
+    prefix.reserve(order.size() + 1);
+    for (const auto* file : order) prefix.push_back(prefix.back() + (sized ? std::max<int64_t>(file->bytes, 1) : 1));
+    std::vector<size_t> cuts{0};
+    for (size_t i = 1; i < count; ++i) {
+      // Nearest cumulative weight, leaving at least one distinct path for every node.
+      const double target = static_cast<double>(total) * i / count;
+      const size_t first = cuts.back() + 1;
+      const size_t last = order.size() - (count - i);
+      size_t cut = std::lower_bound(prefix.begin() + first, prefix.begin() + last, target) - prefix.begin();
+      if (cut > first && target - prefix[cut - 1] <= prefix[cut] - target) --cut;
+      cuts.push_back(cut);
+    }
+    cuts.push_back(order.size());
+    int64_t most = 0;
+    for (size_t i = 0; i < count; ++i) most = std::max(most, prefix[cuts[i + 1]] - prefix[cuts[i]]);
+    if (most <= 1.10 * *std::max_element(weight.begin(), weight.end())) {
+      // Open ends cover unlisted paths; task zero takes NULLs too.
+      auto bound = [&](size_t i) { return "'" + dd::StringUtil::Replace(order[cuts[i]]->path, "'", "''") + "'"; };
+      ScanSplit split;
+      for (size_t i = 0; i < count; ++i) {
+        split.share.counts.push_back(cuts[i + 1] - cuts[i]);
+        if (i == 0)
+          split.predicates.push_back("(filename IS NULL OR " + path + " < " + bound(1) + ")");
+        else {
+          std::string predicate = path + " >= " + bound(i);
+          if (i + 1 < count) predicate += " AND " + path + " < " + bound(i + 1);
+          split.predicates.push_back(std::move(predicate));
+        }
+      }
+      if (balance) {
+        balance->heaviest = static_cast<double>(most) / static_cast<double>(total);
+        balance->idle = 0;
+      }
+      return split;
+    }
+  }
   if (balance) {
     int64_t all = 0;
     for (int64_t one : weight) all += one;
@@ -85,19 +134,22 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
     return out;
   };
   ScanSplit split;
+  for (const auto& share : shares) split.share.counts.push_back(share.size());
   std::vector<const ScanFile*> others;
   for (int task = 1; task < tasks; ++task) others.insert(others.end(), shares[task].begin(), shares[task].end());
   // Everything that is not another task's: this task's files, and rows of no listed file.
-  split.predicates.push_back(others.empty() ? "TRUE" : "COALESCE(NOT (filename IN (" + list(others) + ")), TRUE)");
+  split.predicates.push_back(others.empty() ? "TRUE" : "COALESCE(NOT (" + path + " IN (" + list(others) + ")), TRUE)");
   for (int task = 1; task < tasks; ++task) {
     // IS TRUE keeps the test a per-file constant inside the scan (an unguarded IN over many
     // constants becomes a join probing every row) and gives rows without a file to the first task.
-    split.predicates.push_back(shares[task].empty() ? "FALSE" : "(filename IN (" + list(shares[task]) + ")) IS TRUE");
+    split.predicates.push_back(shares[task].empty() ? "FALSE"
+                                                    : "(" + path + " IN (" + list(shares[task]) + ")) IS TRUE");
   }
   return split;
 }
 
-std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks, double* heaviest) {
+std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks, double* heaviest,
+                                            std::vector<size_t>* touched) {
   if (tasks < 2 || files.empty()) return std::nullopt;
   const size_t count = static_cast<size_t>(tasks);
   std::vector<int64_t> rows;    // each file's
@@ -152,14 +204,21 @@ std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_
     if (cut <= (cuts.empty() ? 0 : cuts.back()) || cut >= longest) return std::nullopt;
     cuts.push_back(cut);
   }
-  // What each task reads: every row group its range touches, whole.
+  // What each task reads: every row group its range touches, whole. Within each file
+  // both the groups and ranges are ordered. Advance past each range just once.
   std::vector<double> work(count, 0);
+  std::vector<size_t> groups_per_task(count, 0);
   for (const auto& groups : files) {
     int64_t at = 0;
+    size_t first = 0;
     for (int64_t group : groups) {
+      if (!group) continue;
       const int64_t end = at + group;
-      for (size_t i = 0; group > 0 && i < count; ++i) {
-        if ((i == cuts.size() || at < cuts[i]) && (i == 0 || end > cuts[i - 1])) work[i] += static_cast<double>(group);
+      while (first < cuts.size() && cuts[first] <= at) ++first;
+      for (size_t i = first; i < count; ++i) {
+        work[i] += static_cast<double>(group);
+        ++groups_per_task[i];
+        if (i == cuts.size() || end <= cuts[i]) break;
       }
       at = end;
     }
@@ -170,6 +229,7 @@ std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_
   const double most = *std::max_element(work.begin(), work.end());
   if (2 * read > 3 * static_cast<double>(total) || most > shares * share) return std::nullopt;
   if (heaviest) *heaviest = most / static_cast<double>(total);
+  if (touched) *touched = std::move(groups_per_task);
   return cuts;
 }
 

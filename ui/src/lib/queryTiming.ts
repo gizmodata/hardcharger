@@ -1,4 +1,4 @@
-import type { MonitoredQuery } from "./sqlMonitor";
+import { timingStatus, type MonitoredQuery } from "./sqlMonitor";
 
 export interface QueryTiming {
   id: string;
@@ -12,10 +12,11 @@ export interface QueryTiming {
 
 /** Instrumentation's execution clock starts on admission, not at enqueue. */
 export function queryTimings(query: MonitoredQuery, now: number): QueryTiming[] {
+  const status = timingStatus(query);
   // Refused/cancelled queue entries retain enqueue_time as a placeholder start.
   // Real completed executions always record fetch_end, even without result batches.
   const neverExecuted =
-    query.status === "queued" ||
+    status === "queued" ||
     (query.enqueue_time !== null &&
       query.execution_start_time === query.enqueue_time &&
       query.fetch_start_time === null &&
@@ -48,7 +49,7 @@ export function queryTimings(query: MonitoredQuery, now: number): QueryTiming[] 
         : neverExecuted
           ? (query.cursor_close_time ?? query.execution_end_time)
           : executionStart,
-      query.status === "queued",
+      status === "queued",
       query.enqueue_time === null ? "Not queued" : "Not recorded",
     ),
     step(
@@ -56,7 +57,7 @@ export function queryTimings(query: MonitoredQuery, now: number): QueryTiming[] 
       "Execution / result cursor",
       executionStart,
       neverExecuted ? null : query.execution_end_time,
-      query.status === "executing",
+      status === "executing",
       neverExecuted ? "Not started" : "Not recorded",
     ),
     step(
@@ -66,7 +67,7 @@ export function queryTimings(query: MonitoredQuery, now: number): QueryTiming[] 
       query.fetch_start_time ?? query.fetch_end_time,
       !neverExecuted && query.cursor_close_time === null,
     ),
-    step("fetch", "Fetch results", query.fetch_start_time, query.fetch_end_time, query.status === "fetching"),
+    step("fetch", "Fetch results", query.fetch_start_time, query.fetch_end_time, status === "fetching"),
     step("cursor", "Release cursor", query.fetch_end_time, query.cursor_close_time, query.fetch_end_time !== null),
     step("total", "Total", query.enqueue_time ?? query.execution_start_time, query.cursor_close_time, true),
   ];

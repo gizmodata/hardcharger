@@ -215,7 +215,7 @@ cmake -S server -B server/build -G Ninja -DCMAKE_BUILD_TYPE=Release   # the one 
 cmake --build server/build
 docker compose -f server/tests/docker-compose.yml up -d --wait  # PostgreSQL + S3 for the DuckLake suites
 docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger -e POSTGRES_PASSWORD=hardcharger \
-  -e POSTGRES_DB=hardcharger -p 127.0.0.1:55433:5432 postgres:17-alpine   # the RBAC store
+  -e POSTGRES_DB=hardcharger -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67   # the RBAC store
 cd server/tests && .venv/bin/python -m pytest -q   # binaries default to ../build
 ```
 

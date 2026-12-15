@@ -239,6 +239,45 @@ def test_a_first_plan_does_not_wait_for_its_sketches(tpch):
         session.execute(sql="SET hardcharger.distribution = 'auto'")
 
 
+def test_cold_parquet_sketches_share_reads_but_keep_per_column_identities(launcher, tmp_path):
+    cluster = h.start_cluster(launcher=launcher, count=3, threads=2, memory="2GiB")
+    try:
+        session = cluster.coordinator.running.admin()
+        session.execute(sql="SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false; "
+                            "SET hardcharger.distribution='off'")
+        for part in range(4):
+            path = h.sql_literal(value=(tmp_path / f"{part}.parquet").as_posix())
+            # Only the last file contributes its 17 item values. The text
+            # column there is entirely NULL and must not hide those items.
+            session.execute(sql=f"COPY (SELECT i % 17 + {100 * part} AS item, "
+                                f"CASE WHEN {part} < 3 THEN 'v' || (i % 5)::VARCHAR END AS label "
+                                f"FROM range(10000) t(i)) TO {path} (FORMAT PARQUET)")
+        files = h.sql_literal(value=(tmp_path / "*.parquet").as_posix())
+        sql = f"SELECT item, label, count(*) AS n FROM read_parquet({files}) GROUP BY item, label"
+        session.execute(sql="SET hardcharger.distribution='force'")
+        cold = h.explain(session=session, sql=sql)["placement"]
+        assert cold.count("one read of 4 Parquet files for 2 column sketches") == 1
+        assert ".item (68, exact)" in cold and ".label (5, exact)" in cold
+        warm = h.explain(session=session, sql=sql)["placement"]
+        assert "column sketches" not in warm
+        assert estimate_lines(placement=warm) == estimate_lines(placement=cold)
+        assert h.check_query(session=session, sql=sql)["status"] == "pass"
+
+        # Only one file changes. Its new items overlap the second file's,
+        # while its labels add three values. Both cached columns must change.
+        path = h.sql_literal(value=(tmp_path / "0.parquet").as_posix())
+        session.execute(sql="SET hardcharger.distribution='off'")
+        session.execute(sql=f"COPY (SELECT i % 7 + 100 AS item, 'w' || (i % 3)::VARCHAR AS label "
+                            f"FROM range(11000) t(i)) TO {path} (FORMAT PARQUET)")
+        session.execute(sql="SET hardcharger.distribution='force'")
+        changed = h.explain(session=session, sql=sql)["placement"]
+        assert "column sketches" not in changed
+        assert ".item (51, exact)" in changed and ".label (8, exact)" in changed
+        assert h.check_query(session=session, sql=sql)["status"] == "pass"
+    finally:
+        cluster.stop()
+
+
 def test_parquet_files_are_sketched_by_path_size_and_time(tpch, tmp_path):
     """read_parquet sources (a glob here): each file's sketch is kept under its path, size and
     modification time, read as the caller (read_blob, parquet_file_metadata), so a file rewritten
@@ -324,5 +363,149 @@ def test_a_wide_side_is_bounded_by_the_columns_it_reads(module_launcher):
         assert any(re.fullmatch(r"estimate: filtered part not read at plan time \(\d+ files, (\d+) bytes of the columns read; "
                                 r"the bound is \d+ files, " + str(bound) + r" bytes\)", line) for line in lines), lines
         assert h.check_query(session, QUERIES["selective_dimension"])["status"] == "pass"
+    finally:
+        cluster.stop()
+
+
+def test_ducklake_columns_share_catalog_reads_only_within_one_plan(tpch):
+    _, session = tpch
+    sql = """SELECT l_returnflag, l_linestatus, count(*) FROM lineitem
+             GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus"""
+    session.execute(sql="SET hardcharger.ndv_estimates=true; SET hardcharger.ndv_background=false")
+    try:
+        for count in (1, 2):
+            session.execute(sql="SET hardcharger.distribution='force'; CALL enable_logging('QueryLog')")
+            try:
+                placement = h.explain(session=session, sql=sql)["placement"]
+                assert "l_returnflag (3, exact)" in placement and "l_linestatus (2, exact)" in placement
+            finally:
+                session.execute(sql="CALL disable_logging(); SET hardcharger.distribution='off'")
+            # Even the warm plan has to recheck the table, columns and snapshot.
+            counts = session.rows(sql="""
+                SELECT count(*) FILTER (WHERE message ILIKE 'SELECT %ducklake_column c ON c.table_id%') AS columns_read,
+                       count(*) FILTER (WHERE message ILIKE 'SELECT %ducklake_delete_file d ON d.data_file_id%') AS files_read
+                FROM duckdb_logs WHERE type='QueryLog'
+            """)
+            assert counts == [{"columns_read": count, "files_read": count}]
+        assert h.check_query(session=session, sql=sql)["status"] == "pass"
+    finally:
+        session.execute(sql="RESET hardcharger.ndv_background; RESET hardcharger.ndv_estimates; "
+                            "SET hardcharger.distribution='auto'")
+
+
+def test_parquet_columns_share_metadata_but_keep_their_own_estimates(tpch, tmp_path):
+    _, session = tpch
+    sql = f"""SELECT region, status, count(*) FROM read_parquet('{tmp_path}/*.parquet')
+              GROUP BY region, status ORDER BY region, status"""
+    session.execute(sql="SET hardcharger.ndv_estimates = true")
+    session.execute(sql="SET hardcharger.ndv_background = false")
+    try:
+        for distinct, rows in ((7, 1000), (11, 2000)):
+            # Same paths, different sizes. A new statement must recheck the files.
+            session.execute(sql="SET hardcharger.distribution = 'off'")
+            for part in range(4):
+                session.execute(sql=f"""COPY (SELECT i % {distinct} AS region, i % 3 AS status
+                                         FROM range({rows}) t(i)) TO '{tmp_path / f'{part}.parquet'}'""")
+            session.execute(sql="SET hardcharger.distribution = 'force'")
+            plan = h.explain(session=session, sql=sql)
+            placement = plan["placement"]
+            assert f"region ({distinct}, exact)" in placement, placement
+            assert "status (3, exact)" in placement, placement
+            case = h.check_query(session=session, sql=sql)
+            assert case["status"] == "pass" and case["rows"] == 3 * distinct, case
+    finally:
+        session.execute(sql="SET hardcharger.ndv_estimates = false")
+        session.execute(sql="RESET hardcharger.ndv_background")
+        session.execute(sql="SET hardcharger.distribution = 'auto'")
+
+
+@pytest.mark.test_hooks
+def test_unmeasured_semi_join_can_reconsider_a_local_plan(module_launcher):
+    """A selective IN filters all copies of a value together. At these planning costs
+    the inflated number of groups keeps a substantial scan on the coordinator."""
+    h.assert_test_hooks()
+    data = h.tpch_data(scale=1, files=32)
+    env = {**h.PLAN_AS_LARGE, "HARDCHARGER_PLACEMENT_FILTERED_MAX_BYTES": "70000"}
+    cluster = h.start_cluster(launcher=module_launcher, count=3, threads=2, memory="2GiB",
+                              env_for=lambda name: env)
+    try:
+        h.attach_data(cluster=cluster, data=data, source="lake")
+        session = cluster.coordinator.running.admin()
+        session.execute(sql="USE lake.main; SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false")
+        # The coordinator's thread count controls the placement cost, independently
+        # of the host's CPU count. Keep the two peers small.
+        session.execute(sql="SET threads=24")
+        sql = data["queries"][20]
+        note = "semi join with unmeasured filters"
+        session.execute(sql="SET hardcharger.distribution='off'")
+        expected = h.encoded_rows(table=session.query(sql=sql))
+        session.execute(sql="SET hardcharger.distribution='auto'; SET hardcharger.ndv_estimates=true")
+        assert h.explain(session=session, sql=sql)["would_distribute"] == "false"
+        session.execute(sql="RESET hardcharger.ndv_estimates")
+        plan = h.explain(session=session, sql=sql)
+        assert plan["would_distribute"] == "true"
+        assert note in plan["placement"]
+        actual, statement, _ = h.run(session=session, sql=sql)
+        assert h.encoded_rows(table=actual) == expected
+        assert any(stage["kind"] == "exchange" for stage in statement["distribution"]["stages"])
+        cheap = h.explain(session=session, sql="SELECT count(*) FROM nation")
+        assert cheap["would_distribute"] == "false"
+        # A separate filtered join still uses its own measured row counts.
+        another = (f"SELECT * FROM ({sql.strip().rstrip(';')}) t CROSS JOIN "
+                   "(SELECT sum(s_suppkey) FROM supplier JOIN nation "
+                   "ON n_nationkey=s_nationkey WHERE n_regionkey=1) d")
+        joined = h.explain(session=session, sql=another)["placement"]
+        assert note in joined
+        assert "filtered nation: 5 rows" in joined
+        session.execute(sql="SET hardcharger.distribution='off'")
+        reference = h.encoded_rows(table=session.query(sql=another))
+        session.execute(sql="SET hardcharger.distribution='auto'")
+        assert h.encoded_rows(table=session.query(sql=another)) == reference
+
+        # An outer LIMIT makes the query eligible for a race. Neither a race
+        # nor a deliberate one-node run takes the automatic recheck path.
+        bounded = f"SELECT * FROM ({sql.strip().rstrip(';')}) t LIMIT 500000"
+        session.execute(sql="SET hardcharger.race_delay_ms=1000; SET hardcharger.race_min_rows=1")
+        race = h.explain(session=session, sql=bounded)
+        assert race["race"].startswith("one node first")
+        assert note not in (race["placement"] or "")
+        session.execute(sql="SET hardcharger.race_min_rows=100000000")
+        skipped = h.explain(session=session, sql=bounded)
+        assert "fewer" in skipped["race"]
+        assert note not in (skipped["placement"] or "")
+        assert skipped["would_distribute"] == "false"
+
+        session.execute(sql="SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_estimates=false")
+        assert note not in h.explain(session=session, sql=sql)["placement"]
+        session.execute(sql="RESET hardcharger.ndv_estimates; SET hardcharger.distribution='force'")
+        forced = h.explain(session=session, sql=sql)
+        assert forced["would_distribute"] == "true"
+        assert note not in forced["placement"]
+        session.execute(sql="SET hardcharger.distribution='cluster'")
+        actual, statement, _ = h.run(session=session, sql=sql)
+        assert h.encoded_rows(table=actual) == expected
+        assert statement["distribution"]["stages"]
+    finally:
+        cluster.stop()
+
+
+@pytest.mark.test_hooks
+def test_reconsidering_a_semi_join_respects_the_larger_memory_estimate(module_launcher):
+    """The original number of groups fits the worker budget here. The refined
+    count does not, so an optimistic timing estimate cannot authorize this plan."""
+    h.assert_test_hooks()
+    data = h.tpch_data(scale=1, files=32)
+    env = {**h.PLAN_AS_LARGE, "HARDCHARGER_PLACEMENT_FILTERED_MAX_BYTES": "70000"}
+    cluster = h.start_cluster(launcher=module_launcher, count=3, threads=2, memory="128MiB",
+                              env_for=lambda name: env)
+    try:
+        h.attach_data(cluster=cluster, data=data, source="lake")
+        session = cluster.coordinator.running.admin()
+        session.execute(sql="USE lake.main; SET hardcharger.race_delay_ms=-1; SET hardcharger.ndv_background=false")
+        session.execute(sql="SET threads=24; SET hardcharger.distribution='auto'")
+        sql = data["queries"][20]
+        assert h.explain(session=session, sql=sql)["would_distribute"] == "false"
+        session.execute(sql="SET hardcharger.ndv_estimates=false")
+        assert h.explain(session=session, sql=sql)["would_distribute"] == "true"
     finally:
         cluster.stop()

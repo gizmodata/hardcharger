@@ -2,15 +2,15 @@
 
 `hardcharger_settings()` is a curated registry of SQL settings and selected startup
 settings; it is not automatically generated from the YAML/CLI configuration registry.
-This inventory was counted for 2.15.0, from the option declarations in
-`server/src/config.cc` and the SQL mappings in `server/src/settings.cc`. No configuration
-values or secrets are included.
+This inventory compares the 2.15.1 server's `--print-options-json` option names
+with the distinct `cli_flag` values in `hardcharger_settings()` for an unrestricted
+administrator. No configuration values or secrets are included.
 
 ## Coverage
 
-- YAML/CLI configuration options: **144**.
-- Options mapped into SQL settings: **84**.
-- Options without a SQL settings entry: **60**.
+- YAML/CLI configuration options: **173**.
+- Options mapped into SQL settings: **86**, including `duckdb` counted once.
+- Options without a SQL settings entry: **87**.
 - The `config` file selector is separate from these options. SQL-only/session settings
   and process metadata (such as the version and instance ID) are not counted as options.
 
@@ -25,7 +25,15 @@ runtime behavior.
 | --- | --- |
 | `query_timeout_seconds` | `hardcharger.query_timeout` |
 | `cluster_distribution` | `hardcharger.distribution` |
+| `cluster_distribution_admission_timeout` | `hardcharger.distribution_admission_timeout` |
 | `cluster_exchange_bloom_max_bytes` | `hardcharger.exchange_bloom_max_bytes` |
+| `duckdb` | `hardcharger.duckdb.<canonical_setting_name>` |
+
+The [DuckDB startup settings](../README.md#duckdb-startup-settings) have dynamic
+rows. An unrestricted administrator sees one read-only `STARTUP` row per supplied
+entry, using the canonical DuckDB name and the effective value after init SQL.
+If the server has no such entries, there are no `--duckdb` rows. For live engine
+values, use `duckdb_settings()`.
 
 ## Unlisted options by group
 
@@ -44,6 +52,8 @@ configuration such as authentication policy, timeouts and logging controls.
 | Browser sign-in | `oauth_client_id`, `oauth_client_secret`, `oauth_scopes`, `oauth_base_url`, `oauth_redirect_uri`, `oauth_instance_id`, `oauth_provider_name`, `oauth_max_flows` |
 | Statements | `print_queries` |
 | Access control | `rbac_store_uri`, `rbac_opa_url`, `rbac_opa_timeout_ms`, `rbac_store_timeout_seconds`, `rbac_store_startup_timeout_seconds`, `rbac_max_snapshot_age_seconds`, `rbac_store_shared`, `audit_chain_key` |
+| Ranger policy | `rbac_ranger_url`, `rbac_ranger_service_name`, `rbac_ranger_cluster_name`, `rbac_ranger_username`, `rbac_ranger_password`, `rbac_ranger_ca_file`, `rbac_ranger_client_cert`, `rbac_ranger_client_key`, `rbac_ranger_cache_dir`, `rbac_ranger_timeout_ms`, `rbac_ranger_poll_interval_ms`, `rbac_ranger_max_policy_age_seconds`, `rbac_ranger_native_roles_as_ranger_roles` |
+| Ranger audit | `rbac_ranger_audit_type`, `rbac_ranger_audit_url`, `rbac_ranger_audit_username`, `rbac_ranger_audit_password`, `rbac_ranger_audit_ca_file`, `rbac_ranger_audit_client_cert`, `rbac_ranger_audit_client_key`, `rbac_ranger_audit_spool_dir`, `rbac_ranger_audit_spool_max_mb`, `rbac_ranger_audit_queue_capacity`, `rbac_ranger_audit_batch_size`, `rbac_ranger_audit_flush_ms` |
 | Guards | `sensitive_paths` |
 | Cluster | `cluster_ca_cert`, `cluster_cert`, `cluster_key`, `cluster_crl_file` |
 | Operations | `log_level`, `log_format`, `log_file`, `log_emoji`, `banner`, `stop_on_stdin_close`, `health_check_query`, `cors_origins` |

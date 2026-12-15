@@ -529,6 +529,8 @@ def test_a_drop_that_lands_on_a_temporary_view_is_not_recorded(launcher, pg_stor
     maya.execute(sql="DROP VIEW IF EXISTS temp.main.pv")  # a second, already gone: named temp, not recorded either
     maya.execute(sql="CREATE VIEW marker AS SELECT 1 AS x")  # recorded after the drops would be
     assert eventually(check=lambda: attempt(admin_b, "SELECT x FROM sandbox.marker")[0] == "ok", timeout=30)
+    # Replay makes the view queryable before the registry publishes the batch.
+    assert eventually(check=lambda: settled(admin=admin_b, user="maya", count=2), timeout=30)
     assert [r["name"] for r in records(admin_b, user="maya")] == ["pv", "marker"], \
         records(admin_b, user="maya")
     for admin in (admin_a, admin_b):

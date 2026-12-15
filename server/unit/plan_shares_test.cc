@@ -110,6 +110,61 @@ TEST_F(FileSharing, AFileListedMoreThanOnceIsReadAsOftenByOneTask) {
   EXPECT_FALSE(FileShares({{a, 10}, {a, 10}, {a, 10}}, 3).has_value());
 }
 
+TEST_F(FileSharing, FileListsKeepCollationEquivalentNamesOnSeparateTasks) {
+  const auto split = FileShares({{"A", 1}, {"a", 1}, {"Á", 1}, {"á", 1}, {"à", 1}, {"À", 1}}, 3);
+  ASSERT_TRUE(split);
+  ASSERT_EQ(split->share.counts, (std::vector<size_t>{2, 2, 2}));
+  std::string matches;
+  for (const auto& predicate : split->predicates) {
+    matches += (matches.empty() ? "" : " + ") + std::string("CASE WHEN ") + predicate + " THEN 1 ELSE 0 END";
+  }
+  for (const char* collation : {"binary", "nocase", "noaccent", "nocase.noaccent"}) {
+    Must(connection_, std::string("SET default_collation='") + collation + "'");
+    const auto wrong = Query(connection_,
+                             "SELECT * FROM (VALUES (NULL), ('A'), ('a'), ('Á'), ('á'), ('à'), ('À'), ('ä'), ('a')) "
+                             "t(filename) WHERE " +
+                                 matches + " <> 1");
+    ASSERT_TRUE(wrong.error.empty()) << wrong.error;
+    EXPECT_TRUE(wrong.rows.empty()) << collation;
+  }
+}
+
+TEST_F(FileSharing, CompactRangesCoverEveryFilenameOnceWithBinaryOrdering) {
+  std::vector<ScanFile> files;
+  for (int i = 0; i < 1200; ++i) {
+    files.push_back({std::string(i % 2 ? "Z'" : "a'") + std::to_string(10000 + i), 10});
+  }
+  const auto split = FileShares(files, 3);
+  ASSERT_TRUE(split);
+  ASSERT_EQ(split->share.counts, (std::vector<size_t>{400, 400, 400}));
+  Must(connection_, "SET default_collation='nocase'");
+  std::string matches;
+  for (const auto& predicate : split->predicates) {
+    ASSERT_NE(predicate.find("COLLATE \"binary\""), std::string::npos);
+    ASSERT_LT(predicate.size(), 140u);
+    matches += (matches.empty() ? "" : " + ") + std::string("CASE WHEN ") + predicate + " THEN 1 ELSE 0 END";
+  }
+  // Both exact cut points, unlisted paths, repeated names and NULL.
+  const auto rows = Query(connection_,
+                          "SELECT * FROM (VALUES (NULL), (''), ('A'), ('Z''10801'), ('Z''10801'), "
+                          "('a''10400'), ('zz')) t(filename) WHERE " +
+                              matches + " <> 1");
+  ASSERT_TRUE(rows.error.empty()) << rows.error;
+  EXPECT_TRUE(rows.rows.empty());
+  std::reverse(files.begin(), files.end());
+  EXPECT_EQ(FileShares(files, 3)->predicates, split->predicates);
+}
+
+TEST(FileRanges, KeepGreedyAssignmentsIfPathRangesWouldBeSkewed) {
+  std::vector<ScanFile> files;
+  for (int i = 0; i < 1200; ++i) files.push_back({std::to_string(10000 + i), i == 599 || i == 600 ? 750 : 1});
+  FileBalance balance;
+  const auto split = FileShares(files, 3, &balance);
+  ASSERT_TRUE(split);
+  EXPECT_NE(split->predicates[1].find("filename COLLATE \"binary\" IN ("), std::string::npos);
+  EXPECT_LT(balance.heaviest, 0.34);
+}
+
 TEST_F(FileSharing, AFileReadersPathsStayLiterals) {
   // Where a task's statement runs, the paths it reads are checked against the caller's rights, and
   // only a path written as a literal can be: a cast around one makes it a computed value.
@@ -306,6 +361,18 @@ TEST(RowRanges, CutsFallWhereTheRowsOfAllTheFilesReachEachTasksShare) {
                                                         "\"file_row_number\" >= 2000"}));
 }
 
+TEST(RowRanges, CountOnlyNonemptyGroupsIntersectingEachTasksRange) {
+  // A cut at 200 is between groups in the first file and through a group
+  // of the second. Only that group contributes to both tasks.
+  std::vector<size_t> touched;
+  double heaviest = 0;
+  const auto cuts = RowCuts({{100, 100, 100, 100}, {50, 0, 100, 100, 100, 50}}, 2, &heaviest, &touched);
+  ASSERT_TRUE(cuts.has_value());
+  EXPECT_EQ(*cuts, (std::vector<int64_t>{200}));
+  EXPECT_EQ(touched, (std::vector<size_t>{5, 5}));
+  EXPECT_DOUBLE_EQ(heaviest, 450.0 / 800);
+}
+
 TEST(RowRanges, NoCutsWhereRowRangesWouldNotPay) {
   // One big row group: every task would read all of it.
   EXPECT_FALSE(RowCuts({{3000000}}, 3).has_value());
@@ -365,7 +432,9 @@ TEST(RowRanges, WholeFilesSayHowEvenTheirSharesAre) {
   EXPECT_DOUBLE_EQ(balance.heaviest, 0.5);
   EXPECT_EQ(balance.idle, 0);
   // Two files over four tasks: two tasks have nothing.
-  ASSERT_TRUE(FileShares({{a, 10}, {b, 10}}, 4, &balance).has_value());
+  const auto split = FileShares({{a, 10}, {a, 10}, {b, 10}}, 4, &balance);
+  ASSERT_TRUE(split.has_value());
+  EXPECT_EQ(split->share.counts, (std::vector<size_t>{1, 1, 0, 0}));
   EXPECT_EQ(balance.idle, 2);
   // One file with nearly everything.
   ASSERT_TRUE(FileShares({{a, 970}, {b, 10}, {c, 10}, {d, 10}}, 3, &balance).has_value());
@@ -633,9 +702,9 @@ TEST_F(FileSharing, AJoinOnAKeyTakesKeyRangesWhereTheScansOfferThemBesideFileSha
         EXPECT_NE(task.find("/fact/"), std::string::npos) << task;
         EXPECT_NE(task.find("/other/"), std::string::npos) << task;
         EXPECT_NE(task.find(" >= " + std::to_string(24000 / tasks)), std::string::npos) << task;
-        EXPECT_EQ(task.find("filename IN"), std::string::npos) << task;
+        EXPECT_EQ(task.find("filename COLLATE \"binary\" IN"), std::string::npos) << task;
       } else {
-        EXPECT_NE(task.find("filename IN"), std::string::npos) << task;
+        EXPECT_NE(task.find("filename COLLATE \"binary\" IN"), std::string::npos) << task;
       }
       auto expected = Query(connection_, sql);
       ASSERT_FALSE(expected.rows.empty()) << sql;

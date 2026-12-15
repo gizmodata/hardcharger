@@ -10,6 +10,19 @@ The tag's Linux arm64 server must also pass the performance budgets against earl
 releases and upstream DuckDB. The GitHub Release includes the checksummed performance baseline
 archive. See [the benchmark workloads and thresholds](benchmarks.md#comparing).
 
+### Engine SDK verification
+
+For an SDK update, review the release assets in `gizmodata/hardcharger-engine`.
+Update the tag, its resolved source commit and the SHA-256 of the release's
+`SHA256SUMS` file together in `server/scripts/duckdb-source.sh`. Check the
+manifest against the release asset digest. Keep that digest in source control
+so replacing the remote archive and its manifest together fails verification.
+On an SDK cache miss, `.github/actions/dep-cache` calls
+`server/scripts/install-engine-sdk.py`. It checks the tag, manifest,
+platform archive and embedded metadata before replacing the installation.
+The cache key includes the pins and installer. Run
+`server/tests/test_extension_build_cache.py` when changing this path.
+
 The ThreadSanitizer shards use the pinned `linux-arm64-tsan` engine release SDK with its optional
 extensions compiled with TSan and linked in. The dependency cache verifies the SDK provenance,
 TPC-DS instrumentation, OpenSSL linkage and allocator configuration. The server links the same
@@ -18,6 +31,22 @@ modules are not instrumented, so their atomic synchronization is invisible to TS
 release builds and ASan retain runtime loading, including signed-module repository replacement
 tests; only those two runtime replacement tests are omitted from the TSan job. All
 extension workloads still run there, and any unsuppressed sanitizer report fails the job.
+
+### Comparing release gate times
+
+For [#118](https://github.com/gizmodata/hardcharger/issues/118), compare full manual runs
+with the same test sources and dispatch options. Record elapsed time through the last gate,
+runner minutes by runner type, and the test counts in both passes on each platform.
+The Windows serial and parallel jobs test the same unsigned binaries on independent
+standard runners. Add their pytest counts **per architecture**. For ThreadSanitizer, add
+both passes across both shards and count Chargewire conformance once, on shard 1.
+
+The [v2.15.0 release run](https://github.com/gizmodata/hardcharger/actions/runs/48696153925)
+spent 58 and 81 minutes on the two ThreadSanitizer jobs. Their serial tests took 8 and
+45 minutes, and conformance added 18 minutes to the first job. The module assignments
+in `server/tests/conftest.py` keep the long TPC suites on the second job and put
+plan exchange on the first. When changing the split, compare the union of collected
+test IDs against an unsharded collection under the same markers and check for overlap.
 
 ## Versions
 

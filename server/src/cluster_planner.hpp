@@ -130,11 +130,14 @@ struct DistributedPlan {
   std::map<std::string, int> part_slots;
   // Coordinator slots held so that a lost node's share of a gather can run again there, counted
   // apart from part_slots: one per peer and gather, which on many nodes can outnumber the plan's
-  // own parts. A plan that fits the part limit only without them runs with local_replacements
-  // false: a lost node then costs the statement its retry instead of the plan its distribution.
+  // own parts. At the part limit a streaming read can keep just one spare per gather.
+  // With local_replacements false a lost node costs the statement its retry.
   std::map<std::string, int> replacement_slots;
+  int replacement_slots_per_peer = 0;  // one slot per concurrent gather reader
   bool local_replacements = true;
+  bool merges_partial_aggregate = false;  // the coordinator consumes all shares before returning rows
   bool replaceable_gathers_only = false;  // missing nodes' shares can run in the coordinator's reserved slots
+  bool one_replacement_per_gather = false;  // capped by the part limit before admission
 };
 
 struct PlannerContext {
@@ -169,6 +172,8 @@ struct PlannerContext {
   // The plan-based planner estimates joins and groups from distinct-count sketches of the lake
   // columns they use (cluster_ndv.hpp; hardcharger.ndv_estimates).
   bool ndv_estimates = false;
+  // Automatic SELECTs with no explicit NDV setting may reconsider a local decision.
+  bool reconsider_local = false;
   // Missing sketches are taken behind the statement (NdvFiller), not before planning it.
   bool ndv_background = true;
   // Grants and data policies must allow revealing underlying source paths and column bounds.
@@ -208,7 +213,8 @@ bool BoundedSelect(duckdb_v2_connection_handle connection, std::string_view sql,
 constexpr int kMaxStagePartsPerNode = 64;
 // The parts `plan` holds at once on its busiest node (`node`, when given, names it): every feeding
 // stage's part there, the result's gathered parts, and one for the stage the asking node runs.
-std::map<std::string, int> StagePartsPerNode(const DistributedPlan& plan, const std::string& asking_node);
+std::map<std::string, int> StagePartsPerNode(const DistributedPlan& plan, const std::string& asking_node,
+                                             bool include_replacements = true);
 int StagePartsOnBusiestNode(const DistributedPlan& plan, const std::string& asking_node, std::string* node = nullptr);
 
 }  // namespace hardcharger

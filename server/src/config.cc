@@ -2,26 +2,32 @@
 
 #include "platform.hpp"
 
-#include <boost/json.hpp>
 #include <yaml-cpp/yaml.h>
+#include <boost/json.hpp>
+#include <duckdb/main/config.hpp>
 
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
 #include <regex>
-#include <fstream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <unistd.h>
+extern char** environ;
 #endif
 
 #include "authz/authz.hpp"
 #include "chargewire/server.hpp"
+#include "http_client.hpp"
 #include "local_cluster.hpp"
 
 namespace hardcharger {
@@ -53,6 +59,116 @@ std::string EnvName(const std::string& name) {
 std::string Lower(std::string text) {
   std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return std::tolower(c); });
   return text;
+}
+
+// Instance creation also accepts unrecognized names for extensions to claim later.
+// Only accept names in DuckDB's built-in registry here, resolving aliases before
+// checking the server's policy and before resolving precedence across sources.
+using DuckSettings = std::map<std::string, std::string>;
+std::string DuckSettingName(std::string name) {
+  static const std::regex valid("^[a-zA-Z_][a-zA-Z0-9_]{0,127}$");
+  if (!std::regex_match(name, valid)) throw std::invalid_argument("invalid DuckDB setting name");
+  name = Lower(name);
+  auto option = duckdb::DBConfig::GetOptionByName(duckdb::Identifier(name));
+  if (option) name = option->name;
+  // DuckDB uses max_memory internally. Keep the same spelling as Hardcharger.
+  if (name == "max_memory") name = "memory_limit";
+  static const std::map<std::string, std::string> managed = {{"access_mode", "read_only"},
+                                                             {"storage_compatibility_version", "storage_version"},
+                                                             {"max_expression_depth", "max_sql_nesting"},
+                                                             {"allow_unsigned_extensions", "allow_unsigned_extensions"},
+                                                             {"schema", "default_schema"},
+                                                             {"search_path", "default_schema"},
+                                                             {"allow_unredacted_secrets", "block_unredacted_secrets"},
+                                                             {"profiling_mode", "capture_query_profile"},
+                                                             {"enable_profiling", "capture_query_profile"},
+                                                             {"profiling_output", "capture_query_profile"}};
+  if (auto it = managed.find(name); it != managed.end()) {
+    throw std::invalid_argument("duckdb." + name + " is managed by Hardcharger. Use " + it->second + " instead");
+  }
+  // The parse guard, extension trust, access control, paths and logging are under
+  // server control. Include the two private instance options outside DuckDB's registry.
+  static const std::set<std::string> reserved = {
+      "hardcharger_require_extension_repository_opt_in", "hardcharger_delay_query_progress",
+      "active_grammar_extensions", "allow_parser_override_extension", "current_dialect", "dialect_compatibility_mode",
+      "enable_external_access", "allowed_directories", "allowed_paths", "disabled_filesystems", "allowed_configs",
+      "lock_configuration", "home_directory", "file_search_path", "allow_community_extensions",
+      "allow_extension_repositories", "allow_extensions_metadata_mismatch", "allow_extensions_metadata_query",
+      "custom_extension_repository", "autoinstall_extension_repository", "autoinstall_known_extensions",
+      "autoload_known_extensions", "extension_directory", "extension_directories", "extension_repository_directory",
+      "allow_persistent_secrets", "secret_directory", "default_secret_storage", "username", "password",
+      "redact_http_logs",
+      // Proxy URLs can include userinfo. Neither the URL nor its separate
+      // credentials belong in Desktop's public list or the startup log.
+      "http_proxy", "http_proxy_username", "http_proxy_password", "log_query_path", "logging_sink", "logging_storage",
+      "enable_logging", "enable_progress_bar", "enable_progress_bar_print", "enable_legacy_parser",
+      "custom_profiling_settings", "enable_http_logging", "http_logging_output"};
+  if (reserved.contains(name) || name.starts_with("debug_")) {
+    throw std::invalid_argument("duckdb." + name + " is managed by Hardcharger and cannot be configured here");
+  }
+  if (!option) throw std::invalid_argument("unknown DuckDB setting '" + name + "'");
+  return name;
+}
+
+void DuckAssignment(DuckSettings& settings, const std::string& assignment) {
+  const auto eq = assignment.find('=');
+  if (eq == std::string::npos) throw std::invalid_argument("--duckdb needs setting=value");
+  settings[DuckSettingName(assignment.substr(0, eq))] = assignment.substr(eq + 1);
+}
+
+// Discover unknown environment names too, so a misspelling fails at startup.
+DuckSettings DuckEnvironment() {
+  constexpr std::string_view prefix = "HARDCHARGER_DUCKDB_";
+  DuckSettings settings;
+  auto add = [&](const std::string& variable) {
+    if (!variable.starts_with(prefix)) return;
+    const auto name = DuckSettingName(variable.substr(prefix.size()));
+    if (!settings.emplace(name, EnvUtf8(variable.c_str()).value_or("")).second) {
+      throw std::invalid_argument("duplicate environment setting for duckdb." + name);
+    }
+  };
+#ifdef _WIN32
+  std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> block(GetEnvironmentStringsW(), FreeEnvironmentStringsW);
+  if (!block) throw std::invalid_argument("could not read DuckDB settings from the environment");
+  for (const wchar_t* entry = block.get(); *entry; entry += wcslen(entry) + 1) {
+    std::wstring_view text(entry);
+    auto name = text.substr(0, text.find(L'='));
+    if (_wcsnicmp(entry, L"HARDCHARGER_DUCKDB_", prefix.size()) != 0) continue;
+    std::string variable;
+    for (wchar_t c : name) {
+      if (c > 127) throw std::invalid_argument("invalid DuckDB setting name");
+      variable += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    add(variable);
+  }
+#else
+  for (char** entry = environ; entry && *entry; ++entry) {
+    const std::string_view text(*entry);
+    if (text.starts_with(prefix)) add(std::string(text.substr(0, text.find('='))));
+  }
+#endif
+  return settings;
+}
+
+void ValidateDuckSettings(Loaded& loaded) {
+  auto& config = loaded.config;
+  if (config.duckdb.empty()) return;
+  duckdb::DBConfig check;
+  for (const auto& [name, value] : config.duckdb) {
+    if (name == "memory_limit" && loaded.sources.contains("memory_limit")) {
+      throw std::invalid_argument("set memory_limit or duckdb.memory_limit, not both");
+    }
+    if (name == "memory_limit" && value.empty()) throw std::invalid_argument("invalid value for duckdb.memory_limit");
+    try {
+      // The same conversion as duckdb_v2_instance_create_with_options. DuckDB's
+      // diagnostic can contain the entire value, which must not reach stderr.
+      if (value.find('\0') != std::string::npos) throw std::invalid_argument("NUL");
+      check.SetOptionByName(duckdb::Identifier(name), duckdb::Value(value));
+    } catch (const std::exception&) {
+      throw std::invalid_argument("invalid value for duckdb." + name);
+    }
+    if (name == "memory_limit") config.memory_limit = value;
+  }
 }
 
 bool ParseBool(const std::string& name, const std::string& value) {
@@ -164,6 +280,11 @@ const std::vector<Option>& Options() {
       {"database", Kind::kString, "DuckDB database file, or :memory:", TEXT(database)},
       {"read_only", Kind::kBool, "open the database read-only", FLAG(read_only)},
       {"memory_limit", Kind::kString, "DuckDB memory_limit, e.g. 8GB", TEXT(memory_limit)},
+      {"duckdb", Kind::kList,
+       "DuckDB startup settings, one setting=value per line. Repeat --duckdb setting=value, set "
+       "HARDCHARGER_DUCKDB_<SETTING>, or use a duckdb mapping in YAML",
+       [](Config& c, const std::string& v) { DuckAssignment(c.duckdb, v); },
+       [](const Config&) { return std::string(); }},
       {"storage_version", Kind::kString, "DuckDB storage version for new databases", TEXT(storage_version)},
       {"allow_unsigned_extensions", Kind::kBool, "let DuckDB load unsigned extensions",
        FLAG(allow_unsigned_extensions)},
@@ -527,6 +648,9 @@ const std::vector<Option>& Options() {
        "run a statement across the cluster's nodes when the planner can (auto), never (off), or fail one it "
        "can't (force); SET hardcharger.distribution changes it per session",
        TEXT(cluster_distribution)},
+      {"cluster_distribution_admission_timeout", Kind::kInt,
+       "seconds a statement may wait for distributed capacity across nodes and retries (0: unlimited)",
+       NUMBER(cluster_distribution_admission_timeout)},
       {"cluster_spill_directory", Kind::kString,
        "parent directory for private distributed stage/exchange spill files (empty: server scratch); "
        "SET GLOBAL hardcharger.cluster_spill_directory changes it while no stages are retained",
@@ -635,6 +759,7 @@ const std::vector<std::pair<std::string, std::string>>& Groups() {
       {"block_sensitive_paths", "Guards"},
       {"cluster_id", "Cluster"},
       {"cluster_exchange_bloom_max_bytes", "Cluster"},
+      {"cluster_distribution_admission_timeout", "Cluster"},
       {"cluster_stage_memory_bytes", "Cluster"},
       {"log_level", "Operations"},
       {"enable_instrumentation", "Instrumentation"},
@@ -663,7 +788,7 @@ std::optional<std::string> Env(const std::string& name) {
 }
 
 // YAML values as strings, keyed by canonical name; lists become comma-joined.
-std::map<std::string, std::string> ReadYaml(const std::string& path) {
+std::map<std::string, std::string> ReadYaml(const std::string& path, DuckSettings& duckdb) {
   YAML::Node root;
   try {
     // Read here, not by YAML::LoadFile: its std::ifstream(std::string) reads the path in the
@@ -681,6 +806,27 @@ std::map<std::string, std::string> ReadYaml(const std::string& path) {
   if (!root.IsMap()) throw std::invalid_argument("config file " + path + " must be a mapping");
   for (const auto& item : root) {
     const auto key = item.first.as<std::string>();
+    if (key == "duckdb") {
+      if (item.second.IsMap()) {
+        for (const auto& setting : item.second) {
+          if (!setting.first.IsScalar()) throw std::invalid_argument("invalid DuckDB setting name");
+          const auto name = DuckSettingName(setting.first.Scalar());
+          if (!setting.second.IsScalar()) throw std::invalid_argument("duckdb." + name + " needs a scalar value");
+          if (!duckdb.emplace(name, setting.second.Scalar()).second) {
+            throw std::invalid_argument("duplicate setting for duckdb." + name);
+          }
+        }
+      } else if (item.second.IsSequence()) {
+        // Desktop sends list options as one entry per line.
+        for (const auto& setting : item.second) {
+          if (!setting.IsScalar()) throw std::invalid_argument("duckdb entries must be setting=value");
+          DuckAssignment(duckdb, setting.Scalar());
+        }
+      } else {
+        throw std::invalid_argument("duckdb must be a mapping of settings or a list of setting=value entries");
+      }
+      continue;
+    }
     const auto known = std::find_if(Options().begin(), Options().end(),
                                     [&](const Option& o) { return o.name == key; });
     if (known == Options().end()) {
@@ -711,9 +857,12 @@ bool IsLevel(const std::string& level) {
   return v == "debug" || v == "info" || v == "warning" || v == "warn" || v == "error";
 }
 
-bool IsHttpUrl(const std::string& url) {
-  const std::string v = Lower(url);
-  return (v.starts_with("http://") && v.size() > 7) || (v.starts_with("https://") && v.size() > 8);
+void CheckRangerUrl(const std::string& name, const std::string& url) {
+  if (!IsHttpBaseUrl(url)) {
+    throw std::invalid_argument(name +
+                                " must be an http:// or https:// URL with a host and no credentials, query or "
+                                "fragment. Use the separate username and password settings for authentication.");
+  }
 }
 
 // The rbac_ranger_* options. Ranger is opt-in: with none set, nothing here applies.
@@ -735,9 +884,7 @@ void ValidateRanger(Config& c) {
     throw std::invalid_argument(
         "rbac_ranger_url needs rbac_store_uri: the store keeps users, tenants and system privileges");
   }
-  if (!IsHttpUrl(c.rbac_ranger_url)) {
-    throw std::invalid_argument("rbac_ranger_url must be an http:// or https:// URL");
-  }
+  CheckRangerUrl("rbac_ranger_url", c.rbac_ranger_url);
   if (c.rbac_ranger_service_name.empty()) {
     throw std::invalid_argument(
         "rbac_ranger_url needs rbac_ranger_service_name: the Ranger service whose policies apply");
@@ -777,9 +924,7 @@ void ValidateRanger(Config& c) {
     }
     return;
   }
-  if (!IsHttpUrl(c.rbac_ranger_audit_url)) {
-    throw std::invalid_argument("rbac_ranger_audit_url must be an http:// or https:// URL");
-  }
+  CheckRangerUrl("rbac_ranger_audit_url", c.rbac_ranger_audit_url);
   c.rbac_ranger_audit_type = Lower(c.rbac_ranger_audit_type);
   if (c.rbac_ranger_audit_type != "solr" && c.rbac_ranger_audit_type != "elasticsearch") {
     throw std::invalid_argument("rbac_ranger_audit_type must be solr or elasticsearch, not '" +
@@ -979,6 +1124,8 @@ void ValidateCluster(Config& c) {
 
 void Validate(Loaded& loaded) {
   Config& c = loaded.config;
+  if (c.cluster_distribution_admission_timeout < 0 || c.cluster_distribution_admission_timeout > 2147483647)
+    throw std::invalid_argument("cluster_distribution_admission_timeout must be between 0 and 2147483647");
   if (c.admin_password.empty()) {
     throw std::invalid_argument("an administrator password is required: set HARDCHARGER_ADMIN_PASSWORD");
   }
@@ -1126,6 +1273,7 @@ void Validate(Loaded& loaded) {
   // size or percentage is refused all the same.
   static const std::regex kMemoryLimit("^[0-9]+(\\.[0-9]+)?\\s*[a-zA-Z%]*$");
   if (!c.memory_limit.empty() && !std::regex_match(c.memory_limit, kMemoryLimit)) {
+    if (c.duckdb.contains("memory_limit")) throw std::invalid_argument("invalid value for duckdb.memory_limit");
     throw std::invalid_argument("Invalid memory_limit '" + c.memory_limit +
                                 "': use a size such as 8GB or 512MiB, or a percentage such as 75%");
   }
@@ -1184,6 +1332,7 @@ void Validate(Loaded& loaded) {
 
 Loaded LoadConfig(int argc, char** argv) {
   Loaded loaded;
+  DuckSettings duck_flags;
   std::map<std::string, std::string> flags;
   for (int i = 1; i < argc; i++) {
     std::string arg = argv[i];
@@ -1229,6 +1378,11 @@ Loaded LoadConfig(int argc, char** argv) {
       loaded.config.config_file = inline_value ? *inline_value : argv[++i];
       continue;
     }
+    if (arg == "--duckdb") {
+      if (!inline_value && i + 1 >= argc) throw std::invalid_argument("--duckdb needs setting=value");
+      DuckAssignment(duck_flags, inline_value ? *inline_value : argv[++i]);
+      continue;
+    }
     const Option* option = FindByFlag(arg);
     // --no-NAME: a boolean option's false (--no-banner).
     if (option == nullptr && arg.starts_with("--no-")) {
@@ -1254,9 +1408,8 @@ Loaded LoadConfig(int argc, char** argv) {
   if (loaded.config.config_file.empty()) {
     loaded.config.config_file = Env("HARDCHARGER_CONFIG").value_or("");
   }
-  const auto yaml = loaded.config.config_file.empty()
-                        ? std::map<std::string, std::string>{}
-                        : ReadYaml(loaded.config.config_file);
+  const auto yaml = loaded.config.config_file.empty() ? std::map<std::string, std::string>{}
+                                                      : ReadYaml(loaded.config.config_file, loaded.config.duckdb);
 
   for (const auto& option : Options()) {
     std::optional<std::string> value;
@@ -1300,6 +1453,9 @@ Loaded LoadConfig(int argc, char** argv) {
   if (loaded.action == Action::kVerifyAuditLog) {
     return loaded;  // checks a log file; nothing to serve
   }
+  for (const auto& [name, value] : DuckEnvironment()) loaded.config.duckdb[name] = value;
+  for (const auto& [name, value] : duck_flags) loaded.config.duckdb[name] = value;
+  ValidateDuckSettings(loaded);
   // A local cluster fills in the cluster options (and mints its certificates) before they are
   // checked; only a server that serves starts one.
   if (loaded.config.local_cluster != 0 && loaded.action == Action::kServe) PrepareLocalCluster(loaded);
@@ -1375,6 +1531,25 @@ std::string OptionsJson() {
         {"default", option.get(defaults)},
         {"description", option.help},
     });
+    if (option.name == "duckdb") {
+      auto& setting = options.back().as_object();
+      setting["repeatable"] = true;
+      setting["env_prefix"] = "HARDCHARGER_DUCKDB_";
+      setting["yaml_mapping"] = true;
+      // Desktop can reject credentials and server-managed settings before
+      // saving the public list, without maintaining another deny list.
+      boost::json::array names;
+      for (const auto& option_name : duckdb::DBConfig::GetOptionNames()) {
+        try {
+          const auto& name = option_name.GetIdentifierName();
+          (void)DuckSettingName(name);
+          names.emplace_back(name);
+        } catch (const std::invalid_argument&) {
+          continue;
+        }
+      }
+      setting["setting_names"] = std::move(names);
+    }
   }
   boost::json::object out{
       {"config_file", boost::json::object{{"flag", "--config"}, {"env", "HARDCHARGER_CONFIG"}}},

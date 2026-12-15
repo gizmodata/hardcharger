@@ -9,7 +9,7 @@
 //  - mints a throwaway cluster CA and a certificate per node under <dir>/pki (keys 0600, the
 //    CA's key removed once the node certificates are signed: nothing can sign another node),
 //    with a new cluster id at every start;
-//  - picks free 127.0.0.1 ports for every node's cluster port and each worker's client port;
+//  - picks the cluster, client and exchange ports together, respecting configured listeners;
 //  - gives every node an equal share of this machine's threads and of the memory limit;
 //  - fills in this server's cluster options (the workers are its peers; its cluster and
 //    exchange listeners bind 127.0.0.1 whatever `host` says).
@@ -51,7 +51,9 @@ struct LocalClusterWorker {
   std::string name;          // node-2, node-3, ...
   int64_t client_port = 0;   // 127.0.0.1
   int64_t cluster_port = 0;  // 127.0.0.1
+  int64_t exchange_port = 0;  // 127.0.0.1, unused for object_store
   std::filesystem::path directory;
+  std::string temp_directory;  // DuckDB spill path, empty to disable spilling
   std::string cert;
   std::string key;
 };
@@ -70,6 +72,7 @@ struct LocalClusterPlan {
   std::string executable;  // this program, which the workers run
   // Settings the workers take from this server (cluster_* tuning, as flags).
   std::vector<std::string> forwarded_flags;
+  std::vector<std::string> duckdb_environment;
   std::vector<std::string> option_variables;  // HARDCHARGER_<option> names the workers don't inherit
   std::string secret_key;  // the key every node shares (in the workers' environment)
   std::string store_uri;   // a PostgreSQL access-control store every node shares; empty: none

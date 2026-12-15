@@ -1,0 +1,103 @@
+{{- if .Values.quickstart.enabled }}
+{{- $secret := printf "%s-hc-quickstart" .Release.Name }}
+{{- range $service := list "pg" "s3" }}
+{{- $postgres := eq $service "pg" }}
+{{- $name := printf "%s-hc-%s" $.Release.Name $service }}
+{{- $port := ternary 5432 9000 $postgres }}
+{{- $settings := ternary $.Values.quickstart.postgres $.Values.quickstart.minio $postgres }}
+{{- $uid := ternary 70 65532 $postgres }}
+{{- $labels := dict "app.kubernetes.io/name" (printf "hardcharger-%s" $service) "app.kubernetes.io/instance" $.Release.Name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- toYaml $labels | nindent 4 }}
+  ports:
+    - port: {{ $port }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- toYaml $labels | nindent 4 }}
+spec:
+  replicas: 1
+  serviceName: {{ $name }}
+  selector:
+    matchLabels:
+      {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $labels | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $uid }}
+        runAsGroup: {{ $uid }}
+        fsGroup: {{ $uid }}
+      containers:
+        - name: {{ $service }}
+          image: {{ $settings.image | quote }}
+          ports:
+            - containerPort: {{ $port }}
+          {{- if $postgres }}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+            periodSeconds: 2
+          {{- else }}
+          args: ["server", "/data"]
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+            periodSeconds: 2
+          {{- end }}
+          env:
+            {{- if $postgres }}
+            - name: PGDATA
+              value: /data/pgdata
+            {{- end }}
+            {{- range $key := ternary (list "POSTGRES_PASSWORD" "STORE_PASSWORD" "CATALOG_PASSWORD") (list "MINIO_ROOT_USER" "MINIO_ROOT_PASSWORD") $postgres }}
+            - name: {{ $key }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: {{ $key }}
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if $postgres }}
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            {{- end }}
+      {{- if $postgres }}
+      volumes:
+        - name: init
+          configMap:
+            name: {{ include "hardcharger.fullname" $ }}-init
+            items:
+              - key: roles.sql
+                path: roles.sql
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: {{ $settings.size | quote }}
+{{- end }}
+{{- end }}

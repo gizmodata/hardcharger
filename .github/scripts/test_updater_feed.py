@@ -56,7 +56,14 @@ class FeedTest(unittest.TestCase):
         result = self.feed()
         self.assertEqual(result["version"], "2.2.0")
         self.assertEqual(result["notes"], "### Fixed\n\n- Something")
-        self.assertEqual(set(result["platforms"]), {"darwin-aarch64", "windows-x86_64", "windows-aarch64"})
+        expected = {"darwin-aarch64", "windows-x86_64", "windows-aarch64"}
+        for target, arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
+            for extension in ("deb", "AppImage"):
+                name = f"linux-{target}-{extension.lower()}"
+                expected.add(name)
+                self.assertEqual(first=result["platforms"][name]["url"],
+                                 second=f"{BASE}/Hardcharger-desktop-linux-{arch}.{extension}")
+        self.assertEqual(first=set(result["platforms"]), second=expected)
         mac = result["platforms"]["darwin-aarch64"]
         self.assertEqual(mac["url"], f"{BASE}/Hardcharger-desktop-macos-arm64.app.tar.gz")
         self.assertEqual(mac["signature"], (self.dist / "Hardcharger-desktop-macos-arm64.app.tar.gz.sig").read_text())

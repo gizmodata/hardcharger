@@ -8,20 +8,21 @@
 #include <boost/json.hpp>
 
 #include <algorithm>
-#include <thread>
-#include <deque>
+#include <atomic>
 #include <charconv>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
-#include <cmath>
-#include <set>
-#include <sstream>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <string>
+#include <thread>
 
 #include <duckdb/parser/parser.hpp>
 
@@ -1489,30 +1490,6 @@ bool NodeUnreachable(const std::string& error) {
          error.find("the exchange connection broke") != std::string::npos;
 }
 
-// Whether `sql` keys a share by HARDCHARGER_CLUSTER_NODE() (so it can be run as another node).
-bool HasNodeNameCall(const std::string& sql) {
-  static const std::string kCall = "hardcharger_cluster_node()";
-  return std::search(sql.begin(), sql.end(), kCall.begin(), kCall.end(),
-                     [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; }) != sql.end();
-}
-
-// `sql` with every hardcharger_cluster_node() pinned to `node`: a fragment or a producer
-// keys its share by the name, so a live node can run a lost node's share as that node.
-std::string PinNodeName(const std::string& sql, const std::string& node) {
-  std::string pinned = sql;
-  static const std::string kCall = "hardcharger_cluster_node()";
-  const std::string literal = SqlLiteral(node);
-  for (std::size_t at = 0;;) {
-    auto found = std::search(pinned.begin() + static_cast<std::ptrdiff_t>(at), pinned.end(), kCall.begin(), kCall.end(),
-                             [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; });
-    if (found == pinned.end()) break;
-    const auto index = static_cast<std::size_t>(found - pinned.begin());
-    pinned.replace(index, kCall.size(), literal);
-    at = index + literal.size();
-  }
-  return pinned;
-}
-
 // A node's result stream as an Arrow reader, holding the node's session and the link it
 // runs on (NodeStream::hold) until the reader goes.
 class HeldStream : public arrow::RecordBatchReader {
@@ -1554,13 +1531,11 @@ class HeldStream : public arrow::RecordBatchReader {
 // what is set aside grows with the time waited, not with the size of the stream.
 class MergedStreams : public arrow::RecordBatchReader {
  public:
-  // Each stream's outcome, published as individual streams end.
+  // Published together once all streams have ended.
   struct Outcome {
     std::string node_name, url, error, retried_on, statement_id;
     int64_t rows = 0, bytes = 0, read_ms = 0;
     double duration_ms = 0;
-    bool finished = false;
-    bool skipped = false;  // no stream at all
     std::string sql, retry_original_sql;
     boost::json::array parameters, retry_original_parameters;
   };
@@ -1571,11 +1546,18 @@ class MergedStreams : public arrow::RecordBatchReader {
   using Retry = std::function<NodeStream(const NodeStream& lost)>;
 
   MergedStreams(std::shared_ptr<arrow::Schema> schema, std::vector<NodeStream> streams, std::string what,
-                Finished finished = nullptr, Retry retry = nullptr, StreamMemory* memory = nullptr, int stream_partitions = 1,
-                std::chrono::milliseconds keep_reading_after = std::chrono::milliseconds(0))
-      : schema_(std::move(schema)), streams_(std::move(streams)), id_(std::move(what)), finished_(std::move(finished)),
-        retry_(std::move(retry)), memory_(memory), stream_partitions_(std::max(stream_partitions, 1)),
-        keep_reading_after_(keep_reading_after), began_(std::chrono::steady_clock::now()) {
+                NodeProgress progress, Finished finished, Retry retry = nullptr, StreamMemory* memory = nullptr,
+                int stream_partitions = 1, std::chrono::milliseconds keep_reading_after = std::chrono::milliseconds(0))
+      : schema_(std::move(schema)),
+        streams_(std::move(streams)),
+        id_(std::move(what)),
+        progress_(std::move(progress)),
+        finished_(std::move(finished)),
+        retry_(std::move(retry)),
+        memory_(memory),
+        stream_partitions_(std::max(stream_partitions, 1)),
+        keep_reading_after_(keep_reading_after),
+        began_(std::chrono::steady_clock::now()) {
     outcomes_.resize(streams_.size());
     for (std::size_t i = 0; i < streams_.size(); ++i) {
       outcomes_[i].node_name = streams_[i].node_name;
@@ -1586,8 +1568,6 @@ class MergedStreams : public arrow::RecordBatchReader {
       outcomes_[i].retry_original_sql = streams_[i].retry_original_sql;
       outcomes_[i].parameters = streams_[i].parameters;
       outcomes_[i].retry_original_parameters = streams_[i].retry_original_parameters;
-      outcomes_[i].skipped = streams_[i].reader == nullptr;
-      outcomes_[i].finished = outcomes_[i].skipped;
       if (streams_[i].reader) ++live_;
     }
     if (live_ == 0) Done();
@@ -1833,7 +1813,6 @@ class MergedStreams : public arrow::RecordBatchReader {
     }
     if (in_flight > 0) memory_->Release(in_flight);
     std::lock_guard lock(mutex_);
-    outcomes_[index].finished = true;
     outcomes_[index].rows = rows;
     outcomes_[index].bytes = bytes;
     outcomes_[index].read_ms = std::chrono::duration_cast<std::chrono::milliseconds>(reading).count();
@@ -1841,8 +1820,16 @@ class MergedStreams : public arrow::RecordBatchReader {
     outcomes_[index].duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began_).count();
     if (!failure.empty() && error_.empty()) error_ = failure;
     --live_;
-    if (live_ == 0) Done();
-    else if (finished_) { try { finished_(outcomes_); } catch (...) {} }
+    if (live_ == 0) {
+      Done();
+    } else if (progress_) {
+      // Report just this stream. Replaying every earlier completion here
+      // rebuilt the full monitor document N*(N+1)/2 times under the pump lock.
+      try {
+        progress_(outcomes_[index].node_name, {{"state", failure.empty() ? "succeeded" : "failed"}});
+      } catch (...) {
+      }
+    }
     changed_.notify_all();
   }
   // Under the lock (or before any pump runs): tells whoever asked that every stream ended.
@@ -1858,6 +1845,7 @@ class MergedStreams : public arrow::RecordBatchReader {
   std::shared_ptr<arrow::Schema> schema_;
   std::vector<NodeStream> streams_;
   std::string id_;
+  NodeProgress progress_;
   Finished finished_;
   Retry retry_;
   StreamMemory* memory_ = nullptr;
@@ -1941,33 +1929,31 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   const std::string token = runtime.mint_token(as);
   // The Monitor sees live worker status; stream completion adds final rows and timings.
   const auto started_at = std::chrono::system_clock::now();
-  auto describe = [&caller, stage, started_at](const std::vector<MergedStreams::Outcome>& outcomes, bool finished) {
+  auto describe = [&caller, stage, started_at](const std::vector<MergedStreams::Outcome>& outcomes) {
     boost::json::array fragments;
     for (const auto& outcome : outcomes) {
       boost::json::object fragment{{"node", outcome.node_name}, {"url", outcome.url}};
       if (!outcome.statement_id.empty()) fragment["statement_id"] = outcome.statement_id;
       if (!outcome.sql.empty()) fragment["sql"] = outcome.sql;
       if (!outcome.parameters.empty()) fragment["parameters"] = outcome.parameters;
-      if (!outcome.retry_original_parameters.empty()) fragment["retry_original_parameters"] = outcome.retry_original_parameters;
+      if (!outcome.retry_original_parameters.empty())
+        fragment["retry_original_parameters"] = outcome.retry_original_parameters;
       if (!outcome.retry_original_sql.empty()) fragment["retry_original_sql"] = outcome.retry_original_sql;
       if (!outcome.retried_on.empty()) fragment["retried_on"] = outcome.retried_on;
-      if (!outcome.finished) {
-        fragment["state"] = "running";
-      } else {
-        fragment["state"] = outcome.error.empty() ? "succeeded" : "failed";
-        fragment["rows"] = outcome.rows;
-        fragment["arrow_bytes"] = outcome.bytes;
-        fragment["read_ms"] = outcome.read_ms;
-        fragment["duration_ms"] = static_cast<int64_t>(outcome.duration_ms);
-        if (!outcome.error.empty()) fragment["error"] = outcome.error;
-        if (!outcome.retried_on.empty()) fragment["retried_on"] = outcome.retried_on;
-      }
+      fragment["state"] = outcome.error.empty() ? "succeeded" : "failed";
+      fragment["rows"] = outcome.rows;
+      fragment["arrow_bytes"] = outcome.bytes;
+      fragment["read_ms"] = outcome.read_ms;
+      fragment["duration_ms"] = static_cast<int64_t>(outcome.duration_ms);
+      if (!outcome.error.empty()) fragment["error"] = outcome.error;
       fragments.push_back(std::move(fragment));
     }
-    boost::json::object document{{"plan", "fragments"}, {"nodes", static_cast<int64_t>(outcomes.size())},
-                                 {"state", finished ? "merging" : "running"},
-                                 {"started_at", IsoTime(started_at)}, {"fragments", std::move(fragments)}};
-    if (finished) document["finished_at"] = IsoTime(std::chrono::system_clock::now());
+    boost::json::object document{{"plan", "fragments"},
+                                 {"nodes", static_cast<int64_t>(outcomes.size())},
+                                 {"state", "merging"},
+                                 {"started_at", IsoTime(started_at)},
+                                 {"fragments", std::move(fragments)}};
+    document["finished_at"] = IsoTime(std::chrono::system_clock::now());
     caller.NoteFragments(stage, std::move(document));
   };
   const auto nodes = NodeList(nodes_list);
@@ -1975,6 +1961,7 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   // Placed gathers reserve their replacement slots on the coordinator. A node that
   // joined later, or a peer that happened to answer first, owns none of them.
   bool reserved_replacement = true;
+  std::shared_ptr<std::atomic_bool> one_replacement;
   std::vector<std::string> unavailable;
   if (admission.is_object()) {
     const std::string owner(admission.as_object().at("node").as_string());
@@ -1986,6 +1973,10 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
         held && held->is_bool() && !held->as_bool()) {
       reserved_replacement = false;
     }
+    if (const auto* limited = admission.as_object().if_contains("one_replacement_per_gather");
+        limited && limited->is_bool() && limited->as_bool()) {
+      one_replacement = std::make_shared<std::atomic_bool>(true);
+    }
   }
   // Every node's rows as a stream, started at once, read as they arrive.
   const auto bound = caller.BindInternal(sql);
@@ -1995,7 +1986,7 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   // its share runs once more on a live node, as that node (the fragment keys its share by
   // HARDCHARGER_CLUSTER_NODE(), which the retry pins to the lost node's name). A node that
   // answered with an error keeps it: the statement is wrong, not the node.
-  const bool keyed_by_name = HasNodeNameCall(sql);
+  const bool keyed_by_name = !bound.node_calls.empty();
   // A retry pins the bound statement's text to the lost node's name (string work only: it
   // may run on a pump's thread, where the session's connection is busy with the statement
   // that reads these rows).
@@ -2003,14 +1994,21 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
   // them, so a lost node costs the statement a retry (RunPlaced), not the stage one.
   const bool retryable = keyed_by_name && !reads_exchange && reserved_replacement;
   // The lost node's share on a live node (this one first: it is surely up), or why not.
-  auto rerun = [&runtime, token, bound, allowed = std::move(allowed), session_id = caller.id(), user = caller.principal().name](const NodeStream& lost) {
+  auto rerun = [&runtime, token, bound, allowed = std::move(allowed), one_replacement, session_id = caller.id(),
+                user = caller.principal().name](const NodeStream& lost) {
     NodeStream out;
+    // The initial opens and all stream pumps for this gather share one spare.
+    // On another loss preserve the original failure. Only RunPlaced can replay
+    // the complete statement, and only before returning output to the caller.
+    if (one_replacement && !one_replacement->exchange(false)) return out;
     InternalStatement pinned = bound;
-    pinned.sql = PinNodeName(bound.sql, lost.node_name);
+    pinned.sql = bound.PinnedSql(lost.node_name);
+    pinned.node_calls.clear();
     std::string replacement;
     for (const auto& member : runtime.cluster->Members()) {
       if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), member.node_name) == allowed.end()) continue;
-      if (member.node_name == lost.node_name || member.node_name == lost.retried_on || member.node_name.empty()) continue;
+      if (member.node_name == lost.node_name || member.node_name == lost.retried_on || member.node_name.empty())
+        continue;
       if (member.source == "self" || runtime.cluster->Alive(member)) {
         replacement = member.node_name;
         if (member.source == "self") break;
@@ -2077,15 +2075,11 @@ std::shared_ptr<arrow::RecordBatchReader> ClusterFragmentsStream(Runtime& runtim
     }
   }
   if (!schema) throw Error(ErrorCode::kExecutionError, "no node ran the fragment");
-  return std::make_shared<MergedStreams>(std::move(schema), std::move(streams), "fragment",
-                                         [describe, progress](const std::vector<MergedStreams::Outcome>& outcomes) {
-                                           for (const auto& o : outcomes) if (o.finished) progress(o.node_name, {{"state", o.error.empty() ? "succeeded" : "failed"}});
-                                           if (std::all_of(outcomes.begin(), outcomes.end(), [](const auto& o) { return o.finished; })) describe(outcomes, true);
-                                         },
-                                         retryable ? MergedStreams::Retry(rerun) : MergedStreams::Retry(),
-                                         &runtime.stream_memory, 1,
-                                         // A quarter of what a node waits before it drops a stream nobody takes anything of.
-                                         std::chrono::milliseconds(runtime.config.cluster_stream_idle_seconds * 250));
+  return std::make_shared<MergedStreams>(
+      std::move(schema), std::move(streams), "fragment", std::move(progress), std::move(describe),
+      retryable ? MergedStreams::Retry(rerun) : MergedStreams::Retry(), &runtime.stream_memory, 1,
+      // A quarter of what a node waits before it drops a stream nobody takes anything of.
+      std::chrono::milliseconds(runtime.config.cluster_stream_idle_seconds * 250));
 }
 
 // A bulk pull between nodes (a stage's rows) is read as several streams at once: one stream

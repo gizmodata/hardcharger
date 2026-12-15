@@ -84,22 +84,27 @@ def instrumented() -> bool:
     return b"__asan_init" in image or b"__tsan_init" in image
 
 
-def peak_memory_bytes(pid: int) -> int:
-    """The most memory a process of ours ever took, by the kernel's own count: Linux VmHWM
-    (peak resident size); macOS the lifetime maximum of the physical footprint (resident
-    size there keeps counting pages the allocator has given back). Elsewhere 0: the
-    process is not measured, the engine's accounting still is."""
-    if sys.platform not in ("darwin", "linux"):
-        return 0
+def process_memory_bytes(*, pid: int) -> dict:
+    """Current and lifetime counters. macOS can still count pages the allocator
+    returned in resident size, so keep physical footprint separate from RSS."""
     if sys.platform == "darwin":
         info = _RusageInfoV4()
         libproc = ctypes.CDLL(name="/usr/lib/libproc.dylib", use_errno=True)
         if libproc.proc_pid_rusage(pid, 4, ctypes.byref(info)) != 0:
             raise OSError(ctypes.get_errno(), f"proc_pid_rusage({pid})")
-        return info.ri_lifetime_max_phys_footprint
-    with open(file=f"/proc/{pid}/status", mode="r", encoding="utf-8") as status:
-        fields = dict(line.split(sep=":", maxsplit=1) for line in status)
-    return int(fields["VmHWM"].split()[0]) * 1024
+        return {"footprint_bytes": info.ri_phys_footprint, "peak_footprint_bytes": info.ri_lifetime_max_phys_footprint}
+    if sys.platform == "linux":
+        with open(file=f"/proc/{pid}/status", mode="r", encoding="utf-8") as status:
+            fields = dict(line.split(sep=":", maxsplit=1) for line in status)
+        names = {"RssAnon": "rss_anon_bytes", "RssFile": "rss_file_bytes"}
+        return {"peak_rss_bytes": int(fields["VmHWM"].split()[0]) * 1024,
+                **{label: int(fields[name].split()[0]) * 1024 for name, label in names.items() if name in fields}}
+    return {}
+
+
+def peak_memory_bytes(pid: int) -> int:
+    counters = process_memory_bytes(pid=pid)
+    return counters.get("peak_rss_bytes", counters.get("peak_footprint_bytes", 0))
 
 
 class EngineMemoryWatch:

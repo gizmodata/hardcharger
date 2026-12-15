@@ -324,8 +324,10 @@ TEST(RangerAuditSink, TheSenderFlushesOnItsOwnAndStopSendsWhatIsLeft) {
 
 TEST(RangerAuditSink, RefusesOptionsItCannotUse) {
   AuditSinkOptions options = Options();
-  options.url.clear();
-  EXPECT_THROW(RangerAuditSink::Start(options), std::invalid_argument);
+  for (const char* bad : {"", "https://user@solr.test/solr", "https://solr.test/?q=value", "https://solr.test/#"}) {
+    options.url = bad;
+    EXPECT_THROW(RangerAuditSink::Start(options), std::invalid_argument);
+  }
   options = Options();
   options.batch_size = 0;
   EXPECT_THROW(RangerAuditSink::Start(options), std::invalid_argument);

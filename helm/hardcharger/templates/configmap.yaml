@@ -5,5 +5,17 @@ metadata:
   labels:
     {{- include "hardcharger.labels" . | nindent 4 }}
 data:
+  {{- if .Values.quickstart.enabled }}
+  roles.sql: |
+    \getenv store_password STORE_PASSWORD
+    \getenv lake_password CATALOG_PASSWORD
+    CREATE ROLE store LOGIN PASSWORD :'store_password';
+    CREATE DATABASE store OWNER store;
+    REVOKE CONNECT ON DATABASE store FROM PUBLIC;
+    CREATE ROLE lake LOGIN PASSWORD :'lake_password';
+    CREATE DATABASE lake OWNER lake;
+    REVOKE CONNECT ON DATABASE lake FROM PUBLIC;
+  {{- else }}
   init.sql: |
 {{ .Values.server.initSql | indent 4 }}
+  {{- end }}

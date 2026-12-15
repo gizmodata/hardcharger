@@ -1,9 +1,8 @@
 # Desktop app
 
-**Available in v2.1.0+.** Hardcharger for macOS 15+ on Apple silicon and Windows combines a native server
-dashboard with the server's SQL workspace. The desktop app supplements the existing
-command-line packages. Linux desktop packaging is planned; Linux server and CLI builds
-remain available.
+Hardcharger combines a native server dashboard with the server's SQL workspace.
+The desktop app is available for macOS and Windows from v2.1.0 and for Linux
+as a preview from v2.15.1. The server and CLI remain available separately.
 
 ![Desktop dashboard in its light theme, shown in the design preview with sample data](assets/desktop-preview-light.png)
 
@@ -12,6 +11,9 @@ remain available.
 - **macOS:** version 15 or later on Apple silicon; WebKit and Keychain are supplied by the OS.
 - **Windows:** x64 or Arm64 with Microsoft Edge WebView2. The MSI installs WebView2 if missing;
   that download needs an internet connection. Passwords use Windows Credential Manager.
+- **Linux Preview** supports x86-64-v3 and Arm64 desktops with glibc 2.35 or newer,
+  GTK 3 and WebKitGTK 4.1. Use an unlocked Secret Service provider such as GNOME
+  Keyring to save credentials. A tray is optional.
 
 The server, CLI, DuckDB and web UI are bundled. No separate Node.js, Python, Docker or
 database installation is required. Optional DuckDB extensions download when first needed
@@ -25,12 +27,45 @@ Download the package for your computer from the matching [GitHub release](https:
 | --- | --- |
 | `Hardcharger-desktop-macos-arm64.dmg` | macOS desktop app on Apple silicon; drag Hardcharger to Applications. Release builds are signed and notarized. |
 | `Hardcharger-desktop-windows-amd64.msi` or `-arm64.msi` | Windows desktop app; choose x64 or Arm64. Release installers are signed. |
+| `Hardcharger-desktop-linux-amd64.deb` or `-arm64.deb` | Linux Preview for Ubuntu 22.04+ or Debian 12+. |
+| `Hardcharger-desktop-linux-amd64.AppImage` or `-arm64.AppImage` | Linux Preview for Fedora or other compatible desktops. |
 | `hardcharger-<platform>-<arch>.tar.gz` / `.zip` | Server and CLI for terminals, automation and service deployment. |
 | `Hardcharger-windows-amd64.msi` or `-arm64.msi` | Windows installer for the command-line tools, added to PATH. |
 
 Feature-branch preview packages can be unsigned or ad hoc signed. They are review builds;
 release signing and notarization are checked by the release workflow. App stores are
 follow-up work.
+
+### Install on Linux
+
+Check your architecture with `uname -m`. Use `amd64` for `x86_64` or `arm64` for
+`aarch64`. Verify the download against the release's `SHA256SUMS`. Choose one format.
+
+Both `amd64` desktop packages bundle the optimized server, which requires
+**x86-64-v3**, including AVX2. If you have an older CPU or a virtual machine
+that hides AVX2, use the [baseline server and CLI](../README.md#binaries).
+The one-line installer selects that build automatically. For a manual install,
+download `hardcharger-linux-amd64-baseline.tar.gz`. There is no baseline desktop app.
+
+On Ubuntu or Debian, install the package from the download directory and open
+**Hardcharger** in the applications menu.
+
+```sh
+sudo apt install ./Hardcharger-desktop-linux-amd64.deb
+```
+
+On Fedora, save the AppImage in a writable directory and launch it as your normal user.
+
+```sh
+chmod +x Hardcharger-desktop-linux-amd64.AppImage
+./Hardcharger-desktop-linux-amd64.AppImage
+```
+
+Without FUSE 2, prefix the launch command with `APPIMAGE_EXTRACT_AND_RUN=1`.
+If WebKit shows a blank window with the NVIDIA driver, try launching with
+`WEBKIT_DISABLE_DMABUF_RENDERER=1`. For the DEB the executable is `hardcharger-desktop`.
+If the desktop has no tray, use the window switcher to restore the minimized dashboard.
+**Ctrl+Q** quits Hardcharger and stops the server.
 
 ## Start and open the workspace
 
@@ -64,7 +99,7 @@ transaction requires confirmation; Cancel or Escape keeps the workspace and its 
 Reopening starts fresh sessions and restores saved editor text. Closing the workspace
 also closes its query-detail windows and ends their observer sessions. Cancelling the
 transaction-close prompt keeps those windows open too. Closing the desktop
-dashboard still leaves the server running in the menu bar or system tray.
+dashboard leaves the server running and minimizes the window on Linux.
 On macOS, the **Window** menu lists open workspaces and query inspectors, including
 windows behind the dashboard. Clicking the Dock icon returns to the window you were
 using. With no visible window, it opens the dashboard.
@@ -74,8 +109,8 @@ using. With no visible window, it opens the dashboard.
 In the default mode, **Only this computer**, the server listens on `127.0.0.1` only, over plain
 HTTP: connections never leave the computer, so there is no certificate to trust. Its
 administrator is `hardcharger`, with a password the app generates the first time it starts the
-server (or the first start after you update from a version without one) and keeps in the macOS
-Keychain or Windows Credential Manager. It stays the same across restarts and relaunches until
+server (or the first start after you update from a version without one) and keeps in macOS
+Keychain, Windows Credential Manager or Linux Secret Service. It stays the same across restarts and relaunches until
 you change it.
 
 The dashboard's **Administrator credentials** card shows the user name and the password, masked:
@@ -107,12 +142,12 @@ Unsaved or invalid network settings block startup and show what needs attention.
 **Import YAML** previews changes before applying them. **Export YAML** omits passwords
 and other secrets. Desktop-managed networking and credentials are set through the app,
 and desktop preferences such as launch at login are not server YAML options. Sensitive
-values are stored in macOS Keychain or Windows Credential Manager. macOS may ask permission
+values are stored in macOS Keychain, Windows Credential Manager or Linux Secret Service. macOS may ask permission
 to read the app's saved credential, especially after an ad hoc preview rebuild.
 
 **Text size.** Make every window bigger or smaller (the dashboard, the SQL workspace and query
 details) with **View → Bigger / Smaller / Actual Size**, the same shortcuts as Safari (⌘+ or ⌘=,
-⌘−, ⌘0, and the numeric keypad's + and −; Ctrl on Windows), or **Settings → Application → Text
+⌘−, ⌘0, and the numeric keypad's + and −; Ctrl on Windows and Linux), or **Settings → Application → Text
 size**. The shortcuts work with the cursor in the SQL editor too, and type nothing there. The
 size is remembered and applied to each window as it opens, after a relaunch too. macOS's own
 **Accessibility → Display → Text size** is not followed: macOS gives apps no way to read it, and
@@ -152,10 +187,18 @@ one year. The app shows the public CA certificate and its SHA-256 fingerprint. S
 `Hardcharger-local-CA.crt`; keep `server.key` private. Clients can trust that CA or pass it
 to the CLI with `--tls-roots /path/to/Hardcharger-local-CA.crt`.
 
-**Open SQL workspace** asks for explicit approval if its generated CA is not trusted yet.
-On macOS it requests trust for the current user and server address; Windows opens the
-current-user certificate import wizard. Review the fingerprint before approving. Certificate
-verification stays enabled. Other client computers need their own trust setup. A changed
+If the SQL workspace cannot verify the generated CA, the app shows the server address
+and the CA's SHA-256 fingerprint. On macOS, **Trust CA and open workspace** requests
+trust for the current user and server address. On Windows, it opens the current user's
+certificate import wizard.
+
+On Linux Preview, choose **Show certificate** to find the public CA file
+`Hardcharger-local-CA.crt`. Share only this file with your administrator. Ask them to
+verify the fingerprint and decide whether to install the CA. System-wide trust applies
+to every user and hostname on the computer. Hardcharger does not install the CA on
+Linux. After your administrator confirms installation, choose **Retry workspace**.
+
+Certificate verification stays enabled. Other client computers need their own trust setup. A changed
 address may require a new certificate and renewed trust.
 
 **Only this computer** is the default. Invalid network settings never silently switch the
@@ -268,7 +311,9 @@ that release's badge; **Later** keeps it.
 Updates are signed with GizmoData's update key, and the app installs only a package whose
 signature matches it and names the version being installed. On Windows, installing asks for
 administrator approval, as the original installation did. An offline computer or a failed
-check never affects the server.
+check never affects the server. Linux updates retain the original package format and
+architecture. Updating a DEB requires administrator approval. Keep the AppImage in a
+writable location to allow replacement in place.
 
 2.1.x releases can't update themselves: install the newest release once from the
 [downloads](#choose-a-download), and later releases update in-app.

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { queryTimings, timingElapsed, timingTimestamp } from "../../src/lib/queryTiming";
-import type { MonitoredQuery } from "../../src/lib/sqlMonitor";
+import { monitorQueueWait, monitorStartTime, type MonitoredQuery } from "../../src/lib/sqlMonitor";
 
 const at = new Date(2026, 9, 26, 16, 20, 0).getTime();
 const completed: MonitoredQuery = {
@@ -52,6 +52,30 @@ describe("query step timings", () => {
     expect(steps[0]).toMatchObject({ start: at, end: null, elapsed: 2000, live: true });
     expect(steps[1]).toMatchObject({ start: null, end: null, elapsed: null, live: false });
     expect(steps[5]).toMatchObject({ elapsed: 2000, live: true });
+  });
+
+  it.each([at, at + 5, null])("keeps execution live while waiting for workers (local enqueue %s)", (enqueue) => {
+    const query = {
+      ...completed,
+      status: "queued",
+      distribution: JSON.stringify({
+        state: "queued",
+        fragments: [],
+        admission: { resource: "memory", node: "worker-b", slots: 1, ahead: 0 },
+      }),
+      enqueue_time: enqueue,
+      execution_end_time: null,
+      fetch_start_time: null,
+      fetch_end_time: null,
+      cursor_close_time: null,
+    };
+    const now = at + 2000;
+    const localWait = enqueue === null ? null : query.execution_start_time - enqueue;
+    expect(monitorStartTime(query)).toBe(query.execution_start_time);
+    expect(monitorQueueWait(query, now)).toBe(localWait);
+    const steps = queryTimings(query, now);
+    expect(steps[0]).toMatchObject({ elapsed: localWait, live: false });
+    expect(steps[1]).toMatchObject({ start: at + 5, elapsed: 1995, live: true });
   });
 
   it.each(["queue_timeout", "client", null])("does not count a queue rejection as execution (%s)", (reason) => {

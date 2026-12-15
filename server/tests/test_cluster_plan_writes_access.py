@@ -91,8 +91,16 @@ def lake(module_launcher, pg_store, tmp_path_factory):
                 "ALTER TABLE lake.main.vault MODIFY COLUMN i SET MASKING POLICY shift"]:
         admin.execute(sql=sql)
     lake = UserLake(cluster, tmp)
-    # The store's users and grants reach the other nodes with their next look at the store.
+    # SELECT on src can arrive before the last row and masking policies.
+    # A policy change interrupts in-flight statements, even on another table.
+    # Finish propagating the fixture before issuing the first distributed COPY.
+    version_sql = "SELECT rbac_loaded_data_version FROM hardcharger_server_info()"
+    setup_version = admin.scalar(sql=version_sql)
     for node in range(len(cluster.nodes)):
+        replica = lake.session(node=node)
+        lake.mode(session=replica, mode="off")
+        assert eventually(check=lambda replica=replica: replica.scalar(sql=version_sql) >= setup_version,
+                          timeout=60), f"setup policies at version {setup_version} never reached node {node}"
         for user in ("pat", "eve", "sam"):
             last = []
 

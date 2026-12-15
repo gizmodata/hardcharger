@@ -6,11 +6,149 @@ import subprocess
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
+import psycopg
 import pytest
 
-from conftest import BASELINE_BUILT_IN, STOP_SIGNAL, TSAN_EXTENSIONS, home_env
+from conftest import BASELINE_BUILT_IN, STOP_SIGNAL, TIMEOUT_SCALE, TSAN_EXTENSIONS, home_env
 from rbac import ChargewireError, expect_allowed, rbac_env, start_rbac_server
+
+
+@pytest.mark.parametrize(argnames="delayed", argvalues=["INSERT", "DELETE"])
+def test_scoped_token_retries_cannot_leave_an_orphan(launcher, pg_store, delayed):
+    uri = pg_store.new_database()
+    first = start_rbac_server(launcher=launcher, store_uri=uri)
+    first.admin().run(sql="CREATE USER ann")
+    ann = first.user(name="ann")
+    bot = first.client(token=ann.run(sql="CREATE SCOPED TOKEN parent ALLOW SELECT").to_pylist()[0]["token"])
+    other = start_rbac_server(launcher=launcher, store_uri=uri).admin()
+    mint = "CREATE SCOPED TOKEN child ALLOW SELECT"
+    revoke = "DROP SCOPED TOKEN parent FOR USER ann"
+
+    # Block just one row operation, after the replica has read its snapshot.
+    # The other replica then commits the opposing operation first.
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(conninfo=uri, autocommit=True) as db:
+        db.execute(query="""
+            CREATE FUNCTION delay_token() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_advisory_xact_lock(125);
+                IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+                RETURN NEW;
+            END $$
+        """)
+        db.execute(query=f"""CREATE TRIGGER delay_token BEFORE {delayed} ON hardcharger_rbac.scoped_tokens
+                             FOR EACH ROW EXECUTE FUNCTION delay_token()""")
+        with psycopg.connect(conninfo=uri) as blocker:
+            blocker.execute(query="SELECT pg_advisory_xact_lock(125)")
+            pending = (pool.submit(bot.run, sql=mint) if delayed == "INSERT"
+                       else pool.submit(other.run, sql=revoke))
+            deadline = time.monotonic() + 10 * TIMEOUT_SCALE
+            while not db.execute(query="""
+                SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    AND locktype = 'advisory' AND objid = 125 AND NOT granted)
+            """).fetchone()[0]:
+                assert not pending.done() and time.monotonic() < deadline
+                time.sleep(0.02)
+            version = db.execute(query="SELECT value::bigint FROM hardcharger_rbac.meta "
+                                       "WHERE key = 'data_version' FOR UPDATE NOWAIT").fetchone()[0]
+            if delayed == "INSERT":
+                other.run(sql=revoke)
+            else:
+                bot.run(sql=mint)
+        if delayed == "INSERT":
+            with pytest.raises(expected_exception=ChargewireError) as refused:
+                pending.result(timeout=10 * TIMEOUT_SCALE)
+            assert "revoked" in refused.value.detail
+        else:
+            pending.result(timeout=10 * TIMEOUT_SCALE)
+        assert db.execute(query="SELECT count(*) FROM hardcharger_rbac.scoped_tokens").fetchone() == (0,)
+        # A rejected mint must leave no change in the journal. A successful
+        # mint followed by revocation must have exactly two committed entries.
+        versions = db.execute(query="SELECT version FROM hardcharger_rbac.snapshot_changes "
+                                    "WHERE version > %s ORDER BY version", params=(version,)).fetchall()
+        assert versions == ([(version + 1,)] if delayed == "INSERT" else [(version + 1,), (version + 2,)])
+
+
+def test_a_slow_writer_allows_a_revoke_and_rechecks_its_authority(launcher, pg_store):
+    uri = pg_store.new_database()
+    first, second = (start_rbac_server(launcher=launcher, store_uri=uri) for _ in range(2))
+    setup, other = first.admin(), second.admin()
+    setup.run(sql="CREATE USER ann")
+    setup.run(sql="GRANT SYSTEM ADMIN TO ann")
+    ann = first.user(name="ann")
+    ann.run(sql="SET ROLE SYSTEM ADMIN")
+
+    # Hold only the role INSERT. Regular snapshot reads on both replicas
+    # can still finish, and the other writer touches a disjoint table.
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(conninfo=uri, autocommit=True) as db:
+        with psycopg.connect(conninfo=uri) as blocker:
+            blocker.execute(query="LOCK TABLE hardcharger_rbac.roles IN SHARE MODE")
+            create = pool.submit(ann.run, sql="CREATE ROLE delayed_role")
+            deadline = time.monotonic() + 10 * TIMEOUT_SCALE
+            while not db.execute(query="""
+                SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    AND relation = 'hardcharger_rbac.roles'::regclass AND NOT granted)
+            """).fetchone()[0]:
+                assert not create.done() and time.monotonic() < deadline
+                time.sleep(0.02)
+            # NOWAIT also makes this fail promptly against the old lock order.
+            version = db.execute(query="SELECT value::bigint FROM hardcharger_rbac.meta "
+                                       "WHERE key = 'data_version' FOR UPDATE NOWAIT").fetchone()[0]
+            other.run(sql="REVOKE SYSTEM ADMIN FROM ann")
+        with pytest.raises(expected_exception=ChargewireError) as refused:
+            create.result(timeout=10 * TIMEOUT_SCALE)
+        assert "no longer holds SYSTEM ADMIN" in refused.value.detail
+        assert db.execute(query="SELECT name FROM hardcharger_rbac.roles WHERE name = 'delayed_role'").fetchall() == []
+        assert db.execute(query="SELECT version FROM hardcharger_rbac.snapshot_changes WHERE version > %s",
+                          params=(version,)).fetchall() == [(version + 1,)]
+        assert db.execute(query="SELECT value::bigint FROM hardcharger_rbac.meta "
+                                "WHERE key = 'data_version'").fetchone() == (version + 1,)
+
+
+@pytest.mark.parametrize(argnames="suppress", argvalues=[False, True], ids=["error", "skipped"])
+def test_a_failed_version_update_rolls_back_the_role_and_its_journal(launcher, pg_store, suppress):
+    uri = pg_store.new_database()
+    server = start_rbac_server(launcher=launcher, store_uri=uri)
+    admin = server.admin()
+    with psycopg.connect(conninfo=uri, autocommit=True) as db:
+        read_version = "SELECT value::bigint FROM hardcharger_rbac.meta WHERE key = 'data_version'"
+        version = db.execute(query=read_version).fetchone()[0]
+        # The final write must already see both the canonical row and the
+        # matching journal entry, even though neither is committed yet.
+        failure = "RETURN NULL" if suppress else "RAISE EXCEPTION 'refused final version update'"
+        db.execute(query=f"""
+            CREATE FUNCTION refuse_version() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF EXISTS (SELECT 1 FROM hardcharger_rbac.roles r
+                           JOIN hardcharger_rbac.snapshot_changes c
+                             ON c.changed_keys::jsonb -> 'roles' ? r.role_id
+                           WHERE r.name = 'try_again' AND c.version = NEW.value::bigint)
+                THEN {failure};
+                END IF;
+                RETURN NEW;
+            END $$
+        """)
+        db.execute(query="""CREATE TRIGGER refuse_version BEFORE UPDATE ON hardcharger_rbac.meta
+                            FOR EACH ROW WHEN (NEW.key = 'data_version') EXECUTE FUNCTION refuse_version()""")
+        with pytest.raises(expected_exception=ChargewireError) as refused:
+            admin.run(sql="CREATE ROLE try_again")
+        reason = "did not advance the data version" if suppress else "refused final version update"
+        assert reason in refused.value.detail
+        assert db.execute(query=read_version).fetchone() == (version,)
+        assert db.execute(query="SELECT name FROM hardcharger_rbac.roles WHERE name = 'try_again'").fetchall() == []
+        assert db.execute(query="SELECT version FROM hardcharger_rbac.snapshot_changes WHERE version > %s",
+                          params=(version,)).fetchall() == []
+        db.execute(query="DROP TRIGGER refuse_version ON hardcharger_rbac.meta")
+        admin.run(sql="CREATE ROLE try_again")
+        assert db.execute(query=read_version).fetchone() == (version + 1,)
+    server.running.stop()
+    restarted = start_rbac_server(launcher=launcher, store_uri=uri)
+    with pytest.raises(expected_exception=ChargewireError) as duplicate:
+        restarted.admin().run(sql="CREATE ROLE try_again")
+    assert "already exists" in duplicate.value.detail
 
 
 def test_concurrent_writers_on_two_replicas_serialize(launcher, pg_store):

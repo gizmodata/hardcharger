@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from conftest import TIMEOUT_SCALE
+from conftest import STOP_SIGNAL, TIMEOUT_SCALE
 
 GRACE = ["--graceful-shutdown=true", "--shutdown-grace-period-seconds=2"]
 
@@ -32,6 +32,16 @@ def test_closing_stdin_stops_the_server_like_a_stop_signal(launcher):
     log = server.log()
     assert "standard input closed; stopping (stop_on_stdin_close)" in log
     assert "draining" in log
+
+
+def test_stop_signal_exits_cleanly_while_parent_keeps_stdin_open(launcher):
+    server = launcher.start(args=["--stop-on-stdin-close=true", *GRACE], stdin=subprocess.PIPE)
+    assert server.client().new_session().scalar(sql="SELECT 42") == 42
+    try:
+        server.process.send_signal(sig=STOP_SIGNAL)
+        exits_cleanly(running=server, timeout=10 * TIMEOUT_SCALE)
+    finally:
+        server.process.stdin.close()
 
 
 def test_closing_stdin_drains_running_work_within_the_grace_period(launcher):

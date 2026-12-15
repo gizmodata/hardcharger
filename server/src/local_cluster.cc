@@ -1,7 +1,10 @@
 #include "local_cluster.hpp"
 
+#include <duckdb/common/file_system.hpp>
+
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -55,8 +58,9 @@ namespace fs = std::filesystem;
 std::string NodeName(int64_t n) { return "node-" + std::to_string(n); }
 
 // Free 127.0.0.1 ports, all different: each is held until every one is picked.
-std::vector<int64_t> FreeLoopbackPorts(std::size_t count) {
+std::vector<int64_t> FreeLoopbackPorts(std::size_t count, const Config& c) {
   std::vector<int64_t> ports;
+  ports.reserve(count);
 #ifdef _WIN32
   using Socket = SOCKET;
   const Socket kNone = INVALID_SOCKET;
@@ -67,7 +71,8 @@ std::vector<int64_t> FreeLoopbackPorts(std::size_t count) {
   auto close_socket = [](Socket s) { close(s); };
 #endif
   std::vector<Socket> held;
-  for (std::size_t i = 0; i < count; ++i) {
+  held.reserve(count + 4);
+  while (ports.size() < count) {
     const Socket s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == kNone) break;
     sockaddr_in address{};
@@ -81,7 +86,11 @@ std::vector<int64_t> FreeLoopbackPorts(std::size_t count) {
       break;
     }
     held.push_back(s);
-    ports.push_back(ntohs(address.sin_port));
+    // The coordinator's configured listeners have not bound yet. Keep even a
+    // rejected socket open so the OS cannot return it again in this batch.
+    const int64_t port = ntohs(address.sin_port);
+    if (port == c.port || port == c.health_port || port == c.metrics_port || port == c.cluster_exchange_port) continue;
+    ports.push_back(port);
   }
   for (const Socket s : held) close_socket(s);
   if (ports.size() != count) throw std::invalid_argument("local_cluster: no free ports on 127.0.0.1");
@@ -255,16 +264,33 @@ void PrepareLocalCluster(Loaded& loaded) {
       client::MintClusterCa(plan->cluster_id, "Hardcharger local cluster CA", 30, plan->pki, /*overwrite=*/true);
   plan->ca_cert = Utf8NativePath(ca.cert);
   const std::vector<std::string> dns{"localhost"}, ips{"127.0.0.1"};
-  const std::vector<int64_t> ports = FreeLoopbackPorts(static_cast<std::size_t>(2 * plan->nodes - 1));
-  plan->coordinator_cluster_port = ports[0];
   const client::NodeFiles self = client::MintNodeCertificate(plan->cluster_id, plan->coordinator_name, ca.cert, ca.key,
                                                              dns, ips, 30, plan->pki, /*overwrite=*/true);
+  // Workers start in their own directories. Resolve a relative spill base
+  // once here, before they change directory. An explicit empty setting
+  // disables spilling, whereas an omitted setting keeps each node's default.
+  const auto temp = c.duckdb.find("temp_directory");
+  std::string spill_base;
+  if (temp != c.duckdb.end() && !temp->second.empty()) {
+    spill_base = duckdb::FileSystem::ExpandPath(temp->second, nullptr);
+    if (spill_base.find("://") == std::string::npos) {
+      const auto base = fs::absolute(PathFromUtf8(spill_base), ec);
+      // DuckDB creates only the last directory on first spill.
+      if (!ec) fs::create_directories(base, ec);
+      if (ec) throw std::invalid_argument("local_cluster: cannot prepare duckdb.temp_directory");
+      spill_base = Utf8Path(base);
+    }
+    if (!spill_base.ends_with('/')) spill_base += '/';
+    temp->second = spill_base + plan->coordinator_name;
+  }
   for (int64_t n = 2; n <= plan->nodes; ++n) {
     LocalClusterWorker worker;
     worker.name = NodeName(n);
-    worker.cluster_port = ports[static_cast<std::size_t>(2 * (n - 1) - 1)];
-    worker.client_port = ports[static_cast<std::size_t>(2 * (n - 1))];
     worker.directory = directory / worker.name;
+    if (temp == c.duckdb.end())
+      worker.temp_directory = Utf8Path(worker.directory / "tmp");
+    else if (!spill_base.empty())
+      worker.temp_directory = spill_base + worker.name;
     MakePrivateDirectory(worker.directory);
     const client::NodeFiles files =
         client::MintNodeCertificate(plan->cluster_id, worker.name, ca.cert, ca.key, dns, ips, 30, plan->pki, true);
@@ -275,11 +301,19 @@ void PrepareLocalCluster(Loaded& loaded) {
   fs::remove(ca.key, ec);
 
   // An equal share of this machine for every node.
-  const int64_t cpus = std::max<int64_t>(1, static_cast<int64_t>(std::thread::hardware_concurrency()));
+  int64_t cpus = std::max<int64_t>(1, static_cast<int64_t>(std::thread::hardware_concurrency()));
+  if (auto it = c.duckdb.find("threads"); it != c.duckdb.end()) {
+    const auto& value = it->second;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), cpus);
+    if (parsed.ec != std::errc() || parsed.ptr != value.data() + value.size() || cpus < 1) {
+      throw std::invalid_argument("local_cluster requires a positive integer for duckdb.threads");
+    }
+  }
   plan->threads_per_node = std::max<int64_t>(1, cpus / plan->nodes);
+  c.duckdb["threads"] = std::to_string(plan->threads_per_node);
   const int64_t physical = PhysicalMemoryBytes();
   const std::optional<int64_t> total = MemoryLimitBytes(c.memory_limit.empty() ? "80%" : c.memory_limit, physical);
-  if (!total || *total <= 0) throw std::invalid_argument("local_cluster: can't read memory_limit '" + c.memory_limit + "'");
+  if (!total || *total <= 0) throw std::invalid_argument("local_cluster: can't read memory_limit");
   plan->memory_per_node_bytes = *total / plan->nodes;
   plan->forwarded_flags = LocalClusterForwardedFlags(c);
   plan->option_variables = LocalClusterOptionVariables();
@@ -289,10 +323,35 @@ void PrepareLocalCluster(Loaded& loaded) {
   plan->secret_key = c.secret_key;
   if (postgres_store) plan->store_uri = store;
   c.memory_limit = std::to_string(plan->memory_per_node_bytes) + "B";
-  std::string init = "SET GLOBAL threads = " + std::to_string(plan->threads_per_node) + ";\n";
+  if (c.duckdb.contains("memory_limit")) c.duckdb["memory_limit"] = c.memory_limit;
+  for (const auto& [name, value] : c.duckdb) {
+    if (name == "memory_limit" || name == "temp_directory") continue;  // passed per node
+    std::string variable = "HARDCHARGER_DUCKDB_" + name;
+    std::transform(variable.begin(), variable.end(), variable.begin(),
+                   [](unsigned char ch) { return std::toupper(ch); });
+    plan->duckdb_environment.push_back(variable + "=" + value);
+  }
+  std::string init;
   if (!c.init_sql_commands.empty()) init += c.init_sql_commands + ";\n";
   init += LocalClusterSampleAttachSql(directory);
   c.init_sql_commands = init;
+  // An exchange starts before the other listeners. Letting it bind port
+  // zero here could take a slower sibling's planned client or cluster port.
+  // Pick the whole set after certificate generation to shorten the interval
+  // in which an unrelated process could take a port before the nodes bind.
+  const bool exchange = c.cluster_exchange_mode != "object_store";
+  const std::size_t per_worker = exchange ? 3 : 2;
+  const std::size_t coordinator = 1 + (c.port == 0) + (exchange && c.cluster_exchange_port == 0);
+  const auto ports = FreeLoopbackPorts(coordinator + per_worker * plan->workers.size(), c);
+  auto next = ports.begin();
+  plan->coordinator_cluster_port = *next++;
+  if (c.port == 0) c.port = *next++;
+  if (exchange && c.cluster_exchange_port == 0) c.cluster_exchange_port = *next++;
+  for (auto& worker : plan->workers) {
+    worker.cluster_port = *next++;
+    worker.client_port = *next++;
+    if (exchange) worker.exchange_port = *next++;
+  }
   c.cluster_enabled = true;
   c.cluster_id = plan->cluster_id;
   c.cluster_node_name = plan->coordinator_name;
@@ -380,7 +439,7 @@ bool KeepVariable(const std::string& entry, const std::vector<std::string>& drop
 #ifdef _WIN32
   std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return std::toupper(ch); });
 #endif
-  return std::find(dropped.begin(), dropped.end(), name) == dropped.end();
+  return !name.starts_with("HARDCHARGER_DUCKDB_") && std::find(dropped.begin(), dropped.end(), name) == dropped.end();
 }
 
 }  // namespace
@@ -445,16 +504,14 @@ void LocalCluster::Spawn(Process& process) {
   }
   std::string peer_list;
   for (const auto& peer : peers) peer_list += (peer_list.empty() ? "" : ",") + peer;
-  const std::string init = "SET GLOBAL threads = " + std::to_string(p.threads_per_node) + ";\n" +
-                           "SET GLOBAL temp_directory = " + SqlLiteral(Utf8Path(w.directory / "tmp")) + ";\n" +
-                           LocalClusterSampleAttachSql(p.directory);
+  const std::string init = LocalClusterSampleAttachSql(p.directory);
   std::vector<std::string> args = {
       p.executable, "--local-cluster=0", "--host=127.0.0.1", "--port=" + std::to_string(w.client_port),
       "--database=:memory:", "--web-ui=false", "--health-port=0", "--metrics-port=0", "--no-banner",
       "--log-emoji=never", "--stop-on-stdin-close=true", "--graceful-shutdown=false",
       "--memory-limit=" + std::to_string(p.memory_per_node_bytes) + "B", "--init-sql-commands=" + init,
       "--cluster-enabled=true", "--cluster-id=" + p.cluster_id, "--cluster-node-name=" + w.name,
-      "--cluster-port=" + std::to_string(w.cluster_port),
+      "--cluster-port=" + std::to_string(w.cluster_port), "--cluster-exchange-port=" + std::to_string(w.exchange_port),
       "--cluster-advertise-url=https://127.0.0.1:" + std::to_string(w.cluster_port), "--cluster-ca-cert=" + p.ca_cert,
       "--cluster-cert=" + w.cert, "--cluster-key=" + w.key, "--cluster-peers=" + peer_list, "--cluster-role=worker",
       // The other nodes' keys are in the same directory: no statement on this node reads them.
@@ -468,7 +525,8 @@ void LocalCluster::Spawn(Process& process) {
   }
 
   const std::vector<std::string>& dropped = p.option_variables;
-  std::vector<std::string> environment;
+  auto environment = p.duckdb_environment;
+  environment.push_back("HARDCHARGER_DUCKDB_TEMP_DIRECTORY=" + w.temp_directory);
   // Secrets in the environment, never on a command line: the key every node shares, and an
   // administrator password nobody needs (nodes sign in to each other with certificates).
   environment.push_back("HARDCHARGER_SECRET_KEY=" + p.secret_key);

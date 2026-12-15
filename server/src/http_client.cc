@@ -76,6 +76,8 @@ asio::awaitable<HttpResponse> Exchange(Stream& stream, http::request<http::strin
   auto response = parser.release();
   HttpResponse out{static_cast<int>(response.result_int()), std::move(response.body()), {}, {}};
   if (auto etag = response.find(http::field::etag); etag != response.end()) out.etag = std::string(etag->value());
+  if (auto wait = response.find("Hardcharger-Admission-Wait"); wait != response.end())
+    out.admission_wait = std::string(wait->value());
   if (out.status >= 300 && out.status < 400) {
     if (auto location = response.find(http::field::location); location != response.end()) {
       out.location = std::string(location->value());
@@ -248,6 +250,13 @@ HttpRequestOptions RequestOptions(const HttpOptions& original) {
 }
 
 }  // namespace
+
+bool IsHttpBaseUrl(const std::string& url) {
+  const auto parsed = boost::urls::parse_uri(url);
+  return parsed && (parsed->scheme() == "http" || parsed->scheme() == "https") && !parsed->encoded_host().empty() &&
+         (!parsed->has_port() || parsed->port_number() != 0) && !parsed->has_userinfo() && !parsed->has_query() &&
+         !parsed->has_fragment();
+}
 
 std::optional<std::string> FindSystemCaCertFile() {
   if (const char* env = std::getenv("SSL_CERT_FILE"); env != nullptr && *env != '\0' && Readable(env)) {

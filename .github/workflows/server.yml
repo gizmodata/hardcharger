@@ -276,6 +276,7 @@ jobs:
           python3 .github/scripts/test_versions_json.py
           python3 .github/scripts/test_codesign_retry.py
           python3 .github/scripts/test_already_tested.py
+          python3 .github/scripts/test_ios_test_failure.py
           sudo apt-get -o Acquire::Retries=5 install -y -q minisign > /dev/null
           python3 .github/scripts/test_updater_feed.py
           python3 .github/scripts/check_python_version.py
@@ -431,7 +432,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
         env:
           POSTGRES_USER: hardcharger
           POSTGRES_PASSWORD: hardcharger
@@ -668,7 +669,7 @@ jobs:
         run: |
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - name: Start PostgreSQL (macOS)
         if: runner.os == 'macOS'
@@ -1001,7 +1002,7 @@ jobs:
           tar -C server/build -xzf "$RUNNER_TEMP/test-hook-binaries.tar.gz"
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           docker compose -f server/tests/docker-compose.yml up -d --wait
           cc -O2 -Wall -Werror -shared -fPIC server/tests/four_cpus.c -ldl -o "$RUNNER_TEMP/four-cpus.so"
           cd server/tests
@@ -1269,6 +1270,9 @@ jobs:
       HARDCHARGER_TEST_TIMEOUT_SCALE: "5"
       HARDCHARGER_TEST_PERF_SCALE: "5"
     steps:
+      - &sanitizer-clock
+        name: Start job timer
+        run: echo "HC_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
@@ -1351,7 +1355,7 @@ jobs:
         run: |
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Test services
@@ -1449,6 +1453,13 @@ jobs:
         if: failure()
         run: tail -200 "$RUNNER_TEMP/conformance-server.log" || true
 
+      - &sanitizer-duration
+        name: Job duration
+        if: ${{ !cancelled() && env.HC_STARTED != '' }}
+        run: |
+          elapsed=$(( $(date +%s) - HC_STARTED ))
+          printf 'Elapsed time %dm %02ds\n' "$((elapsed/60))" "$((elapsed%60))" >> "$GITHUB_STEP_SUMMARY"
+
   # ThreadSanitizer: everything instrumented, built with clang (DuckDB with its patches
   # and built-in extensions, Arrow, the extensions' libraries, the server and its unit
   # tests; an uninstrumented dependency hides races and invents false ones), then the
@@ -1467,7 +1478,8 @@ jobs:
     # took 2-2.5 hours on the standard four-core runner.
     runs-on: hardcharger-linux-arm64-16core
     timeout-minutes: 360
-    # Half the test files each, on runners of their own: the whole selection on one 16 GB runner
+    # Stable module assignments (tsan_shard in conftest.py), with Chargewire conformance
+    # on shard 1. The whole selection on one 16 GB runner
     # ran out of memory (the runner was lost 13 to 26 minutes into the tests, 4 times) and, with
     # the workers it could hold, took more than 3 hours.
     strategy:
@@ -1497,6 +1509,7 @@ jobs:
       HARDCHARGER_TEST_TSAN_EXTENSIONS: "1"
       TSAN_REPORTS: ${{ github.workspace }}/tsan-reports
     steps:
+      - *sanitizer-clock
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
@@ -1598,7 +1611,7 @@ jobs:
         run: |
           docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
             -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine
+            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
           for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Test services
@@ -1707,6 +1720,7 @@ jobs:
           name: tsan-reports-${{ matrix.shard }}
           path: tsan-reports/
           if-no-files-found: ignore
+      - *sanitizer-duration
 
   # Built (and smoke-tested) on every run; pushed on a push to main (`:main`, `:sha-*`) and
   # on a v* tag. Skipped jobs don't hold it up (the UI's on an unrelated change, the
@@ -1915,6 +1929,7 @@ jobs:
       - name: Cross-build the server for the simulator, smoke-test it in one
         run: ios/scripts/build-server-ios.sh iphonesimulator
       - name: Unit and UI tests
+        id: ios-tests
         run: |
           ios/scripts/generate-project.sh
           # The hosted image also includes an iPhone Duo runtime. Use Apple's standard
@@ -1927,6 +1942,7 @@ jobs:
                       if d["name"] == "iPhone 18 Pro":
                           print(d["udid"]); sys.exit()')
           [ -n "$device" ] || { echo "::error::No available iPhone 18 Pro simulator"; exit 1; }
+          echo "device=$device" >> "$GITHUB_OUTPUT"
           echo "Running iOS tests on iPhone 18 Pro ($device)"
           # The keyboard's first-run "slide to type" introduction is modal system UI: on a
           # fresh simulator it covered the app during 2.7.0's gate, so typing landed late and
@@ -1940,12 +1956,47 @@ jobs:
           xcodebuild test -project ios/Hardcharger.xcodeproj -scheme Hardcharger \
             -destination "id=$device" -derivedDataPath ios/build/DerivedData \
             -resultBundlePath "$RUNNER_TEMP/ios-tests.xcresult"
+      # Keep the failing xcodebuild status. Neither reporting nor collecting
+      # simulator diagnostics retries a failed test or changes the release gate.
+      - name: Separate XCTest failures from simulator service crashes
+        if: failure() && steps.ios-tests.outcome == 'failure'
+        timeout-minutes: 3
+        run: |
+          result="$RUNNER_TEMP/ios-tests.xcresult"
+          output="$RUNNER_TEMP/ios-simulator-diagnostics"
+          mkdir -p "$output"
+          if [[ -d "$result" ]]; then
+            xcrun xcresulttool get test-results summary --path "$result" \
+              >"$RUNNER_TEMP/ios-summary.json" 2>/dev/null || echo "::warning::Incomplete XCTest summary"
+            xcrun xcresulttool export diagnostics --path "$result" --output-path "$RUNNER_TEMP/ios-export" \
+              >/dev/null 2>&1 || echo "::warning::Incomplete XCTest diagnostics"
+          fi
+          python3 .github/scripts/ios_test_failure.py "$RUNNER_TEMP/ios-summary.json" "$RUNNER_TEMP/ios-export" \
+            | tee "$output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Capture the failed simulator before teardown
+        if: failure() && steps.ios-tests.outcome == 'failure' && steps.ios-tests.outputs.device != ''
+        timeout-minutes: 3
+        env:
+          DEVICE: ${{ steps.ios-tests.outputs.device }}
+        run: |
+          # Scope diagnostics to this simulator. Never request app data containers.
+          output="$RUNNER_TEMP/ios-simulator-diagnostics"
+          mkdir -p "$output"
+          xcrun simctl diagnose -b --timeout=90 --udid="$DEVICE" --output="$output" \
+            >/dev/null 2>&1 || echo "::warning::simctl could not capture all diagnostics"
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: ios-test-results
           path: ${{ runner.temp }}/ios-tests.xcresult
           if-no-files-found: ignore
+      - if: failure() && steps.ios-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-simulator-diagnostics
+          path: ${{ runner.temp }}/ios-simulator-diagnostics
+          retention-days: 7
+          if-no-files-found: warn
 
   # The signed device build, on a v* tag only, after the simulator tests passed: an App
   # Store-signed .ipa as this run's artifact; ios-testflight uploads it once the release is out.
@@ -2136,7 +2187,8 @@ jobs:
         run: |
           shopt -s nullglob
           # The desktop update package (.app.tar.gz) exists on signed runs only.
-          assets=(hardcharger-*.tar.gz hardcharger-*.zip Hardcharger-*.msi Hardcharger-desktop-*.dmg Hardcharger-desktop-*.app.zip Hardcharger-desktop-*.app.tar.gz Hardcharger-android*.aab)
+          assets=(hardcharger-*.tar.gz hardcharger-*.zip Hardcharger-*.msi Hardcharger-desktop-*.dmg Hardcharger-desktop-*.app.zip Hardcharger-desktop-*.app.tar.gz Hardcharger-desktop-linux-*.deb Hardcharger-desktop-linux-*.AppImage Hardcharger-android*.aab)
+          for file in Hardcharger-desktop-linux-{amd64,arm64}.{deb,AppImage}; do test -s "$file"; done
           # Four tarballs (Linux amd64, amd64-baseline and arm64, macOS), two Windows zips and two MSIs.
           [ ${#assets[@]} -ge 12 ] || { echo "expected native and desktop release assets, found: ${assets[*]}"; exit 1; }
           test -f hardcharger-linux-amd64-baseline.tar.gz
@@ -2204,7 +2256,7 @@ jobs:
         run: |
           sha256sum -c SHA256SUMS
           shopt -s nullglob
-          for asset in hardcharger-*.tar.gz hardcharger-*.zip Hardcharger-*.msi Hardcharger-desktop-*.dmg Hardcharger-desktop-*.app.zip Hardcharger-desktop-*.app.tar.gz Hardcharger-android*.aab; do
+          for asset in hardcharger-*.tar.gz hardcharger-*.zip Hardcharger-*.msi Hardcharger-desktop-*.dmg Hardcharger-desktop-*.app.zip Hardcharger-desktop-*.app.tar.gz Hardcharger-desktop-linux-*.deb Hardcharger-desktop-linux-*.AppImage Hardcharger-android*.aab; do
             grep -q "  $asset\$" SHA256SUMS || { echo "$asset is not in SHA256SUMS"; exit 1; }
           done
       # The desktop app's update feed (gizmodata/hardcharger#7): every platform's update package
@@ -2217,7 +2269,7 @@ jobs:
           python3 .github/scripts/updater_feed.py --version "$version" --notes release-notes.md --dist dist \
             --base-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" \
             --config desktop/src-tauri/tauri.conf.json > dist/latest.json
-          jq -e '.platforms | length == 3' dist/latest.json
+          jq -e '.platforms | length == 7' dist/latest.json
       # The Helm chart, under the server's version (test_helm_chart.py keeps Chart.yaml in step),
       # attached to the release; the chart job pushes the same package to GHCR.
       - name: Package the Helm chart

@@ -5,6 +5,7 @@
 // computes, not the transport.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <duckdb.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <map>
@@ -206,6 +207,8 @@ class Placement : public ::testing::Test {
     };
     return source;
   }
+
+  StagePlan RepriceSemiJoin(PlacementOptions options);
 
   // "" when the plan's stages give the statement's own rows.
   std::string Wrong(const std::string& sql, const StagePlan& plan, bool ordered = false) {
@@ -462,6 +465,66 @@ TEST_F(Placement, ADistinctAggregateIsNotSplitButExchangedByItsGroups) {
   EXPECT_EQ(Wrong(sql, plan), "");
 }
 
+TEST_F(Placement, AlignedDistinctInputsKeepChainedExceptOnTheTasks) {
+  // Duplicates and nulls in either column, including an all-null row on both
+  // sides. Compare rows as well as counts so errors can't cancel each other.
+  const std::string columns = "SELECT DISTINCT repeat(s, 10), nullif(t, DATE '2024-01-01') AS n FROM fact WHERE ";
+  const std::string a = columns + "k < 30000";
+  const std::string b = columns + "k >= 30000 AND g < 3";
+  const std::string c = columns + "k >= 30000 AND g > 6 AND s IS NOT NULL";
+  const auto difference = "(" + a + ") EXCEPT (" + b + ") EXCEPT (" + c + ")";
+  const auto count = "SELECT count(*) FROM (" + difference + ")";
+  for (int tasks : {2, 3, 5}) {
+    auto plan = Plan(count, tasks, kHashed, kSplit);
+    EXPECT_EQ(Outputs(plan), "hash,hash,hash,gather,1:result");
+    EXPECT_EQ(Wrong(count, plan), "");
+    auto rows = Plan(difference, tasks, kHashed, kSplit);
+    EXPECT_EQ(Outputs(rows), "hash,hash,hash,gather,1:result");
+    EXPECT_EQ(Wrong(difference, rows), "");
+  }
+  for (const std::string rule : {"hash", "colocated", "local", "except"}) {
+    auto plan = Plan(count, 3, kHashed, {"single-scan", rule});
+    EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
+    EXPECT_EQ(Wrong(count, plan), "");
+  }
+}
+
+TEST_F(Placement, ExceptRespectsCollationsAndBagSemantics) {
+  const std::string a = "SELECT DISTINCT repeat(s, 10), t FROM fact WHERE k < 20000";
+  const std::string b = "SELECT DISTINCT upper(repeat(s, 10)), t FROM fact WHERE k >= 20000 AND s <> 's1'";
+  const auto query = "SELECT count(*) FROM ((" + a + ") EXCEPT (" + b + "))";
+  auto binary = Plan(query, 3, kHashed, kSplit);
+  EXPECT_EQ(Outputs(binary), "hash,hash,gather,1:result");
+  EXPECT_EQ(Wrong(query, binary), "");
+  const auto all = "SELECT count(*) FROM ((" + a + ") EXCEPT ALL (" + b + "))";
+  auto plan = Plan(all, 3, kHashed, kSplit);
+  EXPECT_EQ(Outputs(plan).find("hash"), std::string::npos);
+  EXPECT_EQ(Wrong(all, plan), "");
+  const std::string collated = "SELECT DISTINCT upper(repeat(s, 10)) COLLATE nocase, t FROM fact WHERE s <> 's1'";
+  for (const std::string op : {"EXCEPT", "EXCEPT ALL", "INTERSECT", "INTERSECT ALL", "UNION", "UNION ALL"}) {
+    EXPECT_THROW(Plan("(" + a + ") " + op + " (" + collated + ")", 3, kHashed, kSplit), NotPlaced);
+    EXPECT_THROW(Plan("(" + collated + ") " + op + " (" + a + ")", 3, kHashed, kSplit), NotPlaced);
+  }
+  Must(connection_, "SET default_collation='nocase'");
+  EXPECT_THROW(Plan(query, 3, kHashed, kSplit), NotPlaced);
+  const std::string numbers = "SELECT g FROM fact EXCEPT SELECT g FROM fact WHERE g < 4";
+  EXPECT_EQ(Wrong(numbers, Plan(numbers, 3, kHashed, kSplit)), "");
+}
+
+TEST_F(Placement, ExceptComparesRowsAfterReorderingAndCoercion) {
+  // The right DISTINCT may have hashed the same values in a different
+  // order, or with another type before the cast to the set operation's type.
+  const std::string left = "SELECT DISTINCT repeat(s, 10) AS v, t, g FROM fact WHERE k < 20000";
+  const std::string tail = " FROM fact WHERE k >= 20000 AND g < 4";
+  for (const auto& right : {"SELECT v,t,g FROM (SELECT DISTINCT t,repeat(s, 10) AS v,g" + tail + ")",
+                            "SELECT DISTINCT repeat(s, 10), t, g::BIGINT" + tail,
+                            "SELECT DISTINCT repeat(s, 10), t::TIMESTAMP, g::DECIMAL(12,2)" + tail}) {
+    const auto sql = "(" + left + ") EXCEPT (" + right + ")";
+    auto plan = Plan(sql, 3, kHashed, kSplit);
+    EXPECT_EQ(Wrong(sql, plan), "") << right;
+  }
+}
+
 TEST_F(Placement, ASideEveryNodeCanReadIsReadWholeByEachTask) {
   const std::string sql = "SELECT f.k, f.v, name FROM fact f JOIN dim USING (d) WHERE f.g = 2 AND region = 1";
   auto plan = Plan(sql, 4, kHashed, kSplit);
@@ -475,6 +538,25 @@ TEST_F(Placement, ASideOnlyTheAskingNodeHasIsBroadcast) {
   auto plan = Plan(sql, 4, kHashed, kSplit);
   EXPECT_EQ(Outputs(plan), "1:broadcast,gather,1:result");
   EXPECT_EQ(Wrong(sql, plan), "");
+}
+
+TEST_F(Placement, BroadcastKeepsDistinctCountsInExportOrder) {
+  const std::string sql =
+      "SELECT l.bonus, count(*), sum(f.v) FROM fact f JOIN local_only l ON f.d = l.d GROUP BY l.bonus";
+  Sketch("fact", "d");
+  Sketch("local_only", "d");
+  auto plan = Plan(sql, 4, kHashed, kSplit);
+  ASSERT_EQ(Outputs(plan), "1:broadcast,gather,1:result");
+  const auto& stage = plan.stages.front();
+  ASSERT_EQ(stage.distinct.size(), 2u) << stage.task_sql.front();
+  EXPECT_EQ(stage.distinct[0], 25) << stage.task_sql.front();
+  EXPECT_EQ(stage.distinct[1], 0) << stage.task_sql.front();
+  EXPECT_EQ(Wrong(sql, plan), "");
+  auto off = kSplit;
+  off.insert("ndv");
+  auto without = Plan(sql, 4, kHashed, off);
+  ASSERT_EQ(Outputs(without), "1:broadcast,gather,1:result");
+  EXPECT_TRUE(without.stages.front().distinct.empty());
 }
 
 TEST_F(Placement, SidesCutByTheSameRangesOfTheJoinKeyJoinWhereTheyAre) {
@@ -1011,6 +1093,100 @@ TEST_F(Placement, DistinctCountsDecideAPartialAggregate) {
   sketches_.clear();
 }
 
+const std::string kGroupedSemiJoin =
+    "SELECT f.k, sum(f.vv) FROM (SELECT k,c,v*v AS vv FROM fact WHERE g=1) f "
+    "SEMI JOIN (SELECT c FROM customer WHERE segment=1) d ON f.c=d.c GROUP BY f.k";
+
+StagePlan Placement::RepriceSemiJoin(PlacementOptions options) {
+  // Keep the projection above the measured fact scan and below the semi join.
+  Must(connection_, "SET disabled_optimizers='projection_placement,compressed_materialization'");
+  Sketch("fact", "k");
+  Sketch("fact", "c");
+  Sketch("customer", "c");
+  ReadFiltered(kGroupedSemiJoin);
+  const auto& measured = filtered_.at("fact.c");
+  StagePlan plan;
+  InTransaction(*connection_.context, [&] {
+    auto optimized = Optimize(*connection_.context, kGroupedSemiJoin);
+    // Make the optimizer predict very few groups, including through the result projections.
+    auto* group = optimized.root.get();
+    while (group->type == dd::LogicalOperatorType::LOGICAL_PROJECTION) {
+      group->estimated_cardinality = 1;
+      group = group->children[0].get();
+    }
+    ASSERT_EQ(group->type, dd::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+    group->estimated_cardinality = 1;
+
+    options.tasks = 3;
+    options.cost.threads = 1;
+    options.cost.scan_row = 0.00002;
+    options.off.insert({"replicated", "partial"});
+    options.ndv = TestNdv();
+    for (const auto& side : FilteredSides(*optimized.root)) {
+      if (side.get->GetTable()->name.GetIdentifierName() == "customer") {
+        options.unmeasured_filters.insert(side.get);
+      } else {
+        options.ndv->filtered = [scan = side.scan, &measured](const dd::LogicalOperator& op,
+                                                              const ColumnOrigin*) -> std::optional<FilteredStats> {
+          if (&op != scan) return std::nullopt;
+          return FilteredStats{measured.second, measured.first.Distinct().estimate, "measured"};
+        };
+      }
+    }
+    options.scan = [](dd::LogicalGet& get, int tasks) {
+      auto info = TestScan({{"fact", {true, "k"}}, {"customer", {true, "c"}}}, get, tasks);
+      if (info.split) info.split->share.counts.assign(tasks, 1);
+      return info;
+    };
+    options.input_sql = [&](const InputRef& input, const std::vector<Stage>&) { return TestInputSql(prefix_, input); };
+    plan = Place(*connection_.context, optimized, options);
+  });
+  return plan;
+}
+
+TEST_F(Placement, RepricingASemiJoinKeepsProjectedFilterCounts) {
+  PlacementOptions options;
+  options.cost.gather_bytes_per_s = 1000;  // Only a small result is worth gathering.
+  options.off.insert("broadcast");
+  const auto plan = RepriceSemiJoin(options);
+  const auto& measured = filtered_.at("fact.c");
+  ASSERT_NE(plan.Explain().find("semi join with unmeasured filters"), std::string::npos) << plan.Explain();
+  EXPECT_TRUE(std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
+    return stage.output == Output::kHash && stage.what == "PROJECTION" && stage.rows == measured.second;
+  })) << plan.Explain();
+  EXPECT_EQ(Wrong(kGroupedSemiJoin, plan), "");
+}
+
+TEST_F(Placement, RepricingASemiJoinAvoidsTheStageThatCouldNotBeWritten) {
+  // Broadcasting the customers initially beats a local plan that computes a common subquery once.
+  PlacementOptions options;
+  options.cost.gather_bytes_per_s = 6400;
+  options.cost.exchange_bytes_per_s = 55000;
+  options.cost_to_beat = 3.2;
+  const auto first = RepriceSemiJoin(options);
+  ASSERT_FALSE(first.stages.empty());
+  ASSERT_EQ(first.stages.front().output, Output::kBroadcast) << first.Explain();
+  ASSERT_EQ(first.stages.front().rows, 500);
+
+  // Refuse the broadcast just once. A recheck that forgets the exclusion can pick it again.
+  bool refused = false;
+  options.at_version = [&](dd::LogicalGet& get) -> std::string {
+    if (!refused && get.GetTable()->name.GetIdentifierName() == "customer") {
+      refused = true;
+      throw NotPlaced("cannot write the customer scan");
+    }
+    return "";
+  };
+  const auto plan = RepriceSemiJoin(options);
+  ASSERT_TRUE(refused);
+  ASSERT_NE(plan.Explain().find("semi join with unmeasured filters"), std::string::npos) << plan.Explain();
+  EXPECT_LT(plan.cost, options.cost_to_beat / 1.5);
+  EXPECT_TRUE(std::none_of(plan.stages.begin(), plan.stages.end(), [](const Stage& stage) {
+    return stage.output == Output::kBroadcast;
+  })) << plan.Explain();
+  EXPECT_EQ(Wrong(kGroupedSemiJoin, plan), "");
+}
+
 // A filtered dimension read at plan time (FilteredSides, FilteredKeySql). DuckDB takes a filter
 // it cannot judge to keep a fifth of the rows; with the whole tables' sketches (every key shared)
 // the join then keeps a fifth of fact's rows and a runtime filter pays. Read, `a + b < 2` keeps
@@ -1241,6 +1417,46 @@ TEST_F(Placement, UncountedGroupsOfALargeInputAreAggregatedWhereTheRowsAre) {
   auto plan = Plan(sql, 3, tables);
   EXPECT_EQ(What(plan).rfind("partial AGGREGATE -> gather", 0), 0u) << plan.Explain();
   EXPECT_EQ(Wrong(sql, plan), "");
+}
+
+// A sketch for the first key can be the same for a six-group result and
+// a group per row. Check both before changing how partial statistics are costed.
+TEST_F(Placement, SmallGroupKeyDoesNotBoundAnUncountedSecondKey) {
+  cost_ = Scaled(1);  // real rows, including the fallback number of groups
+  Must(connection_,
+       "CREATE TABLE flags AS SELECT i AS k, 'f' || (i % 3) AS f, 's' || (i % 2) AS s, "
+       "i % 25000 AS c, (i % 101)::DECIMAL(12, 2) AS v FROM range(400000) r(i)");
+  const std::map<std::string, TestTable> tables = {{"flags", {true, "k"}}};
+  // Expressions hide the table's built-in distinct counts, as for a file scan.
+  const std::string sql = "SELECT upper(f), upper(s), count(*), sum(v), avg(v) FROM flags GROUP BY 1, 2 ORDER BY 1, 2";
+  for (const std::string column : {"f", "s"}) {
+    sketches_.clear();
+    Sketch("flags", column, false);
+    const auto plan = Plan(sql, 3, tables);
+    EXPECT_NE(plan.Explain().find("columns with no distinct count"), std::string::npos) << plan.Explain();
+    EXPECT_EQ(Wrong(sql, plan, true), "");
+  }
+  Sketch("flags", "f", false);
+  const auto both = Plan(sql, 3, tables);
+  EXPECT_EQ(What(both).rfind("partial AGGREGATE -> gather", 0), 0u) << both.Explain();
+  EXPECT_EQ(Wrong(sql, both, true), "");
+  // A large known lower bound still rules out gathering every state.
+  const std::string many = "SELECT c, upper(s), count(*), sum(v) FROM flags GROUP BY c, upper(s)";
+  sketches_.clear();
+  Sketch("flags", "c");
+  const auto plan = Plan(many, 3, tables, kSplit);
+  EXPECT_NE(plan.Explain().find("columns with no distinct count"), std::string::npos) << plan.Explain();
+  EXPECT_NE(What(plan).rfind("partial AGGREGATE -> gather", 0), 0u) << plan.Explain();
+
+  // With a downstream top-N, each worker can discard most of the groups.
+  // Knowing only the small column must not introduce a second aggregation.
+  sketches_.clear();
+  Sketch("flags", "f", false);
+  const std::string top = "SELECT upper(f), k, sum(v) AS t FROM flags GROUP BY 1, 2 ORDER BY t DESC, k LIMIT 10";
+  const auto limited = Plan(top, 3, tables, kSplit);
+  EXPECT_NE(limited.Explain().find("columns with no distinct count"), std::string::npos) << limited.Explain();
+  EXPECT_EQ(limited.Explain().find("partial AGGREGATE"), std::string::npos) << limited.Explain();
+  EXPECT_EQ(Wrong(top, limited, true), "");
 }
 
 // The same groups when a side read at plan time makes the join's input larger than DuckDB said

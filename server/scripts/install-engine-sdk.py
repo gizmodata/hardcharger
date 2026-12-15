@@ -69,6 +69,17 @@ def install(archive, checksums, commit, platform, destination, stage):
         raise
 
 
+def verified_checksums(manifest, pin):
+    expected = re.search(pattern=r"^HARDCHARGER_ENGINE_MANIFEST_SHA256=([a-f0-9]{64})$", string=pin,
+                         flags=re.MULTILINE)
+    data = manifest.read_bytes()
+    digest = hashlib.sha256()
+    digest.update(data)
+    if expected is None or digest.hexdigest() != expected.group(1):
+        raise ValueError("Engine SHA256SUMS differs from the pinned release manifest")
+    return data.decode(encoding="utf-8")
+
+
 def main(platform, deps):
     pin = Path(__file__).with_name("duckdb-source.sh").read_text()
     commit = re.search(r"^DUCKDB_COMMIT=([a-f0-9]{40})$", pin, re.MULTILINE).group(1)
@@ -83,10 +94,12 @@ def main(platform, deps):
         work = Path(temp)
         filename = f"hardcharger-engine-sdk-{platform}.tar.gz"
         base = f"{REPO}/releases/download/{tag}/"
-        download(base + "SHA256SUMS", work / "SHA256SUMS")
-        download(base + filename, work / filename)
-        install(work / filename, (work / "SHA256SUMS").read_text(), commit, platform,
-                deps / "duckdb-install", work / "new")
+        manifest = work / "SHA256SUMS"
+        download(url=base + "SHA256SUMS", dest=manifest)
+        checksums = verified_checksums(manifest=manifest, pin=pin)
+        download(url=base + filename, dest=work / filename)
+        install(archive=work / filename, checksums=checksums, commit=commit, platform=platform,
+                destination=deps / "duckdb-install", stage=work / "new")
     print(f"Installed {platform} engine SDK at {commit}")
 
 

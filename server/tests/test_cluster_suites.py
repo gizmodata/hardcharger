@@ -175,10 +175,10 @@ def test_a_join_on_the_clustered_key_is_read_in_key_ranges(clusters):
                 assert "2 of 2 sources can be read in key ranges cut at " in placement, placement
                 # Both tables in the nodes' statement, each by its range of the key: no file is named.
                 assert "lineitem" in fragment and "orders" in fragment, fragment[:2000]
-                assert "filename IN" not in fragment and " IS NULL))" in fragment, fragment[:2000]
+                assert 'filename COLLATE "binary" IN' not in fragment and " IS NULL))" in fragment, fragment[:2000]
             else:
                 assert "no key ranges, the biggest source's files are not clustered on it" in placement, placement
-                assert "filename IN" in fragment, fragment[:2000]
+                assert 'filename COLLATE "binary" IN' in fragment, fragment[:2000]
             case = h.check_query(session, query)
             assert case["status"] == "pass" and case["mode"] == "force" and case["rows"] == 5, case
         finally:

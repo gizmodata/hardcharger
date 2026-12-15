@@ -130,6 +130,32 @@ impl Zoom {
 pub fn apply<R: Runtime>(window: &WebviewWindow<R>) {
     let level = window.state::<Zoom>().level();
     let _ = window.set_zoom(level);
+    // Handle the shortcut at the webview, before the editor consumes it.
+    // GTK runs on the UI thread, including for windows created from an async command.
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gdk::{keys::constants as keys, ModifierType};
+        use gtk::prelude::WidgetExt;
+        let app = window.app_handle().clone();
+        let _ = window.with_webview(move |view| {
+            view.inner().connect_key_press_event(move |_, event| {
+                let state = event.state();
+                if !state.contains(ModifierType::CONTROL_MASK)
+                    || state.intersects(ModifierType::MOD1_MASK | ModifierType::SUPER_MASK)
+                {
+                    return gtk::glib::Propagation::Proceed;
+                }
+                let action = match event.keyval() {
+                    keys::plus | keys::equal | keys::KP_Add => Step::Bigger,
+                    keys::minus | keys::KP_Subtract => Step::Smaller,
+                    keys::_0 | keys::KP_0 => Step::ActualSize,
+                    _ => return gtk::glib::Propagation::Proceed,
+                };
+                step(&app, action);
+                gtk::glib::Propagation::Stop
+            });
+        });
+    }
 }
 
 /// Sets the app's level, applies it to every open window and tells the dashboard.

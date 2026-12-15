@@ -34,7 +34,7 @@ std::string TrimSlash(std::string url) {
 
 std::unique_ptr<RangerPolicyClient> RangerPolicyClient::Start(ClientOptions options, Listener listener,
                                                               Fetcher fetcher) {
-  if (options.url.empty()) throw std::invalid_argument("the Ranger Admin URL is empty");
+  if (!IsHttpBaseUrl(options.url)) throw std::invalid_argument("invalid Ranger Admin base URL");
   if (options.service_name.empty()) throw std::invalid_argument("the Ranger service name is empty");
   if (!options.validator) throw std::invalid_argument("no policy SQL validator");
   if (options.timeout.count() <= 0) throw std::invalid_argument("the Ranger Admin timeout must be positive");
@@ -120,8 +120,9 @@ std::optional<std::string> RangerPolicyClient::Download(const std::string& path,
   HttpResponse response;
   try {
     response = fetcher_(url, request_options_);
-  } catch (const std::exception& e) {
-    error = e.what();
+  } catch (const std::exception&) {
+    // Transport exceptions can include the full request URL or a redirect target.
+    error = "Ranger Admin request failed. Check the URL, network and TLS settings.";
     return std::nullopt;
   }
   if (response.status == 200) return response.body;  // an empty body: nothing new

@@ -8,6 +8,7 @@
 
 #include <arrow/record_batch.h>
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -19,6 +20,8 @@ namespace hardcharger {
 
 class Session;
 struct Runtime;
+
+inline constexpr int64_t kDefaultRaceMaxRows = 1'000'000'000;
 
 enum class SettingScope { kSession, kGlobal, kSessionOrGlobal, kStartup };
 

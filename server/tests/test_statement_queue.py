@@ -14,9 +14,11 @@ KilledWhileQueuedRecordsCancelled also that the victim fails with session_ended.
 import threading
 import time
 
+import httpx
 import pytest
 
-from conftest import TIMEOUT_SCALE
+from chargewire_client import read_table
+from conftest import TIMEOUT_SCALE, free_port
 
 
 @pytest.fixture(scope="module")
@@ -113,6 +115,64 @@ def test_queue_serializes_concurrent_statements(server):
     holders.release()
     worker.join(timeout=30 * TIMEOUT_SCALE)
     assert outcome == {"value": 1}
+
+
+@pytest.mark.serial
+@pytest.mark.native_speed
+def test_queued_parquet_aggregates_share_a_memory_limit(launcher):
+    """ClickBench Q33 (#74), with a tie breaker so every session has an exact answer."""
+    port = free_port()
+    server = launcher.start(args=["--max-concurrent-statements", "2", "--memory-limit", "256MiB",
+                                  "--enable-metrics", "--metrics-port", str(object=port),
+                                  "--metrics-bind-address", "127.0.0.1"])
+    admin = server.admin()
+    admin.execute(sql="SET threads = 8")
+    # A million groups, each with two rows a million positions apart in different files.
+    for part in range(10):
+        admin.execute(sql=f"""COPY (
+            SELECT i % 1000000 AS WatchID, (i % 20000)::INTEGER - 10000 AS ClientIP,
+                   (i % 5 = 0)::SMALLINT AS IsRefresh, (800 + i % 1200)::SMALLINT AS ResolutionWidth
+            FROM range({part * 200000}, {(part + 1) * 200000}) AS t(i)
+        ) TO 'hits_{part}.parquet' (FORMAT PARQUET)""")
+    sql = """SELECT WatchID, ClientIP, count(*) AS c, sum(IsRefresh) AS refreshes, avg(ResolutionWidth) AS width
+             FROM read_parquet('hits_*.parquet')
+             GROUP BY WatchID, ClientIP ORDER BY c DESC, WatchID LIMIT 10"""
+    sessions = [queued_session(server=server) for _ in range(10)]
+
+    def queue_depth(state: str) -> int:
+        # A new admin session or a SQL probe needs an engine thread. The holders
+        # and admission waiters can occupy every one on a small runner.
+        response = httpx.get(url=f"http://127.0.0.1:{port}/metrics", timeout=10 * TIMEOUT_SCALE)
+        response.raise_for_status()
+        prefix = f'hardcharger_queue_depth{{state="{state}"}} '
+        for line in response.text.splitlines():
+            if line.startswith(prefix):
+                return int(line.removeprefix(prefix))
+        pytest.fail(reason=f"Missing queue depth for {state}")
+
+    def all_waiting() -> bool:
+        # Chargewire marks a statement running when it gets an engine thread,
+        # before it waits for a Hardcharger slot. Count both queues.
+        states = [s.status(statement_id=sid)["state"] for s, sid in zip(sessions, statements, strict=True)]
+        assert set(states) <= {"queued", "running"}, states
+        return states.count("queued") + queue_depth(state="queued") == len(sessions)
+
+    # Occupy both slots until the entire burst is waiting, independent of query speed.
+    holders = Holders(server=server, count=2)
+    try:
+        assert wait_until(predicate=lambda: queue_depth(state="active") == 2)
+        statements = [s.submit(sql=sql, headers={"Prefer": "respond-async"}).json()["statement_id"] for s in sessions]
+        assert wait_until(predicate=all_waiting)
+    finally:
+        holders.release()
+
+    # For the first ten groups the two widths are 800+i and 1200+i (1000000 % 1200 = 400).
+    expected = [{"WatchID": i, "ClientIP": i - 10000, "c": 2, "refreshes": 2 if i % 5 == 0 else 0,
+                 "width": 1000 + i} for i in range(10)]
+    for session, statement in zip(sessions, statements, strict=True):
+        doc = session.wait_done(statement_id=statement)
+        assert doc["state"] == "succeeded", doc
+        assert read_table(content=session.result(statement_id=statement).content).to_pylist() == expected
 
 
 def recorded(server, sql: str, timeout: float = 10):

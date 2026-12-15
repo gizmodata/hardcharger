@@ -64,17 +64,26 @@ worker as a crash would) and **Start worker**, and **Create TPC-H sample** at sc
 - **Internal** and **Monitoring** row badges use producer-supplied query tags,
   matching their visibility toggles; a row can carry both. Each row also shows the
   distributed/local execution indicator, including the node count when distributed.
-- **Queued**: waiting for a concurrency slot. **Executing**: admitted, before its first
-  result batch. **Fetching**: the server has fetched a batch and still holds the result.
+- **Queued** means the statement is waiting for a local concurrency slot or for
+  [worker capacity](distributed.md#waiting-for-workers). A worker wait identifies
+  the blocking node. **Executing** means the statement has started but has yet to
+  produce its first batch. **Fetching** means the server has fetched a batch and still holds the result.
   All three remain visible regardless of the selected time window.
 - **Succeeded**, **Failed**, **Cancelled**, **Execution timed out**, and **Queue timed out**
   describe completed attempts. The time window applies to completion time, so a query
   that started hours ago and just finished still appears in the default ten-minute window.
-- The queue cards show whether queueing is enabled, enforced slots in use and available,
+  **Queue timed out** applies to the local queue. Expiry of
+  `hardcharger.distribution_admission_timeout` appears as **Execution timed out**,
+  with the blocking node in the error.
+- The queue cards show local queueing, enforced slots in use and available,
   queued statements, and capacity. Zero concurrency limit means unlimited concurrency;
   zero queue capacity means an unbounded queue. Administrators may bypass slots; those
   statements are visible but do not consume the enforced slot count. Lowering a live limit
   can leave more slots in use than the new limit until existing work finishes.
+  A statement waiting for workers keeps any local slot it acquired, so the table
+  can show **Queued** even with zero statements in the local queue. When a local
+  query races a distributed attempt, only the waiting attempt reports a worker
+  wait. The user's statement stays **Executing** while the local query runs.
 - Choose 1 minute through 24 hours, filter by status or SQL/user/execution ID/query tags, pause
   automatic refresh, or click SQL for its full redacted text, identifiers, row count,
   timeline, cancellation reason, and error. Time filters always retain active work;
@@ -94,7 +103,7 @@ worker as a crash would) and **Start worker**, and **Create TPC-H sample** at sc
   The editor preserves these session tags; internal UI probes use their own statement tags.
 - Click a report column header to sort; click it again to reverse direction. **Elapsed**
   initially sorts longest first. The default is **Started / Queued**, newest start first,
-  using queue time for statements still waiting. **Reset sorting** restores this default.
+  using enqueue time for statements still in the local queue. **Reset sorting** restores this default.
   Sorting stays selected during refreshes and applies to all loaded, filtered rows;
   missing values appear last. Active statements remain included without being pinned above
   newer statements.
@@ -140,8 +149,10 @@ text, including content outside the visible scroll area.
 The timing table separates queue wait, initial execution until the result cursor is ready,
 fetch setup through the first batch, remaining result fetching, cursor release and total
 elapsed time. Active steps show elapsed time so far
-at the latest refresh; completed steps stay fixed. A statement stopped in the queue
-shows execution as **Not started**. Missing timestamps stay unknown rather than becoming
+at the latest refresh. Completed steps stay fixed. A statement stopped in the local
+queue shows execution as **Not started**. A worker wait occurs during execution,
+so **Queue wait** stays fixed and **Execution / result cursor** keeps counting
+while the status reads **Queued**. Missing timestamps stay unknown rather than becoming
 zero durations. Timestamps use your local time; an end date is repeated only when it
 differs from the start's calendar date. Hover the end time to see its full date.
 
@@ -202,6 +213,11 @@ heartbeat, on a cleanup sweep every 30 heartbeats. Restarted processes have new 
 IDs; older instances disappear after this grace period. Returning nodes register again.
 Explicitly configured peer addresses remain configured even while unreachable.
 SQL Monitor does not repeat or poll this membership table.
+
+The fragment count shows worker sessions holding a slot out of the node's
+[worker capacity](distributed.md#checking-worker-capacity). It can include a
+worker streaming results and excludes unused reservations. The thread count
+is the shared DuckDB pool across sessions.
 
 On a server that is a node of a [cluster](distributed.md), SQL Monitor’s
 statements table gains a **Nodes** column: a statement that ran across the cluster says on how

@@ -275,7 +275,12 @@ fn install_ca(certificate: &Path, _server_name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn install_ca(_certificate: &Path, _server_name: &str) -> Result<(), String> {
+    Err("Ask your administrator to verify and install the public CA certificate, then retry opening the workspace.".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn install_ca(_certificate: &Path, _server_name: &str) -> Result<(), String> {
     Err("Use your Linux certificate manager to trust Hardcharger-local-CA.crt, then try opening the workspace again.".into())
 }

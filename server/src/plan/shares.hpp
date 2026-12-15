@@ -29,9 +29,9 @@ struct ScanFile {
 // with a `filename` column.
 std::optional<std::vector<ScanFile>> BoundFiles(duckdb::LogicalGet& get);
 
-// Whole files over `tasks`: the biggest first, each to the task with the least so far (by
-// bytes when sizes are known, else by count). The first task also takes every row of a
-// file that is not listed (a DuckLake's inlined rows have no data file), so no row is lost.
+// Whole files over `tasks`: greedy by bytes (or file count), or for a large list with
+// comparable balance, by binary path ranges. Every possible path belongs to one
+// task, including unlisted paths. The first task also takes rows with NULL filenames.
 // A file listed more than once is one task's, with all its copies. Nothing with fewer than
 // two different files. `balance`: how even the shares are (untouched when there are none).
 struct FileBalance {
@@ -50,7 +50,9 @@ std::optional<ScanSplit> FileShares(const std::vector<ScanFile>& files, int task
 // rows, and no task much more than its share (twice; one and a half with two tasks).
 // Nothing when it fails (a file of one big row group), or when there are fewer rows than tasks.
 // `heaviest`: the part of all the rows the task that reads most reads (as FileBalance's).
-std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks, double* heaviest = nullptr);
+// `touched`: how many row groups each task's range intersects, when cuts are returned.
+std::optional<std::vector<int64_t>> RowCuts(const std::vector<std::vector<int64_t>>& files, int tasks,
+                                            double* heaviest = nullptr, std::vector<size_t>* touched = nullptr);
 
 // Files' row groups' row counts as their footers gave them, kept by each file's identity (the
 // caller's text for it: the path with what tells a rewritten file from the one read), so that

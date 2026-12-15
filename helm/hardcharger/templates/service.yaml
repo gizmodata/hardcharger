@@ -11,10 +11,15 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.service.type }}
-  # A Chargewire session lives on one node: keep a client on the node it started with.
+  {{- if eq (int .Values.cluster.nodes) 1 }}
   sessionAffinity: ClientIP
+  {{- end }}
   selector:
     {{- include "hardcharger.selectorLabels" . | nindent 4 }}
+    {{- if gt (int .Values.cluster.nodes) 1 }}
+    # Sessions live on one server. A proxy can change the client's source IP.
+    statefulset.kubernetes.io/pod-name: {{ printf "%s-0" (include "hardcharger.fullname" .) | quote }}
+    {{- end }}
   ports:
     - name: chargewire
       port: {{ .Values.server.port }}

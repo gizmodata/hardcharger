@@ -745,6 +745,26 @@ TEST(ClusterStages, SpillDirectorySwitchPreservesRowsAndCleansOnlyOwnedChildren)
   std::filesystem::remove_all(parent);
 }
 
+TEST(ClusterPartBudget, MembershipCountsWorkerPinsThroughReleaseAndExpiry) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(8);
+  const Budget::Key key{"a", "plan"};
+  const auto now = Budget::Clock::now();
+  EXPECT_EQ(budget.capacity(), 8);
+  ASSERT_EQ(budget.Update(key, "acquire", 4, now, 7, true), 200);
+  auto reducer = budget.Pin(key, now, true);
+  EXPECT_EQ(budget.active(), 0);
+  auto worker = budget.Pin(key, now);
+  auto result = budget.Pin(key, now);
+  ASSERT_EQ(budget.active(), 2);
+  worker.reset();
+  EXPECT_EQ(budget.active(), 1);
+  EXPECT_FALSE(budget.Pin(key, now + Budget::lease));
+  EXPECT_EQ(budget.active(), 1);
+  result.reset();
+  EXPECT_EQ(budget.active(), 0);
+}
+
 TEST(ClusterPartBudget, GrantsWholeRequestsInArrivalOrderAndPinsRetiringWorkers) {
   using Budget = hardcharger::ClusterPartBudget;
   Budget budget(4);
@@ -764,6 +784,40 @@ TEST(ClusterPartBudget, GrantsWholeRequestsInArrivalOrderAndPinsRetiringWorkers)
   EXPECT_EQ(budget.Update(second, "acquire", 1), 202);
   EXPECT_EQ(budget.Update(first, "release", 0), 200);
   EXPECT_EQ(budget.Update(second, "acquire", 1), 200);
+}
+
+TEST(ClusterPartBudget, CancellationFencesOneAttemptAndInterruptsItsWorkersOutsideTheBudgetLock) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(3);
+  const Budget::Key owner{"coordinator-a", "attempt"}, unrelated{"coordinator-b", "attempt"};
+  const Budget::Key next{"coordinator-a", "retry"};
+  const auto now = Budget::Clock::now();
+  ASSERT_EQ(budget.Update(owner, "acquire", 2, now), 200);
+  ASSERT_EQ(budget.Update(unrelated, "acquire", 1, now), 200);
+  std::stop_token first, second, other;
+  auto one = budget.Pin(owner, now, false, &first);
+  auto two = budget.Pin(owner, now, false, &second);
+  auto three = budget.Pin(unrelated, now, false, &other);
+  ASSERT_TRUE(one && two && three);
+  int signals = 0;
+  std::stop_callback interrupt(first, [&] {
+    ++signals;
+    EXPECT_FALSE(budget.Pin(owner, now));
+    one.reset();
+  });
+  ASSERT_EQ(budget.Update(next, "acquire", 2, now), 202);
+  EXPECT_EQ(budget.Update(owner, "cancel", 0, now), 200);
+  EXPECT_EQ(budget.Update(owner, "cancel", 0, now), 200);
+  EXPECT_EQ(signals, 1);
+  EXPECT_TRUE(second.stop_requested());
+  EXPECT_FALSE(other.stop_requested());
+  EXPECT_EQ(budget.active(), 2);
+  EXPECT_EQ(budget.Update(owner, "renew", 0, now), 409);
+  EXPECT_EQ(budget.Update(next, "acquire", 2, now), 202);
+  two.reset();
+  EXPECT_EQ(budget.Update(next, "acquire", 2, now), 200);
+  EXPECT_EQ(budget.Update(unrelated, "release", 0, now), 200);
+  EXPECT_FALSE(other.stop_requested());
 }
 
 TEST(ClusterPartBudget, ExpiredAndAbandonedGrantsFenceNewWorkAndReclaimOnlyIdleSlots) {
@@ -830,6 +884,103 @@ TEST(ClusterPartBudget, MemoryAdmissionQueuesWithSpareThreadsAndPreservesRunning
 }
 
 // ---- Stage parts a plan holds at once on a node (the planner's cap, kMaxStagePartsPerNode) ----
+
+TEST(ClusterPartBudget, OnlyTheHeadMayGiveUpOptionalRecoverySlots) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(64);
+  const Budget::Key first{"a", "one"}, next{"a", "two"}, follower{"b", "three"};
+  const auto now = Budget::Clock::now();
+  hardcharger::GatherRecovery recovery;
+  recovery.required_slots = 1;
+  ASSERT_EQ(budget.Update(first, "acquire", 3, now, 7, true, &recovery), 200);
+  ASSERT_TRUE(recovery.reserved);
+  // Four units remain in use. A full request needs four, a reduced one two.
+  EXPECT_EQ(budget.Update(next, "acquire", 3, now, 5, true, &recovery), 202);
+  EXPECT_EQ(budget.Update(follower, "acquire", 1, now, 7), 202);
+  EXPECT_FALSE(budget.Pin(next, now));
+  ASSERT_EQ(budget.Update(next, "acquire", 3, now, 7, true, &recovery), 200);
+  EXPECT_FALSE(recovery.reserved);
+  EXPECT_EQ(budget.Update(next, "acquire", 3, now, 7, true, &recovery), 200);
+  EXPECT_FALSE(recovery.reserved);
+  auto worker = budget.Pin(next, now);
+  auto reducer = budget.Pin(next, now, true);
+  ASSERT_TRUE(worker && reducer);
+  EXPECT_FALSE(budget.Pin(next, now));
+  EXPECT_EQ(budget.Update(follower, "acquire", 1, now, 7), 200);
+  EXPECT_EQ(budget.Update(next, "release", 0, now), 200);
+  const Budget::Key last{"b", "last"};
+  EXPECT_EQ(budget.Update(last, "acquire", 2, now, 7), 202);
+  worker.reset();
+  EXPECT_EQ(budget.Update(last, "acquire", 2, now, 7), 202);
+  reducer.reset();
+  EXPECT_EQ(budget.Update(last, "acquire", 2, now, 7), 200);
+}
+
+TEST(ClusterPartBudget, ConcurrentWideGathersKeepOneSpareEachWithoutDiscountingRequiredWork) {
+  using Budget = hardcharger::ClusterPartBudget;
+  const auto now = Budget::Clock::now();
+  const auto memory = Budget::MemoryCapacity(int64_t{76} << 30, 16);
+  ASSERT_EQ(memory, 19);
+  Budget budget(64);
+  // One local scan plus 31 possible lost shares. A streaming gather must
+  // keep a real slot for its first replacement, in addition to the reducer.
+  hardcharger::GatherRecovery a, b;
+  a.required_slots = b.required_slots = 2;
+  a.spare_if_reduced = b.spare_if_reduced = true;
+  const Budget::Key first{"a", "first"}, second{"a", "second"}, join{"a", "join"}, follow{"a", "follow"};
+  for (auto* request : {&a, &b}) {
+    const auto& id = request == &a ? first : second;
+    ASSERT_EQ(budget.Update(id, "acquire", 32, now, memory, true, request), 200);
+    ASSERT_FALSE(request->reserved);
+    auto scan = budget.Pin(id, now);
+    auto spare = budget.Pin(id, now);
+    EXPECT_TRUE(scan && spare);
+    EXPECT_FALSE(budget.Pin(id, now));
+  }
+  // The coordinator may already hold the smaller grant when later peers
+  // stop responding to admission requests. Only the first loss is covered.
+  EXPECT_TRUE(a.CanReplacePeer());
+  a.unavailable.push_back("lost");
+  EXPECT_FALSE(a.CanReplacePeer());
+  // Six units are committed. An actual 14-part join must still wait and
+  // nothing behind it may take a shortcut through a reduced grant.
+  hardcharger::AdmissionBlock blocked;
+  EXPECT_EQ(budget.Update(join, "acquire", 14, now, memory, false, nullptr, &blocked), 202);
+  EXPECT_EQ(blocked.resource, "memory");
+  EXPECT_EQ(budget.Update(follow, "acquire", 32, now, memory, true, &b, &blocked), 202);
+  EXPECT_EQ(blocked.resource, "fifo");
+  auto active = budget.Pin(first, now);
+  ASSERT_TRUE(active);
+  EXPECT_EQ(budget.Update(first, "cancel", 0, now), 200);
+  EXPECT_FALSE(budget.Pin(first, now));
+  EXPECT_EQ(budget.Update(join, "acquire", 14, now, memory), 202);
+  active.reset();
+  EXPECT_EQ(budget.Update(join, "acquire", 14, now, memory), 200);
+  EXPECT_EQ(budget.Update(follow, "acquire", 32, now, memory, true, &b), 202);
+  EXPECT_EQ(budget.Update(join, "release", 0, now), 200);
+  EXPECT_EQ(budget.Update(follow, "acquire", 32, now, memory, true, &b), 200);
+}
+
+TEST(ClusterPartBudget, KeepsRequiredRecoveryAndBoundsOversizedRequests) {
+  using Budget = hardcharger::ClusterPartBudget;
+  Budget budget(64);
+  const Budget::Key first{"a", "one"}, next{"a", "two"};
+  const auto now = Budget::Clock::now();
+  hardcharger::GatherRecovery recovery;
+  recovery.required_slots = 1;
+  ASSERT_EQ(budget.Update(first, "acquire", 32, now, 8, true, &recovery), 200);
+  EXPECT_FALSE(recovery.reserved);
+  EXPECT_FALSE(recovery.CanReplacePeer());
+  hardcharger::GatherRecovery required;
+  EXPECT_EQ(budget.Update(next, "acquire", 32, now, 8, true, &required), 202);
+  required.required_slots = 1;
+  required.unavailable.push_back("c");
+  EXPECT_EQ(budget.Update(next, "acquire", 32, now, 8, true, &required), 202);
+  EXPECT_TRUE(required.reserved);
+  EXPECT_EQ(budget.Update(first, "release", 0, now), 200);
+  EXPECT_EQ(budget.Update(next, "acquire", 32, now, 8, true, &required), 200);
+  EXPECT_TRUE(required.reserved);
+}
 
 TEST(StageParts, CountsFeedsGathersAndTheAskingNodesStagePerNode) {
   hardcharger::DistributedPlan plan;
