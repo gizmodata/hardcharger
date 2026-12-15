@@ -5,6 +5,7 @@
 // computes, not the transport.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <duckdb.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <map>
@@ -1088,6 +1089,62 @@ TEST_F(Placement, DistinctCountsDecideAPartialAggregate) {
   EXPECT_NE(three.Explain().find("group by fact3.k3 (3, exact): about 3 groups"), std::string::npos) << three.Explain();
   EXPECT_EQ(Wrong(sql, three), "");
   sketches_.clear();
+}
+
+TEST_F(Placement, RepricingASemiJoinKeepsProjectedFilterCounts) {
+  // Keep the projection above the measured fact scan and below the semi join.
+  Must(connection_, "SET disabled_optimizers='projection_placement,compressed_materialization'");
+  const std::string sql =
+      "SELECT f.k, sum(f.vv) FROM (SELECT k,c,v*v AS vv FROM fact WHERE g=1) f "
+      "SEMI JOIN (SELECT c FROM customer WHERE segment=1) d ON f.c=d.c GROUP BY f.k";
+  Sketch("fact", "k");
+  Sketch("fact", "c");
+  Sketch("customer", "c");
+  ReadFiltered(sql);
+  const auto& measured = filtered_.at("fact.c");
+  StagePlan plan;
+  InTransaction(*connection_.context, [&] {
+    auto optimized = Optimize(*connection_.context, sql);
+    // Make the optimizer predict very few groups, including through the result projections.
+    auto* group = optimized.root.get();
+    while (group->type == dd::LogicalOperatorType::LOGICAL_PROJECTION) {
+      group->estimated_cardinality = 1;
+      group = group->children[0].get();
+    }
+    ASSERT_EQ(group->type, dd::LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+    group->estimated_cardinality = 1;
+
+    PlacementOptions options;
+    options.tasks = 3;
+    options.cost.threads = 1;
+    options.cost.scan_row = 0.00002;
+    options.cost.gather_bytes_per_s = 1000;  // Only a small result is worth gathering.
+    options.off = {"replicated", "broadcast", "partial"};
+    options.ndv = TestNdv();
+    for (const auto& side : FilteredSides(*optimized.root)) {
+      if (side.get->GetTable()->name.GetIdentifierName() == "customer") {
+        options.unmeasured_filters.insert(side.get);
+      } else {
+        options.ndv->filtered = [scan = side.scan, &measured](const dd::LogicalOperator& op,
+                                                              const ColumnOrigin*) -> std::optional<FilteredStats> {
+          if (&op != scan) return std::nullopt;
+          return FilteredStats{measured.second, measured.first.Distinct().estimate, "measured"};
+        };
+      }
+    }
+    options.scan = [](dd::LogicalGet& get, int tasks) {
+      auto info = TestScan({{"fact", {true, "k"}}, {"customer", {true, "c"}}}, get, tasks);
+      if (info.split) info.split->share.counts.assign(tasks, 1);
+      return info;
+    };
+    options.input_sql = [&](const InputRef& input, const std::vector<Stage>&) { return TestInputSql(prefix_, input); };
+    plan = Place(*connection_.context, optimized, options);
+  });
+  ASSERT_NE(plan.Explain().find("semi join with unmeasured filters"), std::string::npos) << plan.Explain();
+  EXPECT_TRUE(std::any_of(plan.stages.begin(), plan.stages.end(), [&](const Stage& stage) {
+    return stage.output == Output::kHash && stage.what == "PROJECTION" && stage.rows == measured.second;
+  })) << plan.Explain();
+  EXPECT_EQ(Wrong(sql, plan), "");
 }
 
 // A filtered dimension read at plan time (FilteredSides, FilteredKeySql). DuckDB takes a filter

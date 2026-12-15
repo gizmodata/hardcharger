@@ -5116,7 +5116,7 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
   std::optional<DistributedModify> modify;
   std::string modify_why;
   RaceSkip skip;
-  bool races = false, across = false;
+  bool races = false, planned_with_margin = false;
   const std::vector<Piece> pieces = SplitStatements(connection(), sql);
   const bool is_modify = !pieces.empty() && !pieces[0].tokens.empty() &&
                          (pieces[0].tokens[0].IsWord("DELETE") || pieces[0].tokens[0].IsWord("UPDATE") ||
@@ -5158,15 +5158,16 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
           context.ndv_background = false;  // as it will run (DistributedRewriteIn)
           plan = PlanByPlacement(context, sql, true);
           RefuseTooManyParts(plan);
+          // Execution keeps this decision even when the planner declines.
+          // Only a planning error falls back to the ordinary auto path.
+          planned_with_margin = true;
         } catch (const Error&) {
           plan = {};
         }
-        for (const std::string& id : plan.declared) runtime_.stages.Remove(id);
-        across = plan.eligible || plan.reason.rfind("one node: estimated at", 0) == 0;  // that plan, either way
       }
-      if (!across) {
+      if (!planned_with_margin) {
         auto context = PlannerContextHere();
-        context.reconsider_local = !races && skip.run_on.empty() && DistributionMode() == 1 &&
+        context.reconsider_local = !races && skip.run_on != "one node" && DistributionMode() == 1 &&
                                    !settings().ndv_estimates && retry_without_.empty();
         plan = PlanByPlacement(context, sql, DistributionMode() == 2);
         RefuseTooManyParts(plan);
@@ -5184,7 +5185,7 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
   row("placement", plan.placement);
   row("mode", DistributionMode() == 0 ? "off" : DistributionMode() == 2 ? "force" : DistributionMode() == 3 ? "cluster" : "auto");
   row("live_nodes", std::to_string(size));
-  const bool worth = DistributionMode() == 2 || across || (!plan.NothingToShareOut() && plan.not_worth.empty());
+  const bool worth = DistributionMode() == 2 || planned_with_margin || (!plan.NothingToShareOut() && plan.not_worth.empty());
   // A statement the race rule keeps on one node without a race (too few rows for the nodes
   // to win) is not distributed, whatever plan there is for it.
   row("would_distribute", plan.eligible && DistributionMode() != 0 && (size >= 2 || DistributionMode() == 2) && worth &&
@@ -5241,8 +5242,9 @@ chargewire::StatementOutcome Session::ExplainDistributed(const std::string& sql)
     row("race", races ? "one node first; the cluster joins after " + std::to_string(race) + " ms"
                 : skip.run_on.empty() ? std::string("no")
                                       : "no: " + skip.why + "; runs " +
-                                            (skip.run_on == "cluster" ? "across the cluster, unless one node is estimated at under half its cost"
-                                                                      : "on one node"));
+                                            (planned_with_margin ? "across the cluster, unless one node is estimated at under half its cost"
+                                             : skip.run_on == "cluster" ? "in auto mode after a cluster planning error"
+                                                                        : "on one node"));
   }
   row("estimated_split_source_bytes", plan.source_bytes > 0 ? std::to_string(plan.source_bytes) : "");
   row("aggregates", plan.eligible ? std::to_string(plan.aggregates) : "");

@@ -2483,8 +2483,8 @@ const dd::LogicalOperator* Placer::UncertainSemiGroups() const {
 void Placer::Recheck(const dd::LogicalOperator& op) {
   rechecked_.insert(&op);
   auto before = estimates_.optimizer_rows.find(&op);
-  if (before != estimates_.optimizer_rows.end() && !estimates_.counted_rows.count(&op) &&
-      op.type != dd::LogicalOperatorType::LOGICAL_DISTINCT) {
+  // A projection over a measured filter still has exactly the measured row count.
+  if (before != estimates_.optimizer_rows.end() && !Counted(op) && op.type != dd::LogicalOperatorType::LOGICAL_DISTINCT) {
     rows_[&op] = before->second;
     estimates_.counted_groups.erase(&op);
   }
