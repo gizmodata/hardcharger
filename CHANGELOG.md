@@ -113,9 +113,12 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
-- Hardcharger Engine v2.0.5 keeps the DuckDB v2.0.1 extension ABI. When combining
-  exported aggregate states, use the same function name and input types on
-  both sides, including aliases such as `arg_max` and `max_by`. For indexed
+- Hardcharger Engine v2.0.6 keeps the DuckDB v2.0.1 extension ABI. It includes
+  [Lorenzo Mangani’s fix for remote appends](https://github.com/gizmodata/hardcharger-engine/pull/24).
+  An appender now passes in-memory rows to the remote catalog’s insert path
+  without converting those rows to SQL.
+- When combining exported aggregate states, use the same function name and
+  input types on both sides, including aliases such as `arg_max` and `max_by`. For indexed
   and nested columns, `UPDATE ... FROM` checks `NOT NULL` and `CHECK` on every
   source match. The optimizer preserves the placement of expressions wrapped
   by compressed materialization.

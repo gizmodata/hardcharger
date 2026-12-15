@@ -75,7 +75,7 @@ Enterprise in GizmoSQL is in every Hardcharger build.
   performance changes from GizmoData on top: join planning for OR conditions under `DISTINCT`
   and for timestamp-to-date keys, integer range filters, filtered scans, read-ahead, substring
   search and regex extraction
-  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.5/docs/optimizations.md)).
+  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.6/docs/optimizations.md)).
   DuckDB's SQL syntax, extensions and file format are unchanged.
 - ⚡ **Chargewire on the wire.** A query and its first rows come back in one HTTP round trip.
   Large results stream as Arrow IPC, compressed with LZ4 or zstd when asked, and can be resumed. Bulk ingest
