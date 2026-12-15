@@ -7,37 +7,39 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2.15.1] - 2026-12-15
+
 ### Added
 
 - **Hardcharger Desktop for Linux (Preview)** includes DEB and AppImage downloads
   for x86-64-v3 and Arm64, signed in-app updates, a dashboard that stays accessible
   without a system tray, and administrator-managed certificate trust for local TLS.
   Packaging tests open the SQL workspace and check zoom shortcuts in both windows.
-  See the [Linux installation guide](docs/desktop-app.md#install-on-linux).
+  See the [Linux installation guide](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/desktop-app.md#install-on-linux).
   [#82](https://github.com/gizmodata/hardcharger/issues/82)
-- The [`duckdb` configuration section](README.md#duckdb-startup-settings) applies
+- The [`duckdb` configuration section](https://github.com/gizmodata/hardcharger/blob/v2.15.1/README.md#duckdb-startup-settings) applies
   built-in DuckDB settings such as `threads` at startup. It also accepts
   `HARDCHARGER_DUCKDB_<SETTING>` and repeated `--duckdb setting=value` flags.
   Desktop and Helm expose the same settings. A local cluster divides the thread
   and memory budgets among its nodes. Startup settings exclude HTTP proxy URLs
   and credentials to keep them out of public configuration and logs.
   [#113](https://github.com/gizmodata/hardcharger/issues/113)
-- The [Kubernetes quickstart](docs/kubernetes-in-five-minutes.md) installs
+- The [Kubernetes quickstart](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/kubernetes-in-five-minutes.md) installs
   PostgreSQL and MinIO with the Helm chart and opens a shared DuckLake on
   every node. Enable it with `quickstart.enabled=true` for a disposable demo.
   [#117](https://github.com/gizmodata/hardcharger/issues/117)
-- [`EXPLAIN DISTRIBUTED`](docs/distributed.md#reading-explain-distributed)
+- [`EXPLAIN DISTRIBUTED`](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/distributed.md#reading-explain-distributed)
   shows files or row groups per node for each split scan and reports worker
   statement slots separately from recovery slots. Unrestricted administrators
   also see each node's shared DuckDB thread count.
   [#137](https://github.com/gizmodata/hardcharger/issues/137)
-- The [local cluster diagnostic](bench/cluster-progress.md) records worker CPU,
+- The [local cluster diagnostic](https://github.com/gizmodata/hardcharger/blob/v2.15.1/bench/cluster-progress.md) records worker CPU,
   memory, fragment progress and admission waits during paired queries.
 - A three-node regression checks that cancelling a blocked result stream
   releases worker slots and lets a queued query on another coordinator
   finish while the first client still holds its response open.
   [#134](https://github.com/gizmodata/hardcharger/issues/134)
-- An opt-in [scan memory profile](bench/cluster-progress.md#profiling-repeated-scans)
+- An opt-in [scan memory profile](https://github.com/gizmodata/hardcharger/blob/v2.15.1/bench/cluster-progress.md#profiling-repeated-scans)
   compares worker RSS with DuckDB memory and external file cache usage during
   repeated scans and after cache eviction.
   [#123](https://github.com/gizmodata/hardcharger/issues/123)
@@ -53,7 +55,7 @@ own changelog in `python/CHANGELOG.md`.
   the local query makes progress. A regression test checks that a local win
   releases reservations and clears the worker queue before the client fetches
   its result. [#135](https://github.com/gizmodata/hardcharger/issues/135)
-- A [fragment progress benchmark](server/tests/bench_fragment_progress.py)
+- A [fragment progress benchmark](https://github.com/gizmodata/hardcharger/blob/v2.15.1/server/tests/bench_fragment_progress.py)
   measures coordinator CPU while workers report unchanged progress and
   verifies the next worker completion and cancellation. [#134](https://github.com/gizmodata/hardcharger/issues/134)
 - A regression test checks that ten concurrent ClickBench-style Parquet
@@ -130,7 +132,7 @@ own changelog in `python/CHANGELOG.md`.
 - For correlated aggregates over Parquet such as TPC-H Q17, the distributed
   planner can skip a redundant scan when both sides read the same unfiltered
   integer column. Workers filter the facts before exchanging rows.
-- The [distributed query guide](docs/distributed.md#checking-worker-capacity)
+- The [distributed query guide](https://github.com/gizmodata/hardcharger/blob/v2.15.1/docs/distributed.md#checking-worker-capacity)
   explains how to check live thread and memory budgets, interpret worker
   slots and distinguish worker waits from the local statement queue.
 - PostgreSQL 17 Alpine and 18 integration test containers use pinned
@@ -166,7 +168,7 @@ own changelog in `python/CHANGELOG.md`.
   columns in one scan of the same Parquet files. Each column keeps its own
   cached estimate and excludes its own NULLs.
 - Startup checks ownership and name holders through PostgreSQL's object
-  indexes while registering large catalogs. The [first-start benchmark](server/tests/bench_rbac_startup.py)
+  indexes while registering large catalogs. The [first-start benchmark](https://github.com/gizmodata/hardcharger/blob/v2.15.1/server/tests/bench_rbac_startup.py)
   measures startup and scan counts at 30,000 and one million names.
   [#124](https://github.com/gizmodata/hardcharger/issues/124)
 - Access-control updates take the shared version row only after writing the

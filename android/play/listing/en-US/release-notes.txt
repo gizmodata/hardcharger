@@ -1,1 +1,1 @@
-Hardcharger 2.15.0: several servers can now run a query together as one cluster (distributed query). The app includes the updated Hardcharger server; on a phone it runs as a single server, as before.
+Hardcharger 2.15.1 includes Hardcharger Engine 2.0.5 and fixes for query processing and access control. The Android app continues to run the server locally on your device.

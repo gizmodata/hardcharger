@@ -8,7 +8,7 @@ Each Hardcharger release publishes the chart under the server's version (its def
 that release's):
 
 ```bash
-helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.0 --set cluster.nodes=3
+helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.1 --set cluster.nodes=3
 kubectl port-forward svc/lake-hardcharger 31337
 hardcharger --no-tls --port 31337 --username hardcharger   # the password: see NOTES
 ```

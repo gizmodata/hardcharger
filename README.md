@@ -75,7 +75,7 @@ Enterprise in GizmoSQL is in every Hardcharger build.
   performance changes from GizmoData on top: join planning for OR conditions under `DISTINCT`
   and for timestamp-to-date keys, integer range filters, filtered scans, read-ahead, substring
   search and regex extraction
-  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.4/docs/optimizations.md)).
+  ([the changes and what we measured](https://github.com/gizmodata/hardcharger-engine/blob/v2.0.5/docs/optimizations.md)).
   DuckDB's SQL syntax, extensions and file format are unchanged.
 - ⚡ **Chargewire on the wire.** A query and its first rows come back in one HTTP round trip.
   Large results stream as Arrow IPC, compressed with LZ4 or zstd when asked, and can be resumed. Bulk ingest
@@ -130,7 +130,7 @@ FROM tpch_sf0_01.lineitem GROUP BY l_returnflag ORDER BY l_returnflag;
 Open the web UI at `http://127.0.0.1:31337/ui/` and select **Cluster** to see the nodes.
 For separate machines, the [distributed query guide](https://docs.hardcharger.gizmodata.com/guides/distributed/)
 covers shared storage, mutual TLS, direct and object-storage exchanges, and reading a distributed plan.
-The [Helm chart](https://github.com/gizmodata/hardcharger/blob/v2.15.0/helm/hardcharger/README.md)
+The [Helm chart](https://github.com/gizmodata/hardcharger/blob/v2.15.1/helm/hardcharger/README.md)
 deploys the cluster on Kubernetes.
 
 ## 🖥️ Desktop app (v2.1.0+)
@@ -3350,7 +3350,7 @@ it keeps a node in the cluster while running its client queries locally by defau
   The lab's node certificates last 825 days: `hardcharger cluster init --overwrite` writes a
   new set (and a new password and secret key) when they run out.
 - **A cluster on Kubernetes, in one command.** The Helm chart in `helm/hardcharger` runs a
-  cluster as a StatefulSet: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.0 --set cluster.nodes=3` gives
+  cluster as a StatefulSet: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.1 --set cluster.nodes=3` gives
   three nodes named after their pods, a cluster CA and a certificate per node minted by the
   chart (kept across upgrades; the CA's key in a Secret no pod mounts), the peer list from the
   pods' stable names, a generated administrator password and secret key, and a Service for
