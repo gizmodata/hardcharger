@@ -317,8 +317,8 @@ For example, a three-node aggregate over one file might show
 The coordinator's entry in the `worker_capacity` JSON might be
 `"n0":{"base_slots":1,"replacement_slots":2,"engine_threads":8}`.
 One worker statement can use the node's shared pool of eight DuckDB threads.
-The two additional slots allow local recovery if peers fail. A retryable aggregate
-may give them up at admission. The plan predicts slot demand before admission.
+The two additional slots allow local recovery if peers fail. A retryable gather
+may give up some or all spare slots at admission. The plan shows the full request.
 It cannot predict CPU utilization or how many threads will be free at execution.
 Peer thread counts come from the latest membership report and may be stale or
 `null`. The entire `worker_capacity` value is `NULL` without an eligible cluster plan.
@@ -493,11 +493,25 @@ A session override takes precedence until
 `RESET hardcharger.distribution_admission_timeout`. Read-only sessions can
 change their own value, though statements in those sessions currently run locally.
 
-For eligible partial aggregates, the coordinator first tries to reserve
-capacity to replace lost workers locally. If that grant cannot fit, it can
-reserve just the required slots, even on an idle node. Losing a worker then
-requires retrying the statement. A streaming plan or a plan with no retries
-left must keep the recovery capacity it needs.
+The coordinator first tries to reserve local capacity to replace all missing
+worker shares. When that request cannot fit, a read with retries left can
+accept a smaller grant at the head of the queue. This applies only when
+all worker stages are gathers with replaceable shares and no worker is
+already known to be missing.
+
+- A final merge of partial aggregates can give up all spare slots. It
+  consumes every share before returning a row, so it can retry the statement.
+- Other eligible gathers, including filtered scans and top-N queries,
+  keep one spare per concurrent gather reader. A gather with one local
+  worker and 31 peers can then reserve two worker slots instead of 32.
+  The coordinator's own memory charge still applies. Each reader can
+  replace one lost share before passing that share's rows to its consumer.
+
+The server never replays a whole statement after it starts returning rows.
+If a share cannot be recovered and a statement retry is unsafe, the caller
+gets an error. Writes, exchanges and attempts with no retries left keep
+their original reservations. A statement whose required work exceeds the
+node's memory budget still waits to run alone.
 
 ### Checking worker capacity
 

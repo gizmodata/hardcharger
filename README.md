@@ -952,8 +952,11 @@ DuckDB through `duckdb`, with its effective value after init SQL. For live value
 after a later `SET`, use `current_setting('threads')` or `duckdb_settings()`.
 
 With `--local-cluster N`, `threads` and `memory_limit` are machine totals. Each
-node gets an equal share rounded down, with at least one thread per node. Other
-settings apply on every node. For a cluster on separate machines, configure each
+node gets an equal share rounded down, with at least one thread per node.
+An explicit `temp_directory` is the base for `node-1`, `node-2` and so on.
+Relative paths resolve from the launching server's working directory. An
+empty value disables DuckDB spilling on every node. Other settings apply
+on every node. For a cluster on separate machines, configure each
 server individually. At runtime, `SET GLOBAL threads = 8` changes only the connected
 node. An administrator can use [`ON CLUSTER`](#runtime-settings-across-the-cluster)
 to set eight threads **per node** on the current members. The [Helm chart](helm/hardcharger/README.md) accepts
@@ -3317,7 +3320,8 @@ it keeps a node in the cluster while running its client queries locally by defau
   mints a throwaway cluster CA and node certificates at each start (keys 0600, the CA's key
   deleted once the certificates are made), and every worker listens on 127.0.0.1 only, on
   ports it picks. Each node gets a fair share of the threads and memory. The workers stop
-  when the server stops, crashes included. Everything lives in `--local-cluster-directory`
+  when the server stops, crashes included. Unless you set a separate spill directory,
+  the cluster keeps its files in `--local-cluster-directory`
   (default: `<database>-local-cluster` beside a database file): a folder and a log per
   node, the certificates and the sample lakes. As an unrestricted administrator,
   `SELECT * FROM hardcharger_local_cluster()` lists the processes,

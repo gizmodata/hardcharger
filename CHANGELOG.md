@@ -107,6 +107,10 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- Retryable distributed scans and top-N queries can run alongside other
+  work when reserving a fallback slot for every worker would block them.
+  Under pressure, each eligible gather reader keeps one spare slot.
+  [#136](https://github.com/gizmodata/hardcharger/issues/136)
 - The [distributed query guide](docs/distributed.md#checking-worker-capacity)
   explains how to check live thread and memory budgets, interpret worker
   slots and distinguish worker waits from the local statement queue.
@@ -157,6 +161,12 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- Local clusters give each node a separate spill directory below an explicit
+  `duckdb.temp_directory`. Startup errors retain file names and port numbers
+  that contain digits used in DuckDB settings. [#113](https://github.com/gizmodata/hardcharger/issues/113)
+- The Helm chart renders whole DuckDB values as decimal integers. Quickstart
+  stops with recovery instructions if an earlier installation left data
+  volumes without their matching Secret. [#117](https://github.com/gizmodata/hardcharger/issues/117)
 - Local clusters choose exchange, client and cluster ports together. An
   exchange could otherwise take another node's port during startup and leave
   the cluster a worker short.
