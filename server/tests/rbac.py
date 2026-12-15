@@ -4,9 +4,9 @@ SQL client with the methods the tests use.
 HARDCHARGER_TEST_RBAC_STORE picks the store the `store` fixture hands out:
 
   postgres (default)  a fresh database per server on the PostgreSQL that
-                      HARDCHARGER_TEST_RBAC_STORE_URI names (default: the one the README
-                      starts on 127.0.0.1:55433). An unreachable PostgreSQL fails the
-                      tests, never skips them.
+                      HARDCHARGER_TEST_RBAC_STORE_URI names. The default URI uses
+                      127.0.0.1 and HARDCHARGER_TEST_RBAC_PORT (55433 locally). An
+                      unreachable PostgreSQL fails the tests, never skips them.
   duckdb              a DuckDB file per server (duckdb:<dir>/rbac.duckdb), each in a
                       private directory of its own.
 
@@ -34,8 +34,9 @@ import pyarrow.ipc as ipc
 import pytest
 
 
+RBAC_PORT = int(os.environ.get("HARDCHARGER_TEST_RBAC_PORT", "55433"))
 STORE_URI = os.environ.get("HARDCHARGER_TEST_RBAC_STORE_URI",
-                           "postgresql://hardcharger:hardcharger@127.0.0.1:55433/hardcharger")
+                           f"postgresql://hardcharger:hardcharger@127.0.0.1:{RBAC_PORT}/hardcharger")
 STORE_KIND = os.environ.get("HARDCHARGER_TEST_RBAC_STORE", "postgres")
 SECRET_KEY = "hardcharger-rbac-tests-secret-key-0123456789"
 ADMIN = "admin"

@@ -7,6 +7,11 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux CI lets Docker assign loopback ports for the two PostgreSQL test
+  databases and the S3 gateway, so a busy port no longer blocks the server tests.
+
 ## [2.15.1] - 2026-12-15
 
 ### Added

@@ -273,6 +273,7 @@ jobs:
       - name: Release scripts
         run: |
           bash .github/scripts/test-release.sh
+          bash .github/scripts/test-start-test-services.sh
           python3 .github/scripts/test_versions_json.py
           python3 .github/scripts/test_codesign_retry.py
           python3 .github/scripts/test_already_tested.py
@@ -664,13 +665,6 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.toolchain }}
 
       # PostgreSQL for the access-control grant store (the tests fail without it).
-      - name: Start PostgreSQL (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
-            -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
-          for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - name: Start PostgreSQL (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -684,11 +678,11 @@ jobs:
           PGPASSWORD=hardcharger "$pg/createdb" -h 127.0.0.1 -p 55433 -U hardcharger hardcharger
 
       - uses: astral-sh/setup-uv@v10.4.2
-      # PostgreSQL and an S3 gateway for the DuckLake suites (Docker runs on the Linux
-      # runners only; the macOS job deselects those suites by marker, visibly).
+      # PostgreSQL for the grant store, plus PostgreSQL and S3 for the DuckLake suites.
+      # macOS uses the local grant store above and deselects the Docker suites.
       - name: Test services
         if: runner.os == 'Linux'
-        run: docker compose -f server/tests/docker-compose.yml up -d --wait
+        run: bash .github/scripts/start-test-services.sh
       - name: Hardcharger tests
         working-directory: server/tests
         run: |
@@ -1000,10 +994,7 @@ jobs:
         run: |
           mkdir -p server/build
           tar -C server/build -xzf "$RUNNER_TEMP/test-hook-binaries.tar.gz"
-          docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
-            -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
-          docker compose -f server/tests/docker-compose.yml up -d --wait
+          bash .github/scripts/start-test-services.sh
           cc -O2 -Wall -Werror -shared -fPIC server/tests/four_cpus.c -ldl -o "$RUNNER_TEMP/four-cpus.so"
           cd server/tests
           uv venv .venv --python 3.14
@@ -1351,15 +1342,9 @@ jobs:
           mode: save
           name: linux-arm64-asan
           toolchain: ${{ steps.toolchain.outputs.sanitizer_toolchain }}
-      - name: Start PostgreSQL
-        run: |
-          docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
-            -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
-          for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Test services
-        run: docker compose -f server/tests/docker-compose.yml up -d --wait
+        run: bash .github/scripts/start-test-services.sh
       - name: Hardcharger tests (ASan, UBSan)
         working-directory: server/tests
         env:
@@ -1607,15 +1592,9 @@ jobs:
           mode: save
           name: linux-arm64-tsan
           toolchain: ${{ steps.toolchain.outputs.toolchain }}
-      - name: Start PostgreSQL
-        run: |
-          docker run -d --name hardcharger-test-pg -e POSTGRES_USER=hardcharger \
-            -e POSTGRES_PASSWORD=hardcharger -e POSTGRES_DB=hardcharger \
-            -p 127.0.0.1:55433:5432 postgres:17-alpine@sha256:69bacad2d537e24ac7f3e54cf875c3f0c2e8a985a40db3f63d27ab777748cd67
-          for _ in $(seq 1 30); do docker exec hardcharger-test-pg pg_isready -U hardcharger && break; sleep 1; done
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Test services
-        run: docker compose -f server/tests/docker-compose.yml up -d --wait
+        run: bash .github/scripts/start-test-services.sh
       # exitcode=66 marks a process that printed an unsuppressed report; halt_on_error=0
       # keeps going so one run collects every race; log_path gives each process its own
       # report file, which the step after the suites checks.
