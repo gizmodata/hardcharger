@@ -117,9 +117,10 @@ own changelog in `python/CHANGELOG.md`.
   billion rows before filtering now skip the race between one node and the
   cluster. The previous threshold was two billion. Set
   `hardcharger.race_max_rows` to override it, or use `0` to disable the upper bound.
-- Retryable distributed scans and top-N queries can run alongside other
-  work when reserving a fallback slot for every worker would block them.
-  Under pressure, each eligible streaming gather reader keeps one spare slot.
+- Distributed scans, top-N queries and partial aggregates can run alongside
+  other work even on a final attempt or with `hardcharger.stage_retries = 0`.
+  Under pressure, each eligible gather reader keeps one spare slot on its
+  last attempt instead of reserving a fallback slot for every worker.
   When full recovery would exceed 64 simultaneous parts per statement on
   one node, a read can still run without spares if only its base work fits.
   [#136](https://github.com/gizmodata/hardcharger/issues/136)

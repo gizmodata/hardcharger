@@ -33,7 +33,11 @@ inline constexpr const char* kAdmissionClaim = "hardcharger_admission";
 struct GatherRecovery {
   int required_slots = 0;  // includes mandatory spares, zero keeps the full reservation
   bool reserved = true;    // all requested slots were granted
+  bool spare_if_reduced = false;  // the smaller grant covers one lost peer across all readers
   std::vector<std::string> unavailable;
+
+  // A later peer can fail after the coordinator took its grant in node order.
+  bool CanReplacePeer() const { return reserved || (spare_if_reduced && unavailable.empty()); }
 };
 
 // A snapshot taken under the grant lock. An older peer can queue the request

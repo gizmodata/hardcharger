@@ -364,7 +364,7 @@ class PartReservations {
           // reply was lost, the lease already bounds the idle reservation.
           // Do not make a failed acquire spend a second peer timeout on release.
           contacted_.pop_back();
-          if (!recovery || !recovery->reserved)
+          if (!recovery || !recovery->CanReplacePeer())
             throw Error(ErrorCode::kExecutionError, "node " + node + " has not answered on its cluster port");
           recovery->unavailable.push_back(node);
           break;

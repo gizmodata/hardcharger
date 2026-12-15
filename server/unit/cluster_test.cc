@@ -926,6 +926,7 @@ TEST(ClusterPartBudget, ConcurrentWideGathersKeepOneSpareEachWithoutDiscountingR
   // keep a real slot for its first replacement, in addition to the reducer.
   hardcharger::GatherRecovery a, b;
   a.required_slots = b.required_slots = 2;
+  a.spare_if_reduced = b.spare_if_reduced = true;
   const Budget::Key first{"a", "first"}, second{"a", "second"}, join{"a", "join"}, follow{"a", "follow"};
   for (auto* request : {&a, &b}) {
     const auto& id = request == &a ? first : second;
@@ -936,6 +937,11 @@ TEST(ClusterPartBudget, ConcurrentWideGathersKeepOneSpareEachWithoutDiscountingR
     EXPECT_TRUE(scan && spare);
     EXPECT_FALSE(budget.Pin(id, now));
   }
+  // The coordinator may already hold the smaller grant when later peers
+  // stop responding to admission requests. Only the first loss is covered.
+  EXPECT_TRUE(a.CanReplacePeer());
+  a.unavailable.push_back("lost");
+  EXPECT_FALSE(a.CanReplacePeer());
   // Six units are committed. An actual 14-part join must still wait and
   // nothing behind it may take a shortcut through a reduced grant.
   hardcharger::AdmissionBlock blocked;
@@ -964,6 +970,7 @@ TEST(ClusterPartBudget, KeepsRequiredRecoveryAndBoundsOversizedRequests) {
   recovery.required_slots = 1;
   ASSERT_EQ(budget.Update(first, "acquire", 32, now, 8, true, &recovery), 200);
   EXPECT_FALSE(recovery.reserved);
+  EXPECT_FALSE(recovery.CanReplacePeer());
   hardcharger::GatherRecovery required;
   EXPECT_EQ(budget.Update(next, "acquire", 32, now, 8, true, &required), 202);
   required.required_slots = 1;

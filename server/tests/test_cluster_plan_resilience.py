@@ -20,7 +20,7 @@ import pytest
 import cluster_harness as h
 from chargewire_client import ARROW_STREAM, TERMINAL, read_table
 from conftest import TIMEOUT_SCALE, free_port
-from test_cluster import alive_names, eventually, start_node
+from test_cluster import alive_names, eventually, member_token, pki, start_node  # noqa: F401 (pki is a fixture)
 from test_cluster_runtime_filters import FILTERS_ALWAYS, assert_test_hooks
 from test_cluster_tpcds import QueryFailure, assert_same_result, run_query, sql_literal
 
@@ -198,9 +198,10 @@ def memory(watcher):
 
 
 @pytest.mark.test_hooks
-def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path):
-    """Seven memory units fit the first gather (four) and the second (two
-    live, two optional) only if the second can give up its recovery slots."""
+@pytest.mark.parametrize(argnames="retries", argvalues=[0, 1])
+def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path, retries):
+    """Three units remain after the first gather. The aggregate needs
+    two live units and, on its last attempt, one spare."""
     assert_test_hooks()
     hold = tmp_path / "hold-stage"
     nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(object=hold), "HARDCHARGER_MEMORY_LIMIT": "2GiB"})
@@ -232,15 +233,16 @@ def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path
 
                 fast.execute(sql="SET hardcharger.distribution='off'")
                 assert eventually(check=held_on_worker)
-                fast.execute(sql="SET hardcharger.distribution='force'")
+                fast.execute(sql="SET hardcharger.distribution='force'; SET hardcharger.distribution_admission_timeout=5; "
+                                 f"SET hardcharger.stage_retries={retries}")
                 second = pool.submit(run_query, session=fast, sql=small)
                 answer, doc = second.result(timeout=30 * TIMEOUT_SCALE)
                 assert not first.done()
                 assert fragment_nodes(doc=doc) == ["node-a", "node-b", "node-c"]
                 assert_same_result(expected=expected_small, actual=answer)
-                grants = [r for r in nodes[0].running.log_records()
-                          if r.get("message") == "admitted without local replacement slots"]
-                assert [(r["requested"], r["granted"]) for r in grants] == [("3", "1")], grants
+                grants = [(r["requested"], r["granted"]) for r in nodes[0].running.log_records()
+                          if "requested" in r and "granted" in r]
+                assert grants == [("3", "1" if retries else "2")]
             finally:
                 hold.unlink(missing_ok=True)
             answer, doc = first.result(timeout=60 * TIMEOUT_SCALE)
@@ -251,8 +253,9 @@ def test_another_gather_finishes_while_the_first_is_streaming(launcher, tmp_path
 
 
 @pytest.mark.test_hooks
+@pytest.mark.parametrize(argnames="retries", argvalues=[0, 1])
 @pytest.mark.parametrize(argnames="top_n", argvalues=[False, True], ids=["scan", "top-n"])
-def test_same_coordinator_admits_a_second_nonaggregate_gather(launcher, tmp_path, top_n):
+def test_same_coordinator_admits_a_second_nonaggregate_gather(launcher, tmp_path, top_n, retries):
     """Seven memory units fit the first grant (four) and one live share,
     its coordinator and one spare for the second gather."""
     assert_test_hooks()
@@ -278,7 +281,8 @@ def test_same_coordinator_admits_a_second_nonaggregate_gather(launcher, tmp_path
             first = pool.submit(run_query, session=slow, sql=scan)
             try:
                 assert eventually(check=lambda: worker_reached(node=nodes[2], stage=stage), timeout=60)
-                fast.execute(sql="SET hardcharger.distribution_admission_timeout=5; SET hardcharger.stage_retries=1")
+                fast.execute(sql="SET hardcharger.distribution_admission_timeout=5; "
+                                 f"SET hardcharger.stage_retries={retries}")
                 answer, doc = run_query(session=fast, sql=other, timeout_seconds=30)
                 assert not first.done()
                 assert fragment_nodes(doc=doc) == ["node-a", "node-b", "node-c"]
@@ -326,14 +330,14 @@ def test_replacing_a_range_preserves_node_call_text_in_paths(launcher, tmp_path)
 @pytest.mark.test_hooks
 @pytest.mark.parametrize(argnames="retries", argvalues=[0, 1])
 def test_a_gather_losing_a_worker_uses_only_the_recovery_it_reserved(launcher, tmp_path, retries):
-    """Three memory units suffice for a live gather, four include replacements.
-    With no retries left the gather must keep the full grant and run alone."""
+    """Three memory units cover a live gather and one spare. A partial
+    aggregate can waive the spare only while it can retry the statement."""
     assert_test_hooks()
     hold = tmp_path / "hold-stage"
-    nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(object=hold)})
+    nodes = plan_cluster(launcher=launcher, count=4, env={STAGE_FILE: str(object=hold)})
     client = nodes[0].running.admin()
     try:
-        files = files_of(tmp_path=tmp_path, rows=50_000)
+        files = files_of(tmp_path=tmp_path, files=8, rows=50_000)
         sql = f"SELECT sum(i) AS total FROM read_parquet('{files}')"
         expected = one_node(client=client, sql=sql)
         client.execute(sql="SET memory_limit='768MiB'; SET hardcharger.distribution='force'; "
@@ -344,10 +348,15 @@ def test_a_gather_losing_a_worker_uses_only_the_recovery_it_reserved(launcher, t
         answer, doc = run_killing_held(client=client, node=nodes[2], sql=sql, stage=stage, mode="hold", hold_file=hold)
         assert_same_result(expected=expected, actual=answer)
         log = nodes[0].running.log_records()[offset:]
-        reduced = any(r.get("message") == "admitted without local replacement slots" for r in log)
-        assert reduced == bool(retries)
+        grants = [(r["requested"], r["granted"]) for r in log if "requested" in r and "granted" in r]
+        # Without retries, replace the lost share locally. With one retry,
+        # the replan still has two peers and keeps a spare on its last attempt.
+        assert grants == ([("4", "1"), ("3", "2")] if retries else [("4", "2")])
         assert bool(lost_logs(node=nodes[0])) == bool(retries)
-        assert_gather_recovered(coordinator=nodes[0], doc=doc, stage=stage, since=offset)
+        if retries:
+            assert last_run_nodes(doc=doc) == ["node-a", "node-b", "node-d"]
+        else:
+            assert_gather_recovered(coordinator=nodes[0], doc=doc, stage=stage, since=offset)
     finally:
         close_all(sessions=[client])
 
@@ -355,8 +364,7 @@ def test_a_gather_losing_a_worker_uses_only_the_recovery_it_reserved(launcher, t
 @pytest.mark.test_hooks
 @pytest.mark.parametrize(argnames="retries", argvalues=[0, 1])
 def test_streaming_gather_keeps_a_spare_for_one_missing_worker(launcher, tmp_path, retries):
-    """At three units only the reduced grant fits. Without statement
-    retries the full grant can run alone. Both must replace a lost share."""
+    """Three units cover one spare even with statement retries disabled."""
     assert_test_hooks()
     hold = tmp_path / "hold-stage"
     nodes = plan_cluster(launcher=launcher, env={STAGE_FILE: str(object=hold)})
@@ -380,9 +388,85 @@ def test_streaming_gather_keeps_a_spare_for_one_missing_worker(launcher, tmp_pat
                 if f["node"] == "node-c"] == [("succeeded", "node-a")]
         grants = [(r["requested"], r["granted"]) for r in nodes[0].running.log_records()[offset:]
                   if "requested" in r and "granted" in r]
-        assert grants == ([("3", "2")] if retries else [])
+        assert grants == [("3", "2")]
     finally:
         close_all(sessions=[client])
+
+
+@pytest.mark.parametrize(argnames="retries", argvalues=[0, 1])
+def test_a_worker_lost_during_admission_uses_only_a_reserved_spare(launcher, pki, tmp_path, retries):
+    """The coordinator's reduced grant is in hand when the last peer disappears."""
+    a, b, c = h.start_cluster(launcher=launcher, pki=pki, memory="2GiB",
+                              args=["--cluster-node-timeout-seconds", str(object=NODE_TIMEOUT)]).nodes
+    client = a.running.admin()
+    try:
+        files = files_of(tmp_path=tmp_path, rows=50_000)
+        sql = f"SELECT sum(i) AS total FROM read_parquet('{files}')"
+        expected = one_node(client=client, sql=sql)
+        client.execute(sql="SET memory_limit='768MiB'; SET hardcharger.distribution='force'; "
+                           f"SET hardcharger.stage_retries={retries}; SET hardcharger.race_delay_ms=-1")
+        # Hold all seven working-memory units on the last peer in admission order.
+        token = member_token(cluster_id=a.cluster_id, node_name=a.node_name, bound_to=a.identity)
+        with httpx.Client(verify=pki.context(identity=a.identity), headers={"Authorization": f"Bearer {token}"}) as http:
+            path = f"{c.cluster_url}/hardcharger/cluster/v1/admission/acquire/{uuid.uuid4()}/7"
+            assert http.post(url=path).status_code == 200
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(run_query, session=client, sql=sql, timeout_seconds=30)
+            assert eventually(check=lambda: any(r.get("message") == "distributed statement waiting for worker capacity"
+                                                and r.get("node") == c.node_name for r in a.running.log_records()))
+            c.running.process.kill()
+            c.running.process.wait(timeout=10 * TIMEOUT_SCALE)
+            answer, doc = result.result(timeout=60 * TIMEOUT_SCALE)
+        assert_same_result(expected=expected, actual=answer)
+        assert bool(lost_logs(node=a)) == bool(retries)
+        if retries:
+            # Admission failed before the first attempt could open a fragment.
+            assert fragment_nodes(doc=doc) == [a.node_name, b.node_name]
+        else:
+            assert [f.get("retried_on") for f in doc["distribution"]["fragments"] if f["node"] == c.node_name] == [a.node_name]
+    finally:
+        close_all(sessions=[client])
+
+
+@pytest.mark.test_hooks
+@pytest.mark.parametrize(argnames="reduced", argvalues=[False, True], ids=["all-spares", "one-spare"])
+def test_last_attempt_replaces_only_as_many_shares_as_it_reserved(three, tmp_path, reduced):
+    """Kill both peers before they emit rows. A second loss exceeds a
+    reduced grant and must fail instead of borrowing a slot or replaying."""
+    assert_test_hooks()
+    nodes, client = three
+    files = files_of(tmp_path=tmp_path, rows=50_000)
+    sql = f"SELECT sum(i) AS total FROM read_parquet('{files}')"
+    expected = one_node(client=client, sql=sql)
+    limit = "768MiB" if reduced else "2GiB"
+    client.execute(sql=f"SET memory_limit='{limit}'; SET hardcharger.distribution='force'; "
+                       "SET hardcharger.race_delay_ms=-1; SET hardcharger.stage_retries=0")
+    _, plan = run_query(session=client, sql=sql)
+    stage = stage_on_worker(document=plan, kind="gather")
+    hold = tmp_path / "hold-stage"
+    hold.write_text(data=f"node-b:{stage}:hold\nnode-c:{stage}:hold\n")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(run_query, session=client, sql=sql)
+        try:
+            assert eventually(check=lambda: all(worker_reached(node=n, stage=stage) for n in nodes[1:]), timeout=60)
+            for node in nodes[1:]:
+                node.running.process.kill()
+            for node in nodes[1:]:
+                node.running.process.wait(timeout=10 * TIMEOUT_SCALE)
+        finally:
+            hold.unlink(missing_ok=True)
+        if reduced:
+            with pytest.raises(expected_exception=QueryFailure, match="gave up after 0 retries"):
+                running.result(timeout=60 * TIMEOUT_SCALE)
+        else:
+            answer, _ = running.result(timeout=60 * TIMEOUT_SCALE)
+            assert_same_result(expected=expected, actual=answer)
+    replacements = [r for r in nodes[0].running.log_records() if r.get("message") == "fragment retried on another node"]
+    assert len(replacements) == (1 if reduced else 2)
+    assert not lost_logs(node=nodes[0])
+    client.execute(sql="SET hardcharger.distribution='off'")
+    assert eventually(check=lambda: client.scalar(sql="SELECT running_fragments FROM hardcharger_cluster_members() "
+                                                     "WHERE this_node") == 0)
 
 
 @pytest.mark.test_hooks

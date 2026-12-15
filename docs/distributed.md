@@ -317,7 +317,7 @@ For example, a three-node aggregate over one file might show
 The coordinator's entry in the `worker_capacity` JSON might be
 `"n0":{"base_slots":1,"replacement_slots":2,"engine_threads":8}`.
 One worker statement can use the node's shared pool of eight DuckDB threads.
-The two additional slots allow local recovery if peers fail. A retryable gather
+The two additional slots allow local recovery if peers fail. An eligible gather
 may give up some or all spare slots at admission. The plan shows the full request.
 It cannot predict CPU utilization or how many threads will be free at execution.
 Peer thread counts come from the latest membership report and may be stale or
@@ -494,18 +494,22 @@ A session override takes precedence until
 change their own value, though statements in those sessions currently run locally.
 
 The coordinator first tries to reserve local capacity to replace all missing
-worker shares. When that request cannot fit, a read with retries left can
-accept a smaller grant at the head of the queue. This applies only when
-all worker stages are gathers with replaceable shares and no worker is
-already known to be missing.
+worker shares. When that request cannot fit, a read at the head of the queue
+can accept a smaller grant. All worker stages must be gathers with replaceable
+shares, and no worker can already be known to be missing.
 
-- A final merge of partial aggregates can give up all spare slots. It
-  consumes every share before returning a row, so it can retry the statement.
-- Other eligible gathers, including filtered scans and top-N queries,
-  keep one spare per concurrent gather reader. A gather with one local
-  worker and 31 peers can then reserve two worker slots instead of 32.
+- A final merge of partial aggregates can give up all spare slots while
+  statement retries remain. It consumes every share before returning a row.
+- On the last attempt, including when `hardcharger.stage_retries = 0`,
+  the aggregate keeps one spare per concurrent gather reader. Filtered
+  scans, top-N queries and other eligible gathers keep that spare on every
+  attempt. A gather with one local worker and 31 peers can then reserve
+  two worker slots instead of 32.
   The coordinator's own memory charge still applies. Each reader can
   replace one lost share before passing that share's rows to its consumer.
+  The spare also covers a worker that stops responding after the local
+  grant but before dispatch. A local replacement does not count as a
+  statement retry.
 
 **Why 64 parts?** One statement may reserve at most 64 simultaneous
 stage parts on any one node. A part is a unit of work such as a scan
@@ -523,9 +527,9 @@ still do so under pressure, including on its final attempt.
 
 The server never replays a whole statement after it starts returning rows.
 If a share cannot be recovered and a statement retry is unsafe, the caller
-gets an error. Writes and exchanges keep their original reservations.
-So do final attempts that fit the 64-part limit with all spares.
-A statement whose required work exceeds the
+gets an error. For example, a second lost share in a gather with one spare
+fails the statement if no retries remain. Writes and exchanges keep their
+original reservations. A statement whose required work exceeds the
 node's memory budget still waits to run alone. A plan that needs more
 than 64 simultaneous parts on a node even without spares is ineligible
 for distributed execution.

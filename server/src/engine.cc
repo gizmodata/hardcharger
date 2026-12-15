@@ -3550,19 +3550,17 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   }
   auto id = RandomUuid();
   GatherRecovery recovery;
-  // On pressure, a final aggregate can replay before producing its first row.
-  // A streaming gather can already have returned other peers' rows. Keep
-  // enough local sessions to replace one lost share per concurrent reader.
-  // A plan already capped at one spare per gather used to keep none. Preserve
-  // its ability to run at base cost, even on its last attempt. Writes and
-  // exchanges never take this reduction.
-  const bool base_only = plan.merges_partial_aggregate || plan.one_replacement_per_gather;
-  if (replace_missing && (can_retry || plan.one_replacement_per_gather) && !plan.replacement_slots.empty()) {
+  // A partial aggregate can give up all spares only while the statement
+  // can retry. Streaming gathers and final attempts keep one spare per
+  // reader: replacing an unread share does not replay the statement.
+  // Preserve the base-only fallback for plans already capped at the part limit.
+  if (replace_missing && !plan.replacement_slots.empty()) {
     const int base = PlacedSlots(plan, self, false).at(self);
-    if (base_only) {
+    if ((can_retry && plan.merges_partial_aggregate) || plan.one_replacement_per_gather) {
       recovery.required_slots = base;
     } else if (plan.replacement_slots_per_peer > 0) {
       recovery.required_slots = base + plan.replacement_slots_per_peer;
+      recovery.spare_if_reduced = true;
     }
   }
   std::shared_ptr<void> grants;
@@ -3601,12 +3599,12 @@ void Session::AdmitPlaced(const DistributedPlan& plan, bool replace_missing, boo
   if (!recovery.unavailable.empty()) claim["unavailable"] = json::value_from(recovery.unavailable);
   if (!recovery.reserved) {
     Log(LogLevel::kInfo,
-        base_only ? "admitted without local replacement slots" : "admitted with one replacement per gather",
+        recovery.spare_if_reduced ? "admitted with one replacement per gather" : "admitted without local replacement slots",
         {{"session_id", id_},
          {"requested", std::to_string(local)},
          {"granted", std::to_string(recovery.required_slots)}});
   }
-  if (!reserve_replacements || (!recovery.reserved && base_only)) {
+  if (!reserve_replacements || (!recovery.reserved && !recovery.spare_if_reduced)) {
     claim["replacements"] = false;
   } else if (!recovery.reserved || plan.one_replacement_per_gather) {
     claim["one_replacement_per_gather"] = true;
