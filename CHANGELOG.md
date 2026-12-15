@@ -107,6 +107,12 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Changed
 
+- Hardcharger Engine v2.0.5 keeps the DuckDB v2.0.1 extension ABI. When combining
+  exported aggregate states, use the same function name and input types on
+  both sides, including aliases such as `arg_max` and `max_by`. For indexed
+  and nested columns, `UPDATE ... FROM` checks `NOT NULL` and `CHECK` on every
+  source match. The optimizer preserves the placement of expressions wrapped
+  by compressed materialization.
 - In automatic distribution mode, scans estimated to read more than one
   billion rows before filtering now skip the race between one node and the
   cluster. The previous threshold was two billion. Set
