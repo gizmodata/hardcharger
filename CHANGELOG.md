@@ -7,11 +7,6 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
-### Fixed
-
-- Linux CI lets Docker assign loopback ports for the two PostgreSQL test
-  databases and the S3 gateway, so a busy port no longer blocks the server tests.
-
 ## [2.15.1] - 2026-12-15
 
 ### Added
@@ -198,6 +193,8 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- Linux CI lets Docker assign loopback ports for the two PostgreSQL test
+  databases and the S3 gateway, so a busy port no longer blocks the server tests.
 - Reconsider expensive single-node plans for grouped semi joins when a
   DuckLake filter exceeds the planning budget and distinct-count estimates
   disagree sharply with the optimizer. Recheck only the affected inputs,
