@@ -9,6 +9,10 @@ own changelog in `python/CHANGELOG.md`.
 
 ### Fixed
 
+- The **Cluster** page waits for a status query in flight before it closes its session
+  on Refresh or after writing the TPC-H sample. Before, it closed the session under
+  the running query, and the browser logged the cut-off response as an error
+  ("Connection terminated unexpectedly" in WebKit).
 - **Server Configuration** no longer offers an editor tab's session after the server
   has ended it (idle timeout or restart). It now says that the session ended and
   that the tab opens a new one at its next run, shows the workspace session until

@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { activeTab, expect, expectProblem, runDone, signIn, test, watchPage } from "./fixtures.ts";
+import { activeTab, expect, runDone, signIn, test, watchPage } from "./fixtures.ts";
 import { startOwnServer } from "./harness.ts";
 
 // Screenshots for review go where HARDCHARGER_UI_TEST_SHOTS says, else the test's output.
@@ -14,14 +14,6 @@ const shot = (name: string, fallback: string) =>
 
 test("the Cluster page drives a local cluster's workers and writes the TPC-H sample", async ({ page }, testInfo) => {
   test.setTimeout(180_000);
-  // When the sample is written the page reconnects, closing its session under a poll still in
-  // flight; WebKit on Linux logs that cut as "Connection terminated unexpectedly" (as in
-  // query.spec.ts). The page carries on; the test checks it does.
-  expectProblem(page, {
-    console:
-      /ERR_INCOMPLETE_CHUNKED_ENCODING|Failed to load resource: (The network connection was lost|Connection terminated unexpectedly)/,
-    required: false,
-  });
   const directory = mkdtempSync(path.join(os.tmpdir(), "hardcharger-ui-local-cluster-"));
   const server = await startOwnServer([
     "--local-cluster",

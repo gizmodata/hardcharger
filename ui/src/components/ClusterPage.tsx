@@ -102,7 +102,13 @@ function ClusterObserver({ server }: { server: string }) {
     const controller = new AbortController();
     let connection: Connection | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
+    // The poll in flight, so the cleanup closes the session only once its statements are done:
+    // closing under a running statement cuts its response off (the browser logs it as an error).
+    let inFlight: Promise<void> = Promise.resolve();
+    const poll = () => {
+      inFlight = pollOnce();
+    };
+    const pollOnce = async () => {
       try {
         if (!connection) {
           if (!server && (!session.isAdmin || session.identity.fullAdmin === false)) {
@@ -114,7 +120,9 @@ function ClusterObserver({ server }: { server: string }) {
             queryTag: { client: "hardcharger-ui", internal: true, page: "cluster" },
           });
           if (controller.signal.aborted) {
-            await connection.close();
+            const opened = connection;
+            connection = undefined;
+            await opened.close();
             return;
           }
           const permission = await connection.query("SELECT HARDCHARGER_IS_FULL_ADMIN() AS full_admin");
@@ -163,15 +171,15 @@ function ClusterObserver({ server }: { server: string }) {
       } catch (err) {
         if (!controller.signal.aborted) setError(errorMessage(err));
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(() => void poll(), 5000);
+        if (!controller.signal.aborted) timer = setTimeout(poll, 5000);
       }
     };
-    void poll();
+    poll();
     return () => {
       controller.abort();
       clearTimeout(timer);
       live.current = undefined;
-      void connection?.close().catch(() => {});
+      void inFlight.finally(() => connection?.close().catch(() => {}));
     };
   }, [session, server, refresh]);
   return (
