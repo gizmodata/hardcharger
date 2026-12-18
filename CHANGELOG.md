@@ -7,6 +7,19 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Server Configuration** no longer offers an editor tab's session after the server
+  has ended it (idle timeout or restart). It now says that the session ended and
+  that the tab opens a new one at its next run, shows the workspace session until
+  then, and offers the tab's new session once it exists. Before, the page selected
+  the ended session and showed the engine's "Session … not found" error.
+- The admin pages' own session now recovers after the server ends it for being
+  idle. A Server Configuration page left open past the idle timeout showed
+  "no such session" on Refresh, and the replacement session lacked the page's
+  queue bypass. The workspace session row now names the sign-in session's current
+  ID, not the one from sign-in.
+
 ## [2.15.1] - 2026-12-15
 
 ### Added

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useAdminConnection } from "../lib/adminConnection";
 import { SystemAdminHint, SystemAdminNotice } from "./SystemAdminNotice";
 import { useActiveTab } from "../lib/activeTab";
+import { internalQueryTag } from "../lib/queryTags";
 import { quoteLiteral } from "../lib/sql";
 import {
   changeSettingSql,
@@ -22,6 +23,16 @@ interface Edit {
   value: string;
 }
 
+type AdminConnection = NonNullable<ReturnType<typeof useAdminConnection>["connection"]>;
+
+/** The server no longer lists the session (an administrator sees every session). */
+async function sessionEnded(connection: AdminConnection, sessionId: string): Promise<boolean> {
+  const found = await connection.query(
+    `SELECT count(*)::INTEGER AS n FROM hardcharger_sessions() WHERE session_id = ${quoteLiteral(sessionId)}`,
+  );
+  return Number(found.get(0)?.toJSON()["n"]) === 0;
+}
+
 export default function ServerConfigurationPage() {
   const session = useSession();
   const active = useActiveTab();
@@ -32,6 +43,11 @@ export default function ServerConfigurationPage() {
   const [facts, setFacts] = useState<Record<string, unknown>>();
   const [error, setError] = useState<string>();
   const [sessionError, setSessionError] = useState<string>();
+  /**
+   * The editor tab's session, when the server no longer has it (idle timeout, KILL SESSION, a
+   * restart). The tab learns that only at its next run, so until then it still names it.
+   */
+  const [endedEditorSession, setEndedEditorSession] = useState<string>();
   const [notice, setNotice] = useState<string>();
   const [filter, setFilter] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -45,8 +61,16 @@ export default function ServerConfigurationPage() {
     editForm.current?.scrollIntoView({ block: "nearest" });
     editForm.current?.querySelector<HTMLElement>("input, select")?.focus();
   }, [editKey]);
-  const editorSelected = sessionChoice === "editor" && Boolean(active.sessionId);
-  const targetId = editorSelected ? active.sessionId! : session.identity.sessionId;
+  const editorAvailable = Boolean(active.sessionId) && active.sessionId !== endedEditorSession;
+  const editorEnded = Boolean(active.sessionId) && active.sessionId === endedEditorSession;
+  const editorSelected = sessionChoice === "editor" && editorAvailable;
+  /**
+   * The workspace (sign-in) session as it last answered: the shared connection replaces its
+   * session when the server ends it, so the id from sign-in can name one that is gone.
+   */
+  const [workspaceId, setWorkspaceId] = useState<string>();
+  const editorId = editorSelected ? active.sessionId! : "";
+  const targetId = editorId || (workspaceId ?? session.identity.sessionId);
 
   useEffect(() => {
     if (!connection) return;
@@ -62,12 +86,32 @@ export default function ServerConfigurationPage() {
         setFacts(info.get(0)?.toJSON());
         setError(undefined);
         try {
+          let id = editorId;
+          if (!id) {
+            const me = await session.connection.query("SELECT HARDCHARGER_CURRENT_SESSION() AS s", undefined, {
+              queryTag: internalQueryTag,
+            });
+            if (!live) return;
+            id = String(me.get(0)?.toJSON()["s"] ?? session.identity.sessionId);
+            setWorkspaceId(id);
+          } else {
+            // Ask whether the editor's session still exists before reading it: an ended one is
+            // the normal case after the tab sat idle, not an error.
+            const ended = await sessionEnded(connection, id);
+            if (!live) return;
+            if (ended) {
+              setTarget(undefined);
+              setSessionError(undefined);
+              setEndedEditorSession(id);
+              return;
+            }
+          }
           const selected = await connection.query(
-            `SELECT * FROM hardcharger_session_settings(${quoteLiteral(targetId)}) ORDER BY name`,
+            `SELECT * FROM hardcharger_session_settings(${quoteLiteral(id)}) ORDER BY name`,
           );
           if (!live) return;
           setTarget({
-            id: targetId,
+            id,
             settings: [...selected].map((r) => (r as unknown as { toJSON: () => ServerSetting }).toJSON()),
           });
           setSessionError(undefined);
@@ -87,7 +131,7 @@ export default function ServerConfigurationPage() {
     return () => {
       live = false;
     };
-  }, [connection, session, targetId, refresh]);
+  }, [connection, session, editorId, refresh]);
 
   const save = async (reset: boolean) => {
     if (!connection || !edit || busy) return;
@@ -107,7 +151,18 @@ export default function ServerConfigurationPage() {
       setEdit(undefined);
       setRefresh((n) => n + 1);
     } catch (err) {
-      if (!session.checkSignIn(err)) setError(errorMessage(err));
+      if (session.checkSignIn(err)) return;
+      if (
+        change.scope === "SESSION" &&
+        change.sessionId === active.sessionId &&
+        (await sessionEnded(connection, change.sessionId).catch(() => false))
+      ) {
+        // It ended while the change was being made: say so, as the load does.
+        setEdit(undefined);
+        setEndedEditorSession(change.sessionId);
+      } else {
+        setError(errorMessage(err));
+      }
       setBusy(false);
     }
   };
@@ -191,7 +246,7 @@ export default function ServerConfigurationPage() {
               setSessionChoice(e.target.value);
             }}
           >
-            {active.sessionId && <option value="editor">Active editor — {active.title || "Query"}</option>}
+            {editorAvailable && <option value="editor">Active editor — {active.title || "Query"}</option>}
             <option value="workspace">Workspace session</option>
           </select>
         </label>
@@ -199,6 +254,13 @@ export default function ServerConfigurationPage() {
           {targetId}
         </span>
       </div>
+      {editorEnded && (
+        <p className="results-notice" role="status" data-testid="editor-session-ended">
+          The session of the {active.title ? `“${active.title}”` : "active editor"} tab ({active.sessionId}) has ended
+          on the server: it was idle too long, an administrator ended it, or the server restarted. Its session settings
+          ended with it. The tab starts a new session at its next run; until then this page shows the workspace session.
+        </p>
+      )}
       {!active.sessionId && (
         <p className="page-sub">
           Each SQL editor tab has its own session. Run a query in an editor tab to select and configure that session

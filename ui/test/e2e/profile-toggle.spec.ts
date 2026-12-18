@@ -5,7 +5,7 @@ import { connect } from "@gizmodata/chargewire";
 import path from "node:path";
 import type { Page } from "@playwright/test";
 
-import { activeTab, expect, runDone, runSql, signIn, test, watchPage } from "./fixtures.ts";
+import { activeTab, expect, expectProblem, runDone, runSql, signIn, test, watchPage } from "./fixtures.ts";
 import { startOwnServer } from "./harness.ts";
 
 // Screenshots for review go where HARDCHARGER_UI_TEST_SHOTS says, else the test's output.
@@ -26,8 +26,13 @@ test("Profile: Standard gives the next statement a profile and a timeline bar; O
   const server = await startOwnServer(["--enable-instrumentation"]);
   const conn = await connect({ url: `${server.url}/chargewire`, ...server.admin });
   try {
+    // The read-only SET at the end is refused, either at once (403 on the POST) or in the
+    // statement's document (a 200), depending on timing; both watchers of the page allow it.
+    const readOnlyRefusal = { status: 403, url: /\/chargewire\/v1\/sessions\/[^/]+\/statements$/, required: false };
+    expectProblem(page, readOnlyRefusal);
     await signIn(page, server.admin, server.url);
     const check = await watchPage(page);
+    expectProblem(page, readOnlyRefusal);
     const tab = activeTab(page);
     const profile = tab.getByLabel("Query profile", { exact: true });
     // The server's default before the tab has a session.
