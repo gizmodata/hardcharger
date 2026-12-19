@@ -116,10 +116,18 @@ export async function signIn(page: Page, who: { username: string; password: stri
   await page.getByLabel("Password").fill(who.password);
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByTestId("header-user")).toContainText(who.username);
-  // The signed-in page goes on loading (the editor's lazy chunks, the schema browser's
-  // listings). A test that navigates at once cancels those, and WebKit reports a cancelled
-  // chunk's import as an uncaught "Importing a module script failed" (2.7.0's gate). Let it
-  // settle first; a page that never goes quiet just moves on after the bound.
+  await settled(page);
+}
+
+/**
+ * Waits for a page that just signed in to finish loading. It goes on loading after the header
+ * shows the user (the editor's lazy chunks, the schema browser's listings, the start-up
+ * statements), and a test that navigates or reloads at once cuts those off: WebKit reports a
+ * cancelled chunk's import as an uncaught "Importing a module script failed" (2.7.0's gate),
+ * Chromium a cut statement result as ERR_INCOMPLETE_CHUNKED_ENCODING. A page that never goes
+ * quiet just moves on after the bound.
+ */
+export async function settled(page: Page): Promise<void> {
   await page.waitForLoadState("networkidle", { timeout: 10_000 }).catch(() => {});
 }
 

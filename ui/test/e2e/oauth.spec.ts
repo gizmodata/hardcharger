@@ -4,7 +4,7 @@
 // secret it kept in this tab, and is signed in; nothing of it stays in the URL.
 import { type Idp, startIdp } from "./idp.ts";
 import { type OAuthServer, startOAuthServer } from "./harness.ts";
-import { activeTab, expect, expectProblem, runDone, test } from "./fixtures.ts";
+import { activeTab, expect, expectProblem, runDone, settled, test } from "./fixtures.ts";
 
 let idp: Idp;
 let server: OAuthServer;
@@ -82,6 +82,7 @@ test("a link with ?sign_in=browser goes straight to the provider and comes back 
   const url = new URL(page.url());
   expect(url.pathname + url.search + url.hash).toBe("/ui/");
   // A reload stays signed in and doesn't go to the provider again.
+  await settled(page);
   await page.reload();
   await expect(page.getByTestId("header-user")).toContainText("alice@example.com");
   // Signed out, the sign-in page waits for a click.
@@ -151,6 +152,7 @@ test("?sign_in=browser&read_only=1 goes to the provider and comes back read-only
   expect(url.pathname + url.search + url.hash).toBe("/ui/");
   await firstTabIsReadOnly(page);
   // A reload keeps the sign-in, read-only with it, and goes nowhere.
+  await settled(page);
   await page.reload();
   await expect(page.getByTestId("header-user")).toContainText("alice@example.com");
   await runDone(page, "SELECT 2 AS n");
