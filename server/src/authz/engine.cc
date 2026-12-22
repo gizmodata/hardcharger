@@ -681,6 +681,9 @@ void RbacEngine::Publish(std::shared_ptr<const Snapshot> snapshot) {
     // Ranger mode: every snapshot carries the latest policies (read under this lock, so a
     // store reload racing a policy change never publishes the older policies last).
     if (ranger_mode_ && snapshot->ranger_mode() != ranger_mode_) snapshot = snapshot->WithRanger(ranger_mode_);
+    // Every snapshot carries the name changes as they stand (also read under this lock: the
+    // records a statement moved are never published without its change).
+    if (snapshot->name_changes() != name_changes_) snapshot = snapshot->WithNameChanges(name_changes_);
     // Never go backwards (a slow reload must not undo a newer local write); newer policies
     // over the same store version go forward.
     if (!snapshot_ || snapshot->version() > snapshot_->version() ||
@@ -693,6 +696,182 @@ void RbacEngine::Publish(std::shared_ptr<const Snapshot> snapshot) {
   if (!replaced) return;
   MutexLock lock(listener_mutex_);
   if (listener_) listener_(*snapshot);
+}
+
+// ---- Names whose records moved to another object ----
+
+std::shared_ptr<RbacEngine::NameReader> RbacEngine::NewNameReader() {
+  auto reader = std::make_shared<NameReader>();
+  MutexLock lock(name_readers_mutex_);
+  reader->session = ++name_sessions_;
+  std::erase_if(name_readers_, [](const std::weak_ptr<NameReader>& other) { return other.expired(); });
+  name_readers_.push_back(reader);
+  return reader;
+}
+
+uint64_t RbacEngine::EarliestNameReader() const {
+  uint64_t earliest = NameReader::kIdle;
+  MutexLock lock(name_readers_mutex_);
+  for (const auto& weak : name_readers_) {
+    if (const auto reader = weak.lock()) earliest = std::min(earliest, reader->begin.load());
+  }
+  return earliest;
+}
+
+std::shared_ptr<const Snapshot> RbacEngine::SnapshotFor(const NameReader& reader, bool in_transaction) const {
+  auto current = snapshot();
+  if (!current->name_changes()) return current;
+  uint64_t begin = reader.begin.load();
+  if (begin == NameReader::kIdle) begin = in_transaction ? 0 : Snapshot::kLatest;
+  return current->ForTransaction(reader.session, begin);
+}
+
+void RbacEngine::SetNameChanges(std::shared_ptr<NameChanges> changes) {
+  name_changes_ = changes->names.empty() ? nullptr : std::move(changes);
+  has_name_changes_.store(name_changes_ != nullptr);
+  if (snapshot_) snapshot_ = snapshot_->WithNameChanges(name_changes_);
+}
+
+std::shared_ptr<const std::vector<NameRecord>> RbacEngine::NameRecordsNow(const std::string& line,
+                                                                          std::shared_ptr<const Snapshot>* of) const {
+  *of = snapshot();
+  return std::make_shared<const std::vector<NameRecord>>((*of)->NameRecordsUnder(line));
+}
+
+void RbacEngine::PruneNameChanges(NameChanges& changes, uint64_t earliest) const {
+  const Snapshot* current = snapshot_.get();
+  for (auto name = changes.names.begin(); name != changes.names.end();) {
+    std::erase_if(name->second, [&](const NameChange& change) {
+      if (change.committed != 0) return change.committed <= earliest;
+      return change.session == 0 && current != nullptr &&
+             NameRecordsOnlyNarrow(*change.before, current->NameRecordsUnder(name->first));
+    });
+    name = name->second.empty() ? changes.names.erase(name) : std::next(name);
+  }
+}
+
+bool RbacEngine::BeginNameChange(NameReader& reader, const ObjectPath& object) {
+  const std::string line = NameLine(object);
+  for (int attempt = 0;; ++attempt) {
+    std::shared_ptr<const Snapshot> read;
+    auto before = NameRecordsNow(line, &read);
+    MutexLock lock(snapshot_mutex_);
+    // The records as they are when the change is noted: read again when a write got in
+    // between (in the end under the lock).
+    if (snapshot_ != read) {
+      if (attempt < 3) continue;
+      before = std::make_shared<const std::vector<NameRecord>>(snapshot_->NameRecordsUnder(line));
+    }
+    auto next = name_changes_ ? std::make_shared<NameChanges>(*name_changes_) : std::make_shared<NameChanges>();
+    auto& changes = next->names[line];
+    if (!changes.empty() && changes.back().committed == 0 && changes.back().session == reader.session) return false;
+    changes.push_back({0, reader.session, std::move(before)});
+    reader.changes.fetch_add(1);
+    SetNameChanges(std::move(next));
+    return true;
+  }
+}
+
+void RbacEngine::CancelNameChange(NameReader& reader, const ObjectPath& object, bool restored) {
+  const std::string line = NameLine(object);
+  {
+    MutexLock lock(snapshot_mutex_);
+    if (!name_changes_) return;
+    auto next = std::make_shared<NameChanges>(*name_changes_);
+    const auto name = next->names.find(line);
+    if (name == next->names.end()) return;
+    const auto change = std::find_if(name->second.rbegin(), name->second.rend(), [&](const NameChange& c) {
+      return c.committed == 0 && c.session == reader.session;
+    });
+    if (change == name->second.rend()) return;
+    reader.changes.fetch_sub(1);
+    if (restored) {
+      name->second.erase(std::next(change).base());
+      if (name->second.empty()) next->names.erase(name);
+    } else {
+      change->session = 0;
+    }
+    SetNameChanges(std::move(next));
+  }
+  if (!restored) {
+    Log(LogLevel::kWarning,
+        "an object's access-control records could not be put back after its statement failed: only the "
+        "administrator uses the name until they give no more than before",
+        {{"object", object.ToString()}});
+  }
+}
+
+void RbacEngine::NameReaderClosed(NameReader& reader) {
+  reader.begin.store(NameReader::kIdle);
+  if (reader.changes.exchange(0) == 0) return;
+  size_t left = 0;
+  {
+    MutexLock lock(snapshot_mutex_);
+    if (!name_changes_) return;
+    auto next = std::make_shared<NameChanges>(*name_changes_);
+    for (auto& [line, changes] : next->names) {
+      for (auto& change : changes) {
+        if (change.committed == 0 && change.session == reader.session) change.session = 0;
+      }
+    }
+    PruneNameChanges(*next, 0);  // those whose records are as before again
+    for (const auto& [line, changes] : next->names) {
+      left += static_cast<size_t>(std::count_if(changes.begin(), changes.end(), [](const NameChange& change) {
+        return change.committed == 0 && change.session == 0;
+      }));
+    }
+    SetNameChanges(std::move(next));
+  }
+  if (left == 0) return;
+  Log(LogLevel::kWarning,
+      "a session ended with access-control records of a statement that neither committed nor was undone: only "
+      "the administrator uses those names until their records give no more than before",
+      {{"names", std::to_string(left)}});
+}
+
+void RbacEngine::NoteNameChange(const ObjectPath& object) {
+  // Every transaction that begins from here on sees the change: it is noted for the ones
+  // that are open.
+  const uint64_t earliest = EarliestNameReader();
+  if (earliest == NameReader::kIdle) return;
+  const std::string line = NameLine(object);
+  for (int attempt = 0;; ++attempt) {
+    std::shared_ptr<const Snapshot> read;
+    auto before = NameRecordsNow(line, &read);
+    MutexLock lock(snapshot_mutex_);
+    if (snapshot_ != read) {
+      if (attempt < 3) continue;
+      before = std::make_shared<const std::vector<NameRecord>>(snapshot_->NameRecordsUnder(line));
+    }
+    auto next = name_changes_ ? std::make_shared<NameChanges>(*name_changes_) : std::make_shared<NameChanges>();
+    next->names[line].push_back({name_sequence_.fetch_add(1) + 1, 0, std::move(before)});
+    SetNameChanges(std::move(next));
+    return;
+  }
+}
+
+void RbacEngine::TransactionEnded(NameReader& reader, bool committed) {
+  const uint64_t begin = reader.begin.exchange(NameReader::kIdle);
+  if (!has_name_changes_.load()) return;
+  const bool changed = committed && reader.changes.load() != 0;
+  // Nothing of its own to commit, and no change was committed since it began: no change was
+  // kept for it.
+  if (!changed && begin >= name_sequence_.load()) return;
+  const uint64_t earliest = EarliestNameReader();
+  MutexLock lock(snapshot_mutex_);
+  if (!name_changes_) return;
+  auto next = std::make_shared<NameChanges>(*name_changes_);
+  if (changed) {
+    reader.changes.store(0);
+    const uint64_t sequence = name_sequence_.fetch_add(1) + 1;
+    for (auto& [line, changes] : next->names) {
+      for (auto& change : changes) {
+        if (change.committed == 0 && change.session == reader.session) change.committed = sequence;
+      }
+    }
+  }
+  PruneNameChanges(*next, earliest);
+  SetNameChanges(std::move(next));
 }
 
 void RbacEngine::PublishServerState(std::shared_ptr<const ServerState> state) {
@@ -938,6 +1117,10 @@ arrow::Status RbacEngine::ForgetObject(const ObjectPath& object, ObjectType type
   return arrow::Status::OK();
 }
 
+ObjectAccessRecords RbacEngine::ObjectAccess(const ObjectPath& object, ObjectType type) const {
+  return ObjectRecords(*snapshot(), object, type);
+}
+
 namespace {
 
 // Whether servers other than this one hold the name on record (Snapshot::holders);
@@ -954,6 +1137,50 @@ bool OthersHold(const Snapshot& snap, const std::string& here, const ObjectPath&
     if (s == here) return false;
     if (!shared) return HolderPersists(s);
     return (unknown_counts || s != kHoldersUnknown) && snap.HolderLive(s);
+  });
+}
+
+// Whether this server is alone on its store and no server but `here` (nor, with `here` empty,
+// this one) has the name on record. Stricter than OthersHold: a server that stopped counts
+// even in memory (a file it had attached may have the object), and so does kHoldersUnknown: a
+// server that has not run since the store began to keep holders may have the object.
+bool NobodyElseHas(const Snapshot& snap, const std::string& here, const ObjectPath& object, ObjectType type) {
+  if (snap.SharedMode()) return false;
+  const auto* servers = snap.HoldersOf(type, object);
+  return servers == nullptr || std::all_of(servers->begin(), servers->end(),
+                                           [&](const std::string& s) { return !here.empty() && s == here; });
+}
+
+// Whether a holder entry (or a conflict) is of the object: a sequence and a table or view may
+// share a name, and an OwnerKey, and are two objects.
+bool SameHeldName(ObjectType a_type, const ObjectPath& a, ObjectType b_type, const ObjectPath& b) {
+  return (a_type == ObjectType::kSequence) == (b_type == ObjectType::kSequence) &&
+         OwnerKey(a_type, a) == OwnerKey(b_type, b);
+}
+
+// The holder entries of a name and (a schema) of everything in it.
+std::vector<NameHolders> HoldersIn(const Snapshot& snap, const ObjectPath& object, ObjectType type) {
+  std::vector<NameHolders> entries;
+  for (const auto& [key, entry] : snap.holders()) {
+    if (OwnerKey(entry.type, entry.object) == OwnerKey(type, object) ||
+        (type != ObjectType::kTrigger && InObject(entry.object, object, type, entry.type == ObjectType::kTrigger))) {
+      entries.push_back(entry);
+    }
+  }
+  return entries;
+}
+
+// Whether the records of a name whose object is not on this server are left over from one that
+// is gone, so that the administrator's new object may have the name (its records forgotten
+// first). A schema's records include what is in it: all of it must be left over. Only the
+// administrator's: that no server has the name on record is no proof that none has the object.
+bool LeftOver(const Snapshot& snap, const Principal& actor, const ObjectPath& object, ObjectType type) {
+  const OwnerRecord* current = type == ObjectType::kTrigger ? snap.FindTriggerOwner(object) : snap.FindOwner(object);
+  if (!actor.superuser || current == nullptr || !NobodyElseHas(snap, "", object, type)) return false;
+  const auto entries = HoldersIn(snap, object, type);
+  return std::all_of(entries.begin(), entries.end(), [&](const NameHolders& entry) {
+    // A trigger goes with its table, whose own entry decides.
+    return entry.type == ObjectType::kTrigger || NobodyElseHas(snap, "", entry.object, entry.type);
   });
 }
 
@@ -1084,7 +1311,7 @@ arrow::Status RbacEngine::ReleaseHere(const ObjectPath& object, ObjectType type,
     MutexLock lock(owed_mutex_);
     const auto before = conflicts_.size();
     std::erase_if(conflicts_, [&](const auto& c) {
-      return OwnerKey(c.second, c.first) == OwnerKey(type, object) ||
+      return SameHeldName(c.second, c.first, type, object) ||
              (type == ObjectType::kSchema && InObject(c.first, object, type));
     });
     if (conflicts_.size() != before) {
@@ -1102,21 +1329,26 @@ arrow::Status RbacEngine::ReleaseHere(const ObjectPath& object, ObjectType type,
     for (const auto& [key, entry] : snap.holders()) {
       const bool inside = type == ObjectType::kSchema
                               ? InObject(entry.object, object, type, entry.type == ObjectType::kTrigger)
-                              : OwnerKey(entry.type, entry.object) == OwnerKey(type, object);
+                              : SameHeldName(entry.type, entry.object, type, object);
       if (!inside) continue;
       below.push_back(&entry);
       if (entry.servers.count(here)) ARROW_RETURN_NOT_OK(txn.RemoveHolder(entry.object, entry.type, here));
     }
-    if (!MayChange(snap, actor, object, type)) return arrow::Status::OK();
+    // Someone else's name: only when its object was here, and is gone everywhere.
+    if (!MayChange(snap, actor, object, type) && (absent_here || !NobodyElseHas(snap, here, object, type))) {
+      return arrow::Status::OK();
+    }
     auto others_hold = [&](const ObjectPath& path, ObjectType t) { return OthersHold(snap, here, path, t, absent_here); };
     if (type != ObjectType::kSchema) {
       if (others_hold(object, type)) return arrow::Status::OK();
       forgot = true;
       ARROW_RETURN_NOT_OK(RemoveObject(txn, snap, object, type));
-      return txn.ForgetHolders(object, type);
+      // (A table of a dropped sequence's name keeps its own.)
+      return below.empty() ? arrow::Status::OK() : txn.ForgetHolders(object, type);
     }
     // A schema: what another server still holds in it keeps its records, and so does what
-    // another principal owns in it when its owner (not the administrator) drops it; while any
+    // another principal owns in it when its owner (not the administrator) drops it, unless this
+    // server is alone and nobody else has it on record (it went with the schema); while any
     // of that stays, so do the schema's own records (its owner makes it again as hers).
     std::vector<std::pair<ObjectPath, bool>> kept;  // path, a schema
     for (const NameHolders* entry : below) {
@@ -1127,6 +1359,7 @@ arrow::Status RbacEngine::ReleaseHere(const ObjectPath& object, ObjectType type,
       for (const auto& owner : snap.owners()) {
         if (owner.type == ObjectType::kTrigger || SamePath(owner.object, object)) continue;
         if (!InObject(owner.object, object, ObjectType::kSchema) || snap.IsOwner(actor, owner)) continue;
+        if (!absent_here && NobodyElseHas(snap, here, owner.object, owner.type)) continue;
         kept.emplace_back(owner.object, owner.type == ObjectType::kSchema);
       }
     }
@@ -1172,9 +1405,10 @@ bool NoRecords(const ObjectAccessRecords& records) {
   return records.grants.empty() && records.owners.empty() && records.policies.empty() && records.masks.empty();
 }
 
-// Why a name another server's object may have is not taken (ClaimPerServerName): a refusal,
-// naming who owns the name and the way to free it.
-std::string HeldElsewhere(const Snapshot& snap, const ObjectPath& object, ObjectType type) {
+// Why a name with another principal's records is not taken (ClaimPerServerName): a refusal,
+// naming who owns the name and the way to free it. Other servers are named only when one may
+// have the object. `here`: this server, as the holder of names in the object's catalog.
+std::string HeldElsewhere(const Snapshot& snap, const std::string& here, const ObjectPath& object, ObjectType type) {
   const OwnerRecord* current = type == ObjectType::kTrigger ? snap.FindTriggerOwner(object) : snap.FindOwner(object);
   std::string who = "another principal";
   if (current != nullptr && current->owner_kind == OwnerKind::kUser) {
@@ -1186,6 +1420,19 @@ std::string HeldElsewhere(const Snapshot& snap, const ObjectPath& object, Object
     who = "the administrator";
   }
   const std::string kind = type == ObjectType::kSchema ? "SCHEMA" : type == ObjectType::kView ? "VIEW" : "TABLE";
+  if (NobodyElseHas(snap, here, object, type)) {
+    std::string drop = "DROP " + kind + " IF EXISTS " + object.ToString();
+    if (type == ObjectType::kTrigger && !object.schema_path.empty()) {  // under its table's name
+      ObjectPath table = object;
+      table.object_name = table.schema_path.back();
+      table.schema_path.pop_back();
+      drop = "DROP TRIGGER " + object.object_name + " ON " + table.ToString();
+    }
+    return "Hardcharger blocked this statement: the name " + object.ToString() + " belongs to an object " + who +
+           " owns (its owner, grants and policies are kept for that object); choose another name, or have " +
+           (who == "the administrator" ? "an administrator" : "its owner or an administrator") + " drop it (" + drop +
+           "), and commit the drop before making the name again";
+  }
   std::string holders;
   if (const auto* servers = snap.HoldersOf(type, object)) {
     for (const auto& s : *servers) {
@@ -1206,7 +1453,8 @@ std::string HeldElsewhere(const Snapshot& snap, const ObjectPath& object, Object
 bool RbacEngine::store_shared_by_servers() const { return store_->shared_by_servers(); }
 
 std::string RbacEngine::NameHeldMessage(const ObjectPath& object, ObjectType type) const {
-  return HeldElsewhere(*snapshot(), object, type);
+  const auto snap = snapshot();
+  return HeldElsewhere(*snap, HolderHere(*snap, object.catalog), object, type);
 }
 
 arrow::Status RbacEngine::ReconcileHeldNames(const std::vector<HeldObject>& objects,
@@ -1450,6 +1698,11 @@ std::vector<std::pair<ObjectPath, ObjectType>> RbacEngine::HeldNameConflicts() c
   return conflicts_;
 }
 
+bool RbacEngine::CatalogListed(const std::string& catalog) const {
+  MutexLock lock(owed_mutex_);
+  return unlisted_catalogs_.count(FoldIdentifier(catalog)) == 0;
+}
+
 void RbacEngine::NoteCleanupOwed(const ObjectPath& object, ObjectType type) {
   MutexLock lock(owed_mutex_);
   owed_cleanups_.emplace_back(object, type);
@@ -1470,13 +1723,16 @@ void RbacEngine::CleanupDone(const ObjectPath& object, ObjectType type) {
 }
 
 arrow::Result<RbacEngine::PerServerName> RbacEngine::ClaimPerServerName(const ObjectPath& object, ObjectType type,
-                                                                         const Principal& owner, bool rules_only,
-                                                                         const std::string& definition_hash,
-                                                                         std::optional<OwnerRecord>* previous,
-                                                                         bool* held_added) {
+                                                                        const Principal& owner, bool rules_only,
+                                                                        const std::string& definition_hash,
+                                                                        std::optional<OwnerRecord>* previous,
+                                                                        bool* held_added,
+                                                                        std::optional<ObjectAccessRecords>* replaced) {
   PerServerName outcome = PerServerName::kNew;
+  const bool listed = CatalogListed(object.catalog);
   ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& snap) -> arrow::Status {
     if (held_added) *held_added = false;
+    if (replaced) replaced->reset();
     // In the same store transaction as the records: this server holds the name from the
     // moment they are its object's.
     const std::string here = HolderHere(snap, object.catalog);
@@ -1505,18 +1761,35 @@ arrow::Result<RbacEngine::PerServerName> RbacEngine::ClaimPerServerName(const Ob
     record.definition_hash = definition_hash;
     // A schema's records include what is in it: a schema name with records below it (another
     // user's table in it, here or on another server) is never a new name to a user.
-    if (NoRecords(ObjectRecords(snap, object, type)) && (owner.superuser || !OthersHold(snap, here, object, type, true))) {
+    ObjectAccessRecords records = ObjectRecords(snap, object, type);
+    if (NoRecords(records) && (owner.superuser || !OthersHold(snap, here, object, type, true))) {
       outcome = PerServerName::kNew;
       if (!rules_only) ARROW_RETURN_NOT_OK(txn.UpsertOwner(record));
       return hold();
     }
     const OwnerRecord* current = type == ObjectType::kTrigger ? snap.FindTriggerOwner(object) : snap.FindOwner(object);
+    // Another principal's records with no object left anywhere: all of them go, in this
+    // transaction, before the new object can meet them.
+    const bool own =
+        current != nullptr && (owner.superuser ? current->owner_kind == OwnerKind::kSystem
+                                               : !rules_only && current->owner_kind == OwnerKind::kUser &&
+                                                     !owner.user_id.empty() && current->owner_id == owner.user_id);
+    if (!own && listed && LeftOver(snap, owner, object, type)) {
+      records.holders = HoldersIn(snap, object, type);
+      ARROW_RETURN_NOT_OK(RemoveObject(txn, snap, object, type));
+      for (const auto& entry : records.holders) ARROW_RETURN_NOT_OK(txn.ForgetHolders(entry.object, entry.type));
+      if (!rules_only) ARROW_RETURN_NOT_OK(txn.UpsertOwner(record));
+      if (replaced) *replaced = std::move(records);
+      if (held_added) *held_added = true;
+      outcome = PerServerName::kNew;
+      return txn.AddHolder(object, type, here);
+    }
     // The administrator's object of that name (or records nobody owns): the administrator's
     // new object is that object, as the joining node's CREATE SCHEMA of a schema the cluster
     // already has. Never a name another principal owns: the new object would be theirs.
     if (owner.superuser) {
       if (current != nullptr && current->owner_kind != OwnerKind::kSystem) {
-        return arrow::Status::Invalid(HeldElsewhere(snap, object, type));
+        return arrow::Status::Invalid(HeldElsewhere(snap, here, object, type));
       }
       outcome = PerServerName::kKept;
       return hold();
@@ -1528,17 +1801,19 @@ arrow::Result<RbacEngine::PerServerName> RbacEngine::ClaimPerServerName(const Ob
       ARROW_RETURN_NOT_OK(txn.UpsertOwner(record));
       return hold();
     }
-    return arrow::Status::Invalid(HeldElsewhere(snap, object, type));
+    return arrow::Status::Invalid(HeldElsewhere(snap, here, object, type));
   }));
   ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
   Publish(std::move(fresh));
   return outcome;
 }
 
-arrow::Status RbacEngine::CopyObjectAccess(const ObjectPath& object, ObjectType type,
-                                      const ObjectPath& destination, ObjectAccessRecords* previous, bool held_elsewhere) {
+arrow::Status RbacEngine::CopyObjectAccess(const ObjectPath& object, ObjectType type, const ObjectPath& destination,
+                                           ObjectAccessRecords* previous, bool held_elsewhere, const Principal* actor) {
+  const bool listed = CatalogListed(destination.catalog);
   ARROW_RETURN_NOT_OK(store_->Mutate([&](StoreTransaction& txn, const Snapshot& snap) {
-    if (held_elsewhere && !NoRecords(ObjectRecords(snap, destination, type))) {
+    ObjectAccessRecords there = ObjectRecords(snap, destination, type);
+    if (held_elsewhere && !NoRecords(there)) {
       // Records there of this same object (a prepared rename installs them before it runs
       // and again when it does) are its own; anything else belongs to another object.
       const OwnerRecord* from = nullptr;
@@ -1549,10 +1824,15 @@ arrow::Status RbacEngine::CopyObjectAccess(const ObjectPath& object, ObjectType 
         if (SamePath(owner.object, destination)) to = &owner;
       }
       if (from == nullptr || to == nullptr || from->owner_kind != to->owner_kind || from->owner_id != to->owner_id) {
-        return arrow::Status::Invalid(HeldElsewhere(snap, destination, type));
+        // Records with no object left anywhere go first, as for a new object.
+        if (actor == nullptr || !listed || !LeftOver(snap, *actor, destination, type)) {
+          return arrow::Status::Invalid(HeldElsewhere(snap, HolderHere(snap, destination.catalog), destination, type));
+        }
+        there.holders = HoldersIn(snap, destination, type);
+        for (const auto& entry : there.holders) ARROW_RETURN_NOT_OK(txn.ForgetHolders(entry.object, entry.type));
       }
     }
-    if (previous) *previous = ObjectRecords(snap, destination, type);
+    if (previous) *previous = std::move(there);
     // Install the destination's protections before DuckDB exposes the new name.
     // Keep the source protected until the rename commits (other transactions can
     // still see it). A failed statement removes only the destination copy.
@@ -1600,6 +1880,10 @@ arrow::Status RbacEngine::RestoreObjectAccess(const ObjectPath& object, ObjectTy
     for (const auto& owner : records.owners) ARROW_RETURN_NOT_OK(txn.UpsertOwner(owner));
     for (const auto& policy : records.policies) ARROW_RETURN_NOT_OK(txn.UpsertRowPolicy(policy));
     for (const auto& mask : records.masks) ARROW_RETURN_NOT_OK(txn.SetMaskBinding(mask, false));
+    for (const auto& entry : records.holders) {
+      ARROW_RETURN_NOT_OK(txn.ForgetHolders(entry.object, entry.type));
+      for (const auto& server : entry.servers) ARROW_RETURN_NOT_OK(txn.AddHolder(entry.object, entry.type, server));
+    }
     return arrow::Status::OK();
   }));
   ARROW_ASSIGN_OR_RAISE(auto fresh, store_->Load());
@@ -3468,6 +3752,23 @@ arrow::Result<CommandResult> RbacEngine::Execute(const RbacCommand& command, con
                              entry.servers.count(HolderHere(*snap, entry.object.catalog)) ? "held"
                              : conflict && actor.superuser             ? "conflict"
                                                                        : ""});
+    }
+    // Names with an owner that no server has on record (what a dropped object, or one an
+    // in-memory catalog lost at a restart, left behind): RELEASE NAME frees them.
+    if (store_shared_by_servers()) {
+      for (const auto& owner : snap->owners()) {
+        if (snap->HoldersOf(owner.type, owner.object) != nullptr) continue;
+        if (!actor.superuser && !snap->IsOwner(actor, owner)) continue;
+        // Holders are kept for a catalog each server has its own copy of only.
+        const auto info = CatalogInfoOf(owner.object.catalog);
+        if (info && (info->cls == CatalogClass::kService || info->cls == CatalogClass::kSession)) continue;
+        if (std::any_of(conflicts.begin(), conflicts.end(), [&](const auto& k) {
+              return OwnerKey(k.second, k.first) == OwnerKey(owner.type, owner.object);
+            })) {
+          continue;
+        }
+        result.rows.push_back({owner.object.ToString(), HolderTypeName(owner.type), owner_name(&owner), "", ""});
+      }
     }
     // Conflicts whose name has no holders entry left (released meanwhile) still show.
     for (const auto& [object, type] : conflicts) {

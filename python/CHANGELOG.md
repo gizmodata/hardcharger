@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.15.2] - 2026-12-21
+
+- Downloads Hardcharger server 2.15.2 by default. The server frees the name of an object dropped by a user other than its owner, and the web UI's Server Configuration and Cluster pages recover from ended sessions.
+
 ## [2.15.1] - 2026-12-15
 
 - Downloads Hardcharger server 2.15.1 by default. The server improves distributed query scheduling and accepts DuckDB startup settings in the configuration file, environment and command line.

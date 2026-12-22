@@ -1593,13 +1593,14 @@ void SessionGuard::CheckBeforeBind(std::string_view sql, const boost::json::valu
     return;  // DuckDB reports what it makes of the text when it runs it
   }
   auto engine = owner_.engine_;
-  auto snapshot = engine->snapshot();
   auto state = StateOf(connection_);
   if (!state) {
     throw Error(ErrorCode::kPermissionDenied,
                 "Hardcharger blocked this statement: the session has no access-control state",
                 "42501");
   }
+  // As the session's open transaction reads it, or one that begins with this statement.
+  auto snapshot = state->SnapshotOf(*engine, /*in_transaction=*/false);
   const Principal principal = state->principal();
   // A session that said SET ROLE SYSTEM ADMIN and no longer holds it runs nothing until it
   // says RESET ROLE: said here, before the gate would name a system privilege it lacks.
@@ -1619,8 +1620,11 @@ void SessionGuard::CheckBeforeBind(std::string_view sql, const boost::json::valu
   const bool restricted = snapshot->RestrictsCatalogs(principal);
   if (!principal.superuser) {
     resolver.emplace(*dd::capiv2::Convert(connection_));
-    named_table = [&](const std::vector<std::string>& parts, bool described) {
+    named_table = [&](const std::vector<std::string>& parts, bool described, bool versioned) {
       if (!restricted && !described) return;
+      // A description of another version of a table shows that version's columns: only of a
+      // name whose records are that table's (enforcement.hpp, LakeNameKeptOneObject).
+      const bool other_version = versioned && described && !principal.superuser && !principal.catalog_rules;
       auto hidden = [&](const std::string& catalog) {
         if (snapshot->CatalogVisible(principal, catalog)) return false;
         // A catalog_access refusal says so; only the server's
@@ -1642,12 +1646,32 @@ void SessionGuard::CheckBeforeBind(std::string_view sql, const boost::json::valu
         }
       }
       auto resolved = resolver->ResolveObject(QualifiedName{parts});
-      if (!resolved.ok()) return;  // DuckDB reports what it makes of the name
+      if (!resolved.ok()) {
+        if (other_version) {
+          throw Error(ErrorCode::kPermissionDenied,
+                      "Hardcharger blocked this statement: a version of a table that is not there now is "
+                      "described by an administrator only",
+                      "42501");
+        }
+        return;  // DuckDB reports what it makes of the name
+      }
       if (restricted && hidden(resolved->path.catalog)) {
         throw Error(ErrorCode::kPermissionDenied, HiddenObjectMessage(identity_.user_name),
                     "42501");
       }
       if (!described) return;
+      if (other_version) {
+        auto& db = *dd::capiv2::Convert(connection_)->context->db;
+        if (IsDuckLakeCatalog(db, resolved->path.catalog) &&
+            (snapshot->ChangedInTransaction(resolved->path) ||
+             !LakeNameKeptOneObject(
+                 db, resolved->path.catalog,
+                 resolved->path.schema_path.empty() ? std::string() : resolved->path.schema_path.back(),
+                 resolved->path.object_name))) {
+          throw Error(ErrorCode::kPermissionDenied,
+                      "Hardcharger blocked this statement: " + OtherLakeVersionRefusal(resolved->path), "42501");
+        }
+      }
       const std::string what = (resolved->type == ObjectType::kView ? "view " : "table ") +
                                resolved->path.ToString();
       if (!snapshot->ObjectListed(principal, resolved->path)) {
@@ -2392,7 +2416,7 @@ std::shared_ptr<arrow::RecordBatchReader> SessionGuard::Metadata(
   using Kind = chargewire::MetadataKind;
   RbacSessionState::BypassScope internal(ContextOf(connection_));
   const Principal principal = state->principal();
-  auto snapshot = owner_.engine_->snapshot();
+  auto snapshot = state->SnapshotOf(*owner_.engine_, /*in_transaction=*/false);
   // Table types and data types name no object: everyone sees all of them.
   if (principal.superuser || kind == Kind::kTableTypes || kind == Kind::kTypeInfo) {
     return run(filter);

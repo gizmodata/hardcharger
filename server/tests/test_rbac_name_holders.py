@@ -188,7 +188,8 @@ def test_a_restarted_server_stops_holding_names_it_lost(launcher, pg_store):
     a.stop()
     a2 = launcher.start(env=env, port=port)  # the same holder (host and port)
     admin2 = a2.admin()
-    assert "memory.s.t" not in holders(admin2, "t")
+    row = holders(admin2, "t")["memory.s.t"]  # on record, bob's, held by nobody
+    assert (row["owner"], row["holders"], row["on_this_server"]) == ("bob", "", "")
     admin2.execute(sql="DROP TABLE IF EXISTS memory.s.t")  # nobody holds it: freed
     assert grants(admin2, "t") == []
 

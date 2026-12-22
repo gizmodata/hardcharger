@@ -7,8 +7,29 @@ own changelog in `python/CHANGELOG.md`.
 
 ## [Unreleased]
 
+## [2.15.2] - 2026-12-21
+
+### Changed
+
+- Access control follows an object more closely when it is dropped, replaced or renamed while
+  other transactions are open. A statement may be refused with a message that says to run it
+  again in a new transaction. After a DuckLake table is dropped, renamed or replaced
+  (`CREATE OR REPLACE TABLE` included), only an administrator reads the older versions of
+  its name (`AT (VERSION => ...)`); tables that were never replaced are read at any version
+  as before. See "Object lifetimes and access-control records" in the README.
+
 ### Fixed
 
+- **Access control on PostgreSQL:** on a server alone on its access-control store, a table,
+  view or schema dropped by a user who isn't its owner (with the `DROP` privilege) no longer
+  leaves its name blocked for everyone but that owner. A name 2.15 left blocked is free
+  once an administrator makes the object again; the new object has none of the old owner,
+  grants, row policies or masks. A name recorded before 2.15 still needs an administrator's
+  `RELEASE NAME` (or `DROP ... IF EXISTS`). With other servers on the store, or a
+  stopped one whose database file has the name, the records are kept as before.
+  `SHOW NAME HOLDERS` also lists owned names that no server has, and the refusal mentions
+  other servers only when one may have the name.
+  [#154](https://github.com/gizmodata/hardcharger/issues/154)
 - The **Cluster** page waits for a status query in flight before it closes its session
   on Refresh or after writing the TPC-H sample. Before, it closed the session under
   the running query, and the browser logged the cut-off response as an error

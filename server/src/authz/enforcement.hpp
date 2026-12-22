@@ -81,7 +81,21 @@ struct RecordedOwnership {
   std::optional<ObjectAccessRecords> previous_access;  // fresh name or rename destination, including policies
   bool held = false;  // this server became a holder of the name (Snapshot::holders): no longer, if undone
   bool keep_records = false;  // only `held` is undone (the records were kept as they were)
+  // Set: no record, but the name change begun for the statement (RbacEngine::BeginNameChange),
+  // cancelled if the statement fails.
+  std::shared_ptr<RbacEngine::NameReader> name_change = nullptr;
 };
+
+// Is `name` in `schema` of DuckLake catalog `lake` a table or view now, and has it been that
+// one, and `schema` one schema, in every version the lake still keeps? The grants, owner and policies recorded under
+// a name are those of the object the name is now, so only such a name is read at another
+// version of the lake by anyone but an administrator. Asked of the lake's metadata on a
+// connection of the server's own. False when it cannot be told.
+bool LakeNameKeptOneObject(duckdb::DatabaseInstance& db, const std::string& lake, const std::string& schema,
+                           const std::string& name);
+// Is attached catalog `catalog` a DuckLake (also when that cannot be told)?
+bool IsDuckLakeCatalog(duckdb::DatabaseInstance& db, const std::string& catalog);
+std::string OtherLakeVersionRefusal(const ObjectPath& path);
 
 // A DuckLake attached through a secret (duckdb_databases() shows no path): whether its
 // metadata catalog is a database every server may reach (PostgreSQL, MySQL, object storage).
@@ -93,6 +107,12 @@ std::string SharedLakePath(const std::string& key);
 class RbacSessionState : public duckdb::ClientContextState {
  public:
   RbacSessionState(std::shared_ptr<RbacEngine> engine, Principal principal);
+  ~RbacSessionState() override;
+
+  // The engine's snapshot as this session's transaction reads it: a name whose records moved
+  // to an object the transaction does not see gives it nothing (Snapshot::Superseded).
+  // `in_transaction`: false where no transaction may be open (then: as one that begins now).
+  std::shared_ptr<const Snapshot> SnapshotOf(RbacEngine& engine, bool in_transaction = true) const;
 
   // Who the session acts as now. A copy: SET ROLE may change it between statements. A
   // session that said SET ROLE SYSTEM ADMIN acts as the administrator (a superuser that
@@ -262,6 +282,8 @@ class RbacSessionState : public duckdb::ClientContextState {
   void CompleteOwnership(duckdb::ClientContext& context, const std::vector<PendingOwnership>& changes,
                          const std::vector<RecordedOwnership>& recorded);
   bool updating_metadata() const { return updating_metadata_.load(); }
+  void QueryBegin(duckdb::ClientContext& context) override;
+  void TransactionBegin(duckdb::MetaTransaction&, duckdb::ClientContext&) override;
   void TransactionCommit(duckdb::MetaTransaction&, duckdb::ClientContext&) override;
   void TransactionRollback(duckdb::MetaTransaction&, duckdb::ClientContext&) override;
 
@@ -313,6 +335,8 @@ class RbacSessionState : public duckdb::ClientContextState {
   // The session's own thread's (DuckDB's transaction callbacks), so not under mutex_.
   std::vector<PendingOwnership> transaction_ownership_;
   std::vector<RecordedOwnership> transaction_recorded_;
+  // This session among the names whose records moved (RbacEngine::NameReader).
+  const std::shared_ptr<RbacEngine::NameReader> name_reader_;
 };
 
 // The system privilege that lets a store user past the admin command gate for
@@ -337,10 +361,12 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
 // Fails with the store's error, having undone what it recorded.
 // `dropped_here`: what this session's open transaction dropped on this server (its records are
 // forgotten at the commit): a name in it is this server's to reuse, not another server's.
+// `reader`: the session, among the names whose records moved: each name is noted as changed
+// by its transaction before its records are written (RbacEngine::BeginNameChange).
 arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal,
-                                  std::vector<PendingOwnership>& changes,
-                                  std::vector<RecordedOwnership>& undo,
-                                  const std::vector<PendingOwnership>* dropped_here = nullptr);
+                                  std::vector<PendingOwnership>& changes, std::vector<RecordedOwnership>& undo,
+                                  const std::vector<PendingOwnership>* dropped_here = nullptr,
+                                  const std::shared_ptr<RbacEngine::NameReader>& reader = nullptr);
 
 // The statement failed: puts back what RecordCreatedOwners replaced (best effort, logged).
 void UndoRecordedOwners(RbacEngine& engine, const std::vector<RecordedOwnership>& undo);

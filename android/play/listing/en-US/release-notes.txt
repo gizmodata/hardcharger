@@ -1,1 +1,1 @@
-Hardcharger 2.15.1 includes Hardcharger Engine 2.0.5 and fixes for query processing and access control. The Android app continues to run the server locally on your device.
+Hardcharger 2.15.2 includes fixes for access control and for the web UI's Server Configuration and Cluster pages. The Android app continues to run the server locally on your device.

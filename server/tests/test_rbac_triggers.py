@@ -346,7 +346,7 @@ def test_an_administrator_replacing_a_users_trigger_makes_it_run_with_the_writer
             # On a store servers may share, the trigger's name is the administrator's now: only
             # its owner (or an administrator) may replace it, so the administrator gives it back.
             expect_blocked(client=mia, sql=LOG_ORDERS.replace("CREATE TRIGGER", "CREATE OR REPLACE TRIGGER"),
-                           why="sharing this access-control store")
+                           why="belongs to an object the administrator owns")
             expect_allowed(client=admin, sql="DROP TRIGGER log_orders ON app.orders")
             expect_allowed(client=mia, sql=LOG_ORDERS)
         else:
@@ -1011,15 +1011,10 @@ def test_only_a_trigger_an_administrator_made_vouches(admin, mia, wes, server):
             expect_blocked(client=mia, sql=f"CREATE OR REPLACE TRIGGER box_del {trigger}", why=ONLY_OWNER)
             # ... and what she makes on her own table is hers: it answers with her rights.
             expect_allowed(client=admin, sql="ALTER TABLE dr_tk.box OWNER TO mia")
-            if STORE_KIND == "postgres":
-                # On a store servers may share, the trigger's name stays the administrator's:
-                # mia's replace, or her create after her own drop, is refused ...
-                for sql in takeover:
-                    if sql.startswith("DROP"):
-                        expect_allowed(client=mia, sql=sql)
-                    else:
-                        expect_blocked(client=mia, sql=sql, why="sharing this access-control store")
-                # ... until the administrator frees it; then what she makes is hers.
+            if STORE_KIND == "postgres" and len(takeover) == 1:
+                # On a store servers may share, the trigger there stays the administrator's: mia's
+                # replace is refused until it is dropped; then what she makes is hers.
+                expect_blocked(client=mia, sql=takeover[0], why="DROP TRIGGER box_del ON")
                 expect_allowed(client=admin, sql="DROP TRIGGER IF EXISTS box_del ON dr_tk.box")
                 make(client=mia, statements=[f"CREATE TRIGGER box_del {trigger}"])
             else:

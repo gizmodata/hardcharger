@@ -57,7 +57,8 @@ struct StorageUse {
   bool directory = false;  // writes (or reads) a directory of files
   bool own_client = false;  // delta_*() / iceberg_*(): reads what its table's metadata names (paths unknown)
 };
-using NamedTableCallback = std::function<void(const std::vector<std::string>&, bool described)>;
+// `versioned`: the reference names a version to read (AT (VERSION => ...), AT (TIMESTAMP => ...)).
+using NamedTableCallback = std::function<void(const std::vector<std::string>&, bool described, bool versioned)>;
 using TableFunctionCallback =
     std::function<std::optional<std::vector<PathArgument>>(const std::vector<std::string>&)>;
 // Resolve only actual bind values; never evaluate a SQL expression to discover a path.

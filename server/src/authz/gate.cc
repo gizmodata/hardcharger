@@ -287,13 +287,13 @@ class Walker {
     Flag(category);
   }
 
-  void NamedTable(const dd::QualifiedName& name) {
+  void NamedTable(const dd::QualifiedName& name, bool versioned = false) {
     if (!named_table_ || name.Path().empty()) return;
     std::vector<std::string> parts;
     for (const auto& part : name.Path()) {
       if (!Str(part).empty()) parts.push_back(Str(part));
     }
-    if (!parts.empty()) named_table_(parts, describing_ > 0);
+    if (!parts.empty()) named_table_(parts, describing_ > 0, versioned);
   }
 
   std::optional<std::string> violation;
@@ -485,7 +485,7 @@ class Walker {
             Flag("query_table() of a name that does not parse");
             return;
           }
-          if (named_table_ && !parts.empty()) named_table_(parts, false);
+          if (named_table_ && !parts.empty()) named_table_(parts, false, false);
         }
         if (violation) return;
       }
@@ -577,7 +577,7 @@ class Walker {
                 "reading files and URLs via FROM '" + Str(name.Name()) + "'");
         return;
       }
-      NamedTable(name);
+      NamedTable(name, ref.Cast<dd::BaseTableRef>().at_clause != nullptr);
     } else if (ref.type == dd::TableReferenceType::SHOW_REF) {
       // DESCRIBE / SHOW / SUMMARIZE: of a query, or of a table by name.
       auto& show = ref.Cast<dd::ShowRef>();
