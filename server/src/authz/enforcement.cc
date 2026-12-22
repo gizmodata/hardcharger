@@ -64,6 +64,7 @@
 #include <duckdb/planner/operator/logical_vacuum.hpp>
 #include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
 #include <duckdb/planner/planner_extension.hpp>
+#include <duckdb/transaction/meta_transaction.hpp>
 #include <functional>
 #include <map>
 #include <set>
@@ -406,6 +407,68 @@ bool LakeMetadataShared(dd::ClientContext& context, const std::string& catalog) 
   } catch (...) {
     return false;  // can't tell: this server's own (the stricter rules)
   }
+}
+
+namespace {
+
+std::string SqlText(const std::string& text) {
+  std::string literal = "'";
+  for (const char c : text) literal += c == '\'' ? std::string("''") : std::string(1, c);
+  return literal + "'";
+}
+
+}  // namespace
+
+bool LakeNameKeptOneObject(dd::DatabaseInstance& db, const std::string& lake, const std::string& schema,
+                           const std::string& name) {
+  try {
+    std::string meta = "\"";
+    for (const char c : "__ducklake_metadata_" + lake) meta += c == '"' ? std::string("\"\"") : std::string(1, c);
+    meta += "\"";
+    const std::string in_schema = " o JOIN " + meta +
+                                  ".ducklake_schema s ON s.schema_id = o.schema_id WHERE "
+                                  "lower(s.schema_name) = lower(" +
+                                  SqlText(schema) + ") AND lower(o.";
+    // A connection of the server's own: the statement being checked takes no part in it.
+    dd::Connection connection(db);
+    auto result = connection.Query(
+        "SELECT CASE WHEN (SELECT count(*) FROM " + meta + ".ducklake_table" + in_schema + "table_name) = lower(" +
+        SqlText(name) + ") AND o.end_snapshot IS NULL AND s.end_snapshot IS NULL) + (SELECT count(*) FROM " + meta +
+        ".ducklake_view" + in_schema + "view_name) = lower(" + SqlText(name) +
+        ") AND o.end_snapshot IS NULL AND s.end_snapshot IS NULL) = 1 THEN (SELECT count(DISTINCT schema_id) FROM " +
+        meta + ".ducklake_schema WHERE lower(schema_name) = lower(" + SqlText(schema) +
+        ")) + (SELECT count(DISTINCT o.table_id) FROM " + meta + ".ducklake_table" + in_schema +
+        "table_name) = lower(" + SqlText(name) + ")) + (SELECT count(DISTINCT o.view_id) FROM " + meta +
+        ".ducklake_view" + in_schema + "view_name) = lower(" + SqlText(name) + ")) ELSE 0 END");
+    if (!result || result->HasError() || ddb::ResultRowCount(*result) != 1) return false;
+    const dd::Value objects = ddb::ResultValue(*result, 0, 0);
+    // There now, and one schema and one table or view all along.
+    return !objects.IsNull() && objects.GetValue<int64_t>() == 2;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool IsDuckLakeCatalog(dd::DatabaseInstance& db, const std::string& catalog) {
+  try {
+    dd::Connection connection(db);
+    auto result = connection.Query("SELECT count(*) FROM duckdb_databases() WHERE lower(database_name) = lower(" +
+                                   SqlText(catalog) + ") AND lower(type) <> 'ducklake'");
+    if (!result || result->HasError() || ddb::ResultRowCount(*result) != 1) return true;
+    const dd::Value others = ddb::ResultValue(*result, 0, 0);
+    return others.IsNull() || others.GetValue<int64_t>() != 1;  // not told to be something else
+  } catch (...) {
+    return true;
+  }
+}
+
+std::string OtherLakeVersionRefusal(const ObjectPath& path) {
+  return "the version of " + path.ToString() +
+         " this statement reads is not the one the name's access-control "
+         "records are for: the name has been more than one table, view or schema in the versions DuckLake catalog " +
+         path.catalog +
+         " keeps (or that could not be told), and an older version of such a name is read by an "
+         "administrator only";
 }
 
 std::string SharedLakePath(const std::string& key) { return "ducklake:shared-metadata:" + key; }
@@ -1343,6 +1406,7 @@ class PlanChecker {
       }
       return;
     }
+    RequireNamedVersion(*table);
     std::vector<std::string> columns;
     for (const auto& index : get.GetColumnIds()) {
       if (index.IsRowIdColumn() || index.IsVirtualColumn() || index.IsEmptyColumn()) continue;
@@ -1573,6 +1637,33 @@ class PlanChecker {
                                         creating_view_ + " reads more: " + what);
   }
 
+  // The name's records are those of another object than the one this transaction sees
+  // (Snapshot::Superseded): nothing they say is for it. Inside a view that reads with its
+  // owner's rights the name is not said (the caller may not know what the view reads).
+  [[noreturn]] void DenyReplaced(const ObjectPath& path) {
+    const std::string why =
+        " was dropped, replaced or renamed by a transaction this one does not see (one that is not committed "
+        "yet, or that committed after this transaction began), so its access-control records are not those of "
+        "the object this transaction sees: run the statement again in a new transaction, once the other one has "
+        "ended";
+    if (in_owned_view_) {
+      Deny(principal_, "the view " + owned_view_ + " cannot be read in this transaction: an object it reads" + why);
+    }
+    Deny(principal_, path.ToString() + why);
+  }
+  // Snapshot::Check for a statement's own request: a superseded name ends the statement,
+  // saying so.
+  AccessDecision Checked(const Principal& who, const AccessRequest& request) {
+    AccessDecision decision = snapshot_.Check(who, request);
+    if (decision.superseded) DenyReplaced(request.object);
+    return decision;
+  }
+  // Before a right taken from an owner record without Check.
+  void RequireCurrent(const ObjectPath& path) {
+    if (!principal_.superuser && !principal_.catalog_rules && snapshot_.Superseded(path, &principal_))
+      DenyReplaced(path);
+  }
+
   void RequireObject(const ObjectPath& path, ObjectType type, Privilege privilege,
                      std::vector<std::string> columns) {
     RequireVisible(path.catalog);
@@ -1607,7 +1698,7 @@ class PlanChecker {
     }
     for (size_t i = 0; i < rights_.size(); ++i) {
       const auto& rights = rights_[i];
-      auto decision = snapshot_.Check(rights.principal, request);
+      auto decision = Checked(rights.principal, request);
       // The Ranger audit records the decision that settled it: the refusal, or the last allow.
       if (!decision.allowed || i + 1 == rights_.size()) NoteRangerDecision(request, decision, rights.owner_of_view);
       if (decision.allowed) continue;
@@ -1892,6 +1983,31 @@ class PlanChecker {
     NoteAccess("CHECKPOINT of DuckLake catalog " + catalog, {});
   }
 
+  // A DuckLake table read at another version of the lake than the transaction's (AT (VERSION
+  // => ...), AT (TIMESTAMP => ...)): the grants, owner and policies recorded under its name
+  // are those of the table the name is now. The read goes on when that is the table bound
+  // (the versions share it), or when the name is a table now and has been that one table of
+  // one schema in every version the lake keeps; a name that has been more than one object, is
+  // not there now or was changed by this transaction is read at its older versions by an
+  // administrator only.
+  void RequireNamedVersion(dd::TableCatalogEntry& table) {
+    if (principal_.catalog_rules || OnlySuperusers()) return;
+    auto& catalog = table.ParentCatalog();
+    if (dd::StringUtil::Lower(compat::Str(catalog.GetCatalogType())) != "ducklake") return;
+    const ObjectPath path = PathOf(table);
+    std::vector<std::string> parts{path.catalog};
+    parts.insert(parts.end(), path.schema_path.begin(), path.schema_path.end());
+    parts.push_back(path.object_name);
+    const auto now = LookUp(context_, dd::CatalogType::TABLE_ENTRY, parts);
+    if (now && now.get() == &table) return;
+    if (now && !snapshot_.ChangedInTransaction(path) &&
+        LakeNameKeptOneObject(*context_.db, compat::Str(catalog.GetName()), compat::Str(table.ParentSchema().name),
+                              compat::Str(table.name))) {
+      return;
+    }
+    Deny(principal_, OtherLakeVersionRefusal(path));
+  }
+
   bool OnlySuperusers() const {
     for (const auto& rights : rights_) {
       if (!rights.principal.superuser) return false;
@@ -2045,7 +2161,7 @@ class PlanChecker {
     AccessRequest request{target, type, privilege, {}};
     request.not_by_object_owner = !existing;
     if (principal_.catalog_rules) RequireRuleWrite(target.catalog);
-    if (!snapshot_.Check(principal_, request).allowed) {
+    if (!Checked(principal_, request).allowed) {
       // A nested schema is created in its parent: CREATE SCHEMA on the parent (ON SCHEMA
       // or ON CATALOG), or owning the parent.
       std::string where;
@@ -2184,6 +2300,7 @@ class PlanChecker {
     if (existing && info.on_conflict == dd::OnCreateConflict::IGNORE_ON_CONFLICT) return;
     RefuseLocalCreate(table_path.catalog, /*replayed_kind=*/false);
     RequireVisible(table_path.catalog);
+    RequireCurrent(table_path);
     const OwnerRecord* owner = snapshot_.FindOwner(table_path);
     if (!owner || owner->type != ObjectType::kTable || !snapshot_.IsOwner(principal_, *owner)) {
       Deny(principal_, "user " + principal_.user_name + " may not create a trigger on table " + table_path.ToString() +
@@ -2208,12 +2325,13 @@ class PlanChecker {
     const ObjectPath trigger = TriggerOwnerPath(table, trigger_name);
     RequireVisible(trigger.catalog);
     if (principal_.catalog_rules) return RequireRuleWrite(trigger.catalog);
+    RequireCurrent(trigger);
     if (const OwnerRecord* owner = snapshot_.FindTriggerOwner(trigger)) {
       if (snapshot_.IsOwner(principal_, *owner)) return;
     }
     ObjectPath schema = table;
     schema.object_name.clear();
-    if (!snapshot_.Check(principal_, AccessRequest{schema, ObjectType::kSchema, Privilege::kDropTrigger, {}}).allowed) {
+    if (!Checked(principal_, AccessRequest{schema, ObjectType::kSchema, Privilege::kDropTrigger, {}}).allowed) {
       Deny(principal_, "user " + principal_.user_name + " may not " + verb + " trigger " +
                            QuoteIdentifierIfNeeded(trigger_name) + " on table " + table.ToString() +
                            " (only its owner, or a role granted DROP TRIGGER on schema " + schema.ToString() +
@@ -2252,7 +2370,7 @@ class PlanChecker {
     if (principal_.catalog_rules) return RequireRuleWrite(object.catalog);
     ObjectPath schema = object;
     schema.object_name.clear();
-    if (!snapshot_.Check(principal_, AccessRequest{schema, ObjectType::kSchema, privilege, {}}).allowed) {
+    if (!Checked(principal_, AccessRequest{schema, ObjectType::kSchema, privilege, {}}).allowed) {
       Deny(principal_, "user " + principal_.user_name + " may not " + action + " " + object.ToString() +
                            " (it needs " + PrivilegeName(privilege) + " on schema " + schema.ToString() +
                            " or its catalog, or to own the schema)");
@@ -2324,7 +2442,7 @@ class PlanChecker {
     NoteAccess("USAGE on sequence " + sequence.ToString(), {});
     for (size_t i = 0; i < rights_.size(); ++i) {
       const auto& rights = rights_[i];
-      const auto decision = snapshot_.Check(rights.principal, request);
+      const auto decision = Checked(rights.principal, request);
       if (!decision.allowed || i + 1 == rights_.size()) NoteRangerDecision(request, decision, rights.owner_of_view);
       if (decision.allowed) continue;
       if (!rights.owner_of_view.empty()) {
@@ -2439,7 +2557,7 @@ class PlanChecker {
                                 : type == ObjectType::kSchema ? Privilege::kDropSchema
                                                               : Privilege::kDropTable;
     AccessRequest request{path, type, privilege, {}};
-    if (!snapshot_.Check(principal_, request).allowed) {
+    if (!Checked(principal_, request).allowed) {
       Deny(principal_, "user " + principal_.user_name + " may not drop " + TypeWord(type) + " " +
                            path.ToString() + " (only its owner, or a role granted " +
                            PrivilegeName(privilege) + ")");
@@ -2969,7 +3087,7 @@ class PlanChecker {
           type,
           type == ObjectType::kView ? Privilege::kAlterView : Privilege::kAlterTable,
           {}};
-      if (!snapshot_.Check(principal_, request).allowed) {
+      if (!Checked(principal_, request).allowed) {
         Deny(principal_, "user " + principal_.user_name + " may not alter " + TypeWord(type) + " " +
                              path.ToString() + " (only its owner, or a role granted " +
                              PrivilegeName(request.privilege) + ")");
@@ -3010,7 +3128,7 @@ class PlanChecker {
       RequireVisible(path.catalog);
       const ObjectType object_type = ObjectTypeOf(entry);
       const Privilege privilege = object_type == ObjectType::kView ? Privilege::kAlterView : Privilege::kAlterTable;
-      if (!snapshot_.Check(principal_, AccessRequest{path, object_type, privilege, {}}).allowed) {
+      if (!Checked(principal_, AccessRequest{path, object_type, privilege, {}}).allowed) {
         Deny(principal_, "user " + principal_.user_name + " may not comment on " + what + " (only the " +
                              TypeWord(object_type) + "'s owner, or a role granted " + PrivilegeName(privilege) +
                              " on " + path.ToString() + ")");
@@ -3275,7 +3393,8 @@ void PreOptimize(dd::OptimizerExtensionInput& input, dd::unique_ptr<dd::LogicalO
     throw dd::PermissionException(
         "Hardcharger blocked this statement: access control is shutting down");
   }
-  auto snapshot = engine->snapshot();
+  // As this session's transaction reads it (Snapshot::ForTransaction).
+  auto snapshot = state->SnapshotOf(*engine);
   std::unique_ptr<dd::CreateInfo> remote_ctas = RemoteCtasOf(context, *state, plan.get());
   if (state->unchecked() || !plan) {
     // Superusers and Hardcharger's own statements are not checked, but what they
@@ -3571,7 +3690,7 @@ void PostBind(dd::PlannerExtensionInput& input, dd::BoundStatement& statement) {
     throw dd::PermissionException(
         "Hardcharger blocked this statement: access control is shutting down");
   }
-  auto snapshot = engine->snapshot();
+  auto snapshot = state->SnapshotOf(*engine);
   const Principal principal = state->principal();
   if (!engine->IsActive(principal)) {
     throw dd::PermissionException("Hardcharger blocked this statement: user " +
@@ -3603,7 +3722,30 @@ std::string SystemAdminLostMessage(const std::string& user_name) {
 }
 
 RbacSessionState::RbacSessionState(std::shared_ptr<RbacEngine> engine, Principal principal)
-    : engine_(engine), administrator_(principal.superuser), principal_(std::move(principal)) {}
+    : engine_(engine),
+      administrator_(principal.superuser),
+      principal_(std::move(principal)),
+      name_reader_(engine ? engine->NewNameReader() : nullptr) {}
+
+RbacSessionState::~RbacSessionState() {
+  if (auto engine = engine_.lock(); engine && name_reader_) engine->NameReaderClosed(*name_reader_);
+}
+
+std::shared_ptr<const Snapshot> RbacSessionState::SnapshotOf(RbacEngine& engine, bool in_transaction) const {
+  return name_reader_ ? engine.SnapshotFor(*name_reader_, in_transaction) : engine.snapshot();
+}
+
+void RbacSessionState::TransactionBegin(dd::MetaTransaction&, dd::ClientContext&) {
+  if (auto engine = engine_.lock(); engine && name_reader_) engine->TransactionBegan(*name_reader_);
+}
+
+void RbacSessionState::QueryBegin(dd::ClientContext& context) {
+  // A transaction that has read no catalog yet (BEGIN, then nothing) will see what is
+  // committed when it first does: it begins, for the name changes, with this query.
+  if (!name_reader_ || !context.transaction.HasActiveTransaction()) return;
+  if (!context.transaction.ActiveTransaction().OpenedTransactions().empty()) return;
+  if (auto engine = engine_.lock()) engine->TransactionBegan(*name_reader_);
+}
 
 std::string RbacSessionState::SystemAdminRefusal() const {
   std::string user_name, unverified;
@@ -3975,7 +4117,7 @@ arrow::Status RbacSessionState::RecordOwnership(std::vector<PendingOwnership>& c
     for (auto& p : changes) p.recorded = true;
     return arrow::Status::OK();
   }
-  return RecordCreatedOwners(*engine, principal(), changes, undo, &transaction_ownership_);
+  return RecordCreatedOwners(*engine, principal(), changes, undo, &transaction_ownership_, name_reader_);
 }
 
 void RbacSessionState::CompleteOwnership(dd::ClientContext& context,
@@ -4005,8 +4147,12 @@ void RbacSessionState::CompleteOwnership(dd::ClientContext& context,
 
 void RbacSessionState::TransactionCommit(dd::MetaTransaction&, dd::ClientContext&) {
   MetadataUpdate updating(updating_metadata_);
-  if (auto engine = engine_.lock(); engine && !transaction_ownership_.empty())
-    ApplyOwnership(*engine, principal(), transaction_ownership_);
+  if (auto engine = engine_.lock()) {
+    // The transaction is over (DuckDB committed it): what it changed is what every later
+    // transaction sees, and the records its drops leave go now.
+    if (name_reader_) engine->TransactionEnded(*name_reader_, /*committed=*/true);
+    if (!transaction_ownership_.empty()) ApplyOwnership(*engine, principal(), transaction_ownership_);
+  }
   transaction_ownership_.clear();
   transaction_recorded_.clear();
 }
@@ -4015,6 +4161,7 @@ void RbacSessionState::TransactionRollback(dd::MetaTransaction&, dd::ClientConte
   MetadataUpdate updating(updating_metadata_);
   if (auto engine = engine_.lock()) {
     UndoRecordedOwners(*engine, transaction_recorded_);
+    if (name_reader_) engine->TransactionEnded(*name_reader_, /*committed=*/false);
   }
   transaction_ownership_.clear();
   transaction_recorded_.clear();
@@ -4057,6 +4204,9 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
                                    OwnerKey(c.type, c.object) == OwnerKey(p.type, p.object);
                           });
     if (replaced) continue;
+    // The name's records go or move with a change DuckDB has committed: the transactions
+    // that still see the object as it was are told (Snapshot::Superseded) before they do.
+    engine.NoteNameChange(p.object);
     // A catalog_access principal (rules only, or an administrator's token with rules) is
     // no store user or role: its rights are its token's rules, for that session only, so
     // nothing could read a view with them later. What it creates gets no owner (and loses
@@ -4067,7 +4217,8 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
     // server holds it and the one dropping may change them (RbacEngine::ReleaseHere).
     if (p.kind != PendingOwnership::Kind::kCreate && SharedName(engine, p)) {
       if (auto status = engine.ReleaseHere(p.object, p.type, principal, p.absent_here); !status.ok()) {
-        engine.NoteCleanupOwed(p.object, p.type);
+        // (A DROP ... IF EXISTS of nothing by someone who may not free the name owes nothing.)
+        if (!p.absent_here || principal.superuser) engine.NoteCleanupOwed(p.object, p.type);
         Log(LogLevel::kWarning, "an object's access-control records could not be updated",
             {{"object", p.object.ToString()}, {"change", "drop"}, {"error", status.message()}});
       }
@@ -4102,9 +4253,9 @@ void ApplyOwnership(RbacEngine& engine, const Principal& principal,
 }
 
 arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal,
-                                  std::vector<PendingOwnership>& changes,
-                                  std::vector<RecordedOwnership>& undo,
-                                  const std::vector<PendingOwnership>* dropped_here) {
+                                  std::vector<PendingOwnership>& changes, std::vector<RecordedOwnership>& undo,
+                                  const std::vector<PendingOwnership>* dropped_here,
+                                  const std::shared_ptr<RbacEngine::NameReader>& reader) {
   const std::size_t first = undo.size();
   // The object, or a schema it is in, dropped earlier in this transaction on this server by a
   // drop that forgets the name's records at the commit (DropForgetsRecords), the object's own
@@ -4121,6 +4272,20 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
   };
   for (auto& p : changes) {
     if (p.kind == PendingOwnership::Kind::kDrop || p.recorded) continue;
+    // The name's records are about to be this statement's object's, before DuckDB shows that
+    // object to anyone but this transaction: every other transaction is told first
+    // (Snapshot::Superseded). First in `undo`, so it is taken back last, once the records are
+    // back.
+    if (reader) {
+      const ObjectPath& name = p.kind == PendingOwnership::Kind::kRename ? p.destination : p.object;
+      if (engine.BeginNameChange(*reader, name)) {
+        RecordedOwnership noted;
+        noted.object = name;
+        noted.type = p.type;
+        noted.name_change = reader;
+        undo.push_back(std::move(noted));
+      }
+    }
     // Several servers on the store: no user's object in this server's own catalogs (checked
     // with the servers on record now, whatever the plan check's snapshot said).
     if (p.per_server) {
@@ -4138,7 +4303,8 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
     const bool held_elsewhere = p.per_server && engine.store_shared_by_servers();
     if (p.kind == PendingOwnership::Kind::kRename) {
       ObjectAccessRecords previous_access;
-      auto status = engine.CopyObjectAccess(p.object, p.type, p.destination, &previous_access, held_elsewhere);
+      auto status =
+          engine.CopyObjectAccess(p.object, p.type, p.destination, &previous_access, held_elsewhere, &principal);
       if (!status.ok()) {
         std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
         UndoRecordedOwners(engine, mine);
@@ -4160,7 +4326,9 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
       continue;
     }
     bool seen = false;  // the same object twice in one statement (a re-plan)
-    for (std::size_t i = first; i < undo.size(); ++i) seen = seen || undo[i].object.ToString() == p.object.ToString();
+    for (std::size_t i = first; i < undo.size(); ++i) {
+      seen = seen || (!undo[i].name_change && undo[i].object.ToString() == p.object.ToString());
+    }
     if (seen) {
       p.recorded = true;
       continue;
@@ -4173,18 +4341,31 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
     if (p.fresh && held_elsewhere &&
         !((engine.CleanupOwed(p.object, p.type) && engine.DropForgets(principal, p.object, p.type, false)) ||
           dropped_earlier(p.object, p.type))) {
+      // A drop here whose store write failed, by someone other than the owner: written now.
+      if (engine.CleanupOwed(p.object, p.type)) {
+        if (auto status = engine.ReleaseHere(p.object, p.type, principal, /*absent_here=*/false); !status.ok()) {
+          std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
+          UndoRecordedOwners(engine, mine);
+          undo.resize(first);
+          return status;
+        }
+      }
       std::optional<OwnerRecord> previous;
+      std::optional<ObjectAccessRecords> replaced;
       bool held = false;
-      auto claimed =
-          engine.ClaimPerServerName(p.object, p.type, principal, rules_only, p.definition_hash, &previous, &held);
+      auto claimed = engine.ClaimPerServerName(p.object, p.type, principal, rules_only, p.definition_hash, &previous,
+                                               &held, &replaced);
       if (!claimed.ok()) {
         std::vector<RecordedOwnership> mine(undo.begin() + static_cast<std::ptrdiff_t>(first), undo.end());
         UndoRecordedOwners(engine, mine);
         undo.resize(first);
         return claimed.status();
       }
+      engine.CleanupDone(p.object, p.type);
       // kKept wrote nothing, so there is nothing to put back.
-      if (*claimed != RbacEngine::PerServerName::kKept) undo.push_back({p.object, p.type, std::move(previous), std::nullopt});
+      if (*claimed != RbacEngine::PerServerName::kKept) {
+        undo.push_back({p.object, p.type, std::move(previous), std::move(replaced)});
+      }
       if (held) {
         if (*claimed == RbacEngine::PerServerName::kKept) {
           undo.push_back({p.object, p.type, std::nullopt, std::nullopt, true});
@@ -4225,6 +4406,10 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
                                                                  : snapshot->FindOwner(p.object)) {
       previous = *record;
     }
+    // A replacement keeps the name's grants and policies for the new object. If it fails or
+    // is rolled back, the name's records go back whole to what they were: nothing granted on
+    // the new object meanwhile stays on the one that was replaced.
+    if (!p.fresh && !rules_only) previous_access = engine.ObjectAccess(p.object, p.type);
     undo.push_back({p.object, p.type, std::move(previous), std::move(previous_access)});
     auto status = rules_only ? engine.ForgetOwner(p.object, p.type)
                              : engine.RecordOwner(p.object, p.type, principal, p.definition_hash);
@@ -4245,7 +4430,13 @@ arrow::Status RecordCreatedOwners(RbacEngine& engine, const Principal& principal
 }
 
 void UndoRecordedOwners(RbacEngine& engine, const std::vector<RecordedOwnership>& undo) {
+  bool restored = true;  // every record so far (the statements after, and this one's)
   for (auto it = undo.rbegin(); it != undo.rend(); ++it) {
+    if (it->name_change) {
+      // The records are back (the entries after this one): so is the name, for everyone.
+      engine.CancelNameChange(*it->name_change, it->object, restored);
+      continue;
+    }
     if (it->held) {
       if (auto status = engine.RemoveHolder(it->object, it->type); !status.ok()) {
         Log(LogLevel::kWarning, "a failed statement's object could not be taken off this server's held names",
@@ -4256,6 +4447,7 @@ void UndoRecordedOwners(RbacEngine& engine, const std::vector<RecordedOwnership>
     auto status = it->previous_access ? engine.RestoreObjectAccess(it->object, it->type, *it->previous_access)
                   : it->previous ? engine.PutOwner(*it->previous) : engine.ForgetOwner(it->object, it->type);
     if (!status.ok()) {
+      restored = false;
       Log(LogLevel::kWarning, "the owner record of an object a failed statement would have created could not be put back",
           {{"object", it->object.ToString()}, {"error", status.message()}});
     }

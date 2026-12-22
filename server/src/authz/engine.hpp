@@ -35,6 +35,7 @@ struct ObjectAccessRecords {
   std::vector<OwnerRecord> owners;
   std::vector<RowPolicyRecord> policies;
   std::vector<MaskBindingRecord> masks;
+  std::vector<NameHolders> holders;  // only when a leftover name was freed (RbacEngine::ClaimPerServerName)
 };
 
 // A table or view as the engine (DuckDB) resolved it.
@@ -282,9 +283,11 @@ class RbacEngine {
   // This server's object of a per-server name on a shared store is gone (a drop, a rename's
   // source): this server no longer holds it (nor, for a schema, anything in it), and the
   // name's records are forgotten only when no other server holds it and `actor` may change
-  // them (MayChangeNameRecords). For a schema dropped by its owner, what others own in it
-  // stays. `absent_here`: an administrator's DROP ... IF EXISTS of a name this server has no
-  // object of: servers not on record (kHoldersUnknown) count as holders too.
+  // them (MayChangeNameRecords), or this server is alone on the store and nobody else has the
+  // name on record: then the object is gone whoever dropped it. For a schema dropped by its
+  // owner, what others own in it stays unless that holds for it too. `absent_here`: an
+  // administrator's DROP ... IF EXISTS of a name this server has no object of: servers not on
+  // record (kHoldersUnknown) count as holders too.
   arrow::Status ReleaseHere(const ObjectPath& object, ObjectType type, const Principal& actor, bool absent_here);
   // Whether a drop here by `actor` forgets the name's records (ReleaseHere).
   bool DropForgets(const Principal& actor, const ObjectPath& object, ObjectType type, bool absent_here) const;
@@ -297,7 +300,8 @@ class RbacEngine {
   // a store other servers share (ClaimPerServerName): refused when the store has records
   // for the destination's name, which may be another server's object of that name.
   arrow::Status CopyObjectAccess(const ObjectPath& object, ObjectType type, const ObjectPath& destination,
-                                 ObjectAccessRecords* previous = nullptr, bool held_elsewhere = false);
+                                 ObjectAccessRecords* previous = nullptr, bool held_elsewhere = false,
+                                 const Principal* actor = nullptr);
   // A new object's name in a catalog each server holds its own copy of (a DuckDB catalog),
   // on a store other servers share: the store's records for the name (owner, grants,
   // policies) may be those of another server's object of that name, so they are never
@@ -308,13 +312,18 @@ class RbacEngine {
   //    (the view's definition hash), and `previous` gets the one it replaced, kOwn;
   //  - `owner` is the administrator and the records are the administrator's (or nobody owns
   //    them): every record stays as it is, kKept;
+  //  - `owner` is the administrator, a user or role owned the name, and the records are left
+  //    over (this server is alone on the store, the object is not here and no server has the
+  //    name on record): they are all forgotten first, `replaced` gets them, and `owner`
+  //    becomes the owner, kNew. Never for a user: a missing holder is no proof;
   //  - otherwise refused ("Hardcharger blocked ...", naming the owner and DROP ... IF EXISTS,
   //    the administrator's way to free the name), and nothing changes: a create never leaves
   //    the new object owned by a principal other than its creator.
   enum class PerServerName { kNew, kOwn, kKept };
   arrow::Result<PerServerName> ClaimPerServerName(const ObjectPath& object, ObjectType type, const Principal& owner,
                                                   bool rules_only, const std::string& definition_hash,
-                                                  std::optional<OwnerRecord>* previous, bool* held_added = nullptr);
+                                                  std::optional<OwnerRecord>* previous, bool* held_added = nullptr,
+                                                  std::optional<ObjectAccessRecords>* replaced = nullptr);
   // Whether other servers may share this store (RbacStore::shared_by_servers).
   bool store_shared_by_servers() const;
   // A drop or rename on this server whose store cleanup failed (the store did not answer):
@@ -322,9 +331,55 @@ class RbacEngine {
   // forgets them first, as on a store no other server shares (ClaimPerServerName is not
   // asked). Kept for this process's lifetime, until such a creation cleans them.
   void NoteCleanupOwed(const ObjectPath& object, ObjectType type);
+  // Whether the catalog's objects could be listed when it was attached (ReconcileHeldNames).
+  bool CatalogListed(const std::string& catalog) const;
   bool CleanupOwed(const ObjectPath& object, ObjectType type) const;
   void CleanupDone(const ObjectPath& object, ObjectType type);
   arrow::Status RestoreObjectAccess(const ObjectPath& object, ObjectType type, const ObjectAccessRecords& records);
+  // The records of the name as they stand: what ForgetObject would hand back.
+  ObjectAccessRecords ObjectAccess(const ObjectPath& object, ObjectType type) const;
+
+  // ---- Names whose records moved to another object (NameChange, model.hpp) ----
+  //
+  // Whatever moves a name's records for a statement (RecordCreatedOwners before it runs,
+  // ApplyOwnership once it committed) says so here first, so no snapshot ever holds the moved
+  // records without the change that tells which transactions they are not for. Only this
+  // server's memory holds the changes: they protect the transactions of this server's
+  // sessions.
+
+  // A session's place among the changes.
+  struct NameReader {
+    static constexpr uint64_t kIdle = UINT64_MAX;
+    uint64_t session = 0;
+    // The name sequence when the session's transaction began; kIdle between transactions.
+    std::atomic<uint64_t> begin{kIdle};
+    // The session's changes that are not committed.
+    std::atomic<int> changes{0};
+  };
+  std::shared_ptr<NameReader> NewNameReader();
+  // The reader's transaction begins (or has read no catalog yet): it sees every change
+  // committed so far.
+  void TransactionBegan(NameReader& reader) const { reader.begin.store(name_sequence_.load()); }
+  // The reader's transaction is over. Committed: its changes are every later transaction's
+  // from here on (DuckDB committed them before this call).
+  void TransactionEnded(NameReader& reader, bool committed);
+  // The reader's session is gone: a change it left uncommitted has records nobody put back.
+  void NameReaderClosed(NameReader& reader);
+  // The snapshot as the reader's transaction reads it (Snapshot::ForTransaction). Between
+  // transactions: as a transaction that sees nothing committed since the server started
+  // (`in_transaction`: the caller knows one is open), else as one that begins now.
+  std::shared_ptr<const Snapshot> SnapshotFor(const NameReader& reader, bool in_transaction) const;
+  // The reader's transaction is about to move the records of `object`'s name (a create, a
+  // replace, a rename's destination). False: a change of its own to this name stands
+  // already. True: say CancelNameChange if the statement fails.
+  bool BeginNameChange(NameReader& reader, const ObjectPath& object);
+  // The statement that began the change failed. `restored`: the name's records were put
+  // back. If not, the name's records stay unusable for everyone but the administrator until
+  // they again give no more than they did.
+  void CancelNameChange(NameReader& reader, const ObjectPath& object, bool restored);
+  // A committed statement's records of `object`'s name are about to go or move (a drop, a
+  // rename's source, a create recorded late).
+  void NoteNameChange(const ObjectPath& object);
   // Puts an owner record back as it was.
   arrow::Status PutOwner(const OwnerRecord& record);
 
@@ -395,6 +450,23 @@ class RbacEngine {
   // Ranger mode: the policies every published snapshot carries (null: the store decides).
   std::shared_ptr<const RangerMode> ranger_mode_ HC_GUARDED_BY(snapshot_mutex_);
   int64_t ranger_generation_ HC_GUARDED_BY(snapshot_mutex_) = 0;
+  // The name changes every published snapshot carries (null: none).
+  std::shared_ptr<const NameChanges> name_changes_ HC_GUARDED_BY(snapshot_mutex_);
+  std::atomic<bool> has_name_changes_{false};
+  // Counts the commits that changed a name; a transaction notes it when it begins.
+  std::atomic<uint64_t> name_sequence_{1};
+  mutable Mutex name_readers_mutex_;
+  std::vector<std::weak_ptr<NameReader>> name_readers_ HC_GUARDED_BY(name_readers_mutex_);
+  uint64_t name_sessions_ HC_GUARDED_BY(name_readers_mutex_) = 0;
+  void SetNameChanges(std::shared_ptr<NameChanges> changes) HC_REQUIRES(snapshot_mutex_);
+  // The records under `line` as the published snapshot has them, and that snapshot.
+  std::shared_ptr<const std::vector<NameRecord>> NameRecordsNow(const std::string& line,
+                                                                std::shared_ptr<const Snapshot>* of) const;
+  // The earliest begin among the open transactions (NameReader::kIdle: none is open).
+  uint64_t EarliestNameReader() const;
+  // Drops the committed changes every open transaction sees (it began at `earliest` or
+  // later), and the unrestored ones whose records give no more than before again.
+  void PruneNameChanges(NameChanges& changes, uint64_t earliest) const HC_REQUIRES(snapshot_mutex_);
   std::unique_ptr<ranger::RangerPolicyClient> ranger_client_;
   Mutex listener_mutex_;
   SnapshotListener listener_ HC_GUARDED_BY(listener_mutex_);

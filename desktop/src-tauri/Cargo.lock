@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "hardcharger-desktop"
-version = "2.15.1"
+version = "2.15.2"
 dependencies = [
  "base64 0.23.1",
  "block2",

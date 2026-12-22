@@ -6,16 +6,18 @@
 #pragma once
 
 #include <atomic>
+#include <compare>
 #include <condition_variable>
 #include <cstdint>
-#include <mutex>
+#include <functional>
 #include <map>
-#include <string_view>
-#include <unordered_map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "authz/locations.hpp"
@@ -358,6 +360,9 @@ struct AccessDecision {
   // Ranger mode: the policy that decided (-1: none did, the default deny), for the audit.
   int64_t ranger_policy_id = -1;
   int64_t ranger_policy_version = 0;
+  // Refused because the name's records are not those of the object the asking transaction
+  // sees (Snapshot::Superseded), whatever they grant.
+  bool superseded = false;
 };
 
 namespace ranger {
@@ -468,6 +473,59 @@ class PendingAttachments {
   size_t inspecting_ = 0;
 };
 
+// ---- Names whose records moved to another object ----
+//
+// The records of an object (its owner, the grants on it, its row policies and masks) are kept
+// by its name, and a statement that makes, replaces, renames or drops an object moves them
+// when it is prepared or when it commits. DuckDB's catalog is versioned: a transaction that
+// began earlier, and every other transaction until the change commits, still sees the object
+// that had the name before. A NameChange remembers, for such a name, the records it had
+// before the change, so those transactions get from the name's records only what the object
+// they see had too (Snapshot::Superseded). Kept in memory, by the server that made the change.
+
+// One record of a name, in the form two moments of the name's records are compared in.
+struct NameRecord {
+  enum class Kind { kAllows, kRowPolicy, kMask };
+  Kind kind = Kind::kAllows;
+  std::string line;  // NameLine of the object the record is on
+  std::string text;  // what it allows or limits: who, what, how
+  // Whom an owner or grant record is for: "u" + a user's id, "r" + a role's id, "s" the
+  // administrator, or empty when others act by it too (a view's or a trigger's owner).
+  std::string who;
+  bool operator==(const NameRecord&) const = default;
+  auto operator<=>(const NameRecord&) const = default;
+};
+
+// An object's place among the names, as a key: its catalog, each schema of its path and its
+// name, case-folded, each followed by \x1f. The key of what an object is in (its schema; a
+// trigger's table) is a prefix of its own, and a prefix that ends a part is the key of
+// something it is in. (A table and a nested schema of one name share a key: more is then
+// compared than need be, never less.)
+std::string NameLine(const ObjectPath& path);
+
+struct NameChange {
+  // The place of the change among the server's commits (RbacEngine's name sequence): a
+  // transaction that began before it does not see it. 0: not committed yet.
+  uint64_t committed = 0;
+  // While not committed: the session whose transaction made it, the only one that sees it.
+  // 0 (with committed 0): a change whose statement failed and whose records could not be put
+  // back; nobody sees an object those records are for.
+  uint64_t session = 0;
+  // The records under the name before the change, sorted.
+  std::shared_ptr<const std::vector<NameRecord>> before;
+};
+
+// By NameLine of the changed object; a name's changes in the order they were made. Never
+// empty (no changes: no NameChanges).
+struct NameChanges {
+  std::map<std::string, std::vector<NameChange>, std::less<>> names;
+};
+
+// Whether `now` gives nobody anything `before` did not, and limits what `before` limited:
+// every owner and grant of `now` is in `before`, the row policies are the same, and every
+// mask of `before` is in `now`. Both sorted.
+bool NameRecordsOnlyNarrow(const std::vector<NameRecord>& before, const std::vector<NameRecord>& now);
+
 class Snapshot {
  public:
   Snapshot(int64_t version, std::vector<UserRecord> users, std::vector<RoleRecord> roles,
@@ -561,6 +619,32 @@ class Snapshot {
   // This snapshot with `state` instead (the registry read again without a data change).
   std::shared_ptr<const Snapshot> WithServerState(std::shared_ptr<const ServerState> state) const;
   std::shared_ptr<const Snapshot> WithConflicts(std::shared_ptr<const std::set<std::string>> conflicts) const;
+
+  // ---- Names whose records moved to another object (NameChange) ----
+  // This snapshot with the server's name changes as they stand (nullptr: none). The engine
+  // publishes every snapshot with them, so records and changes are always read together.
+  std::shared_ptr<const Snapshot> WithNameChanges(std::shared_ptr<const NameChanges> changes) const;
+  const std::shared_ptr<const NameChanges>& name_changes() const { return name_changes_; }
+  // This snapshot as a transaction of `session` reads it that began when the name sequence
+  // stood at `begin` (kLatest: one that sees every committed change). A snapshot nobody said
+  // this of is read as by a session of its own that sees every committed change.
+  static constexpr uint64_t kLatest = UINT64_MAX;
+  std::shared_ptr<const Snapshot> ForTransaction(uint64_t session, uint64_t begin) const;
+  // Whether the records of `object`'s name are not to be used for the object the reading
+  // transaction sees: the name, or one it is in, changed in a way the transaction does not
+  // see (not committed by another session, or committed after it began), and the records on
+  // the way to the object (its schemas', its own, and those of what is in it) now give
+  // someone what they did not before the change, or lack a row policy or mask of then. Check
+  // refuses such a request, whoever asks but the administrator. A change that only takes away
+  // (a drop of a table without policies, its owner replacing or swapping it) supersedes
+  // nothing.
+  // With a `principal`, only an owner or grant record that is for it counts as giving more.
+  bool Superseded(const ObjectPath& object, const Principal* principal = nullptr) const;
+  // Whether the reader's own open transaction made, replaced, renamed or dropped the object's
+  // name or a schema it is in: nobody else sees that object yet.
+  bool ChangedInTransaction(const ObjectPath& object) const;
+  // The records on or under the name with this NameLine, sorted.
+  std::vector<NameRecord> NameRecordsUnder(std::string_view line) const;
   static constexpr int64_t kHolderLeaseMs = 20 * 1000;
   static constexpr int64_t kHolderBeatMs = 5 * 1000;
   const std::vector<SystemPrivilegeRecord>& system_privileges() const { return records_->system_privileges; }
@@ -839,6 +923,16 @@ class Snapshot {
   std::shared_ptr<const ServerState> server_state_;
   std::shared_ptr<const std::set<std::string>> conflicts_;
   std::shared_ptr<PendingAttachments> pending_;
+  std::shared_ptr<const NameChanges> name_changes_;
+  // Who reads this snapshot (ForTransaction).
+  uint64_t reader_session_ = UINT64_MAX;
+  uint64_t reader_begin_ = kLatest;
+  // The records on the way to the object with NameLine `line`: on what it is in, on it, and
+  // on or under it. Sorted.
+  std::vector<NameRecord> NameRecordsAlong(std::string_view line) const;
+  // The records of objects in the catalog `line` starts with whose NameLine `keep` takes.
+  std::vector<NameRecord> NameRecordsWhere(std::string_view line,
+                                           const std::function<bool(std::string_view)>& keep) const;
 };
 
 // Case-folded key for an object path, used for owner lookup and dedupe.

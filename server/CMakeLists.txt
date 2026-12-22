@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(hardcharger VERSION 2.15.1 LANGUAGES C CXX)
+project(hardcharger VERSION 2.15.2 LANGUAGES C CXX)
 # The pre-release part of the version, after PROJECT_VERSION (which takes numbers only): ""
 # for a release (tag vX.Y.Z), "-rc.N" for a release candidate (tag vX.Y.Z-rc.N). Every
 # reported version is HARDCHARGER_VERSION, the two together. .github/scripts/release.sh
@@ -623,6 +623,7 @@ add_executable(hardcharger-unit-tests
   unit/log_level_test.cc
   unit/login_guard_test.cc
   unit/metrics_test.cc
+  unit/name_changes_test.cc
   unit/parse_guard_test.cc
   unit/patterns_test.cc
   unit/plan_export_test.cc

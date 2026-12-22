@@ -3,7 +3,7 @@ name: hardcharger
 description: Hardcharger, the DuckDB 2.0 server, as a cluster of nodes that act as one (membership, cluster-wide monitoring, distributed statements over shared storage)
 type: application
 # The chart is released with the server, under the server's version (test_helm_chart.py checks).
-version: 2.15.1
-appVersion: "2.15.1"
+version: 2.15.2
+appVersion: "2.15.2"
 home: https://github.com/gizmodata/hardcharger
 keywords: [duckdb, sql, analytics, cluster, chargewire]

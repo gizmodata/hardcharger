@@ -235,6 +235,175 @@ std::shared_ptr<const Snapshot> Snapshot::WithConflicts(std::shared_ptr<const st
   return next;
 }
 
+std::shared_ptr<const Snapshot> Snapshot::WithNameChanges(std::shared_ptr<const NameChanges> changes) const {
+  auto next = WithVersion(version_);
+  next->name_changes_ = std::move(changes);
+  return next;
+}
+
+std::shared_ptr<const Snapshot> Snapshot::ForTransaction(uint64_t session, uint64_t begin) const {
+  auto next = WithVersion(version_);
+  next->reader_session_ = session;
+  next->reader_begin_ = begin;
+  return next;
+}
+
+std::string NameLine(const ObjectPath& path) {
+  // \x1f cannot appear in an identifier (ObjectKey), so a part never runs into the next.
+  std::string line = FoldIdentifier(path.catalog) + "\x1f";
+  for (const auto& part : path.schema_path) line += FoldIdentifier(part) + "\x1f";
+  if (!path.object_name.empty()) line += FoldIdentifier(path.object_name) + "\x1f";
+  return line;
+}
+
+bool NameRecordsOnlyNarrow(const std::vector<NameRecord>& before, const std::vector<NameRecord>& now) {
+  const auto in = [](const std::vector<NameRecord>& records, const NameRecord& record) {
+    return std::binary_search(records.begin(), records.end(), record);
+  };
+  for (const auto& record : now) {
+    // A mask more only hides more. A row policy more could let more rows through (a
+    // permissive one beside another), so the policies must be the same.
+    if (record.kind != NameRecord::Kind::kMask && !in(before, record)) return false;
+  }
+  for (const auto& record : before) {
+    if (record.kind != NameRecord::Kind::kAllows && !in(now, record)) return false;
+  }
+  return true;
+}
+
+namespace {
+
+std::string Joined(std::vector<std::string> parts) {
+  std::sort(parts.begin(), parts.end());
+  std::string text;
+  for (const auto& part : parts) text += part + "\x1f";
+  return text;
+}
+
+// Whether `line` (a NameLine) starts with the catalog `name`, without folding a copy of it.
+bool LineInCatalog(std::string_view line, const std::string& name) {
+  if (line.size() <= name.size() || line[name.size()] != '\x1f') return false;
+  for (size_t i = 0; i < name.size(); ++i) {
+    const char c = name[i] >= 'A' && name[i] <= 'Z' ? static_cast<char>(name[i] - 'A' + 'a') : name[i];
+    if (c != line[i]) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::vector<NameRecord> Snapshot::NameRecordsWhere(std::string_view line,
+                                                   const std::function<bool(std::string_view)>& keep) const {
+  using Kind = NameRecord::Kind;
+  std::vector<NameRecord> records;
+  const auto add = [&](Kind kind, const ObjectPath& path, const auto& text, std::string who = {}) {
+    if (!LineInCatalog(line, path.catalog)) return;
+    std::string of = NameLine(path);
+    if (keep(of)) records.push_back({kind, std::move(of), text(), std::move(who)});
+  };
+  for (const auto& owner : names_->owners) {
+    // Whose it is; not which kind of object, nor a view's definition (a view reads with its
+    // owner's rights only while its definition is the recorded one).
+    const bool others_act = owner.type == ObjectType::kTrigger || owner.type == ObjectType::kView;
+    add(
+        Kind::kAllows, owner.object,
+        [&] {
+          return std::string(owner.type == ObjectType::kTrigger ? "trigger owner" : "owner") + "\x1e" +
+                 std::to_string(static_cast<int>(owner.owner_kind)) + "\x1e" + owner.owner_id;
+        },
+        others_act                               ? ""
+        : owner.owner_kind == OwnerKind::kSystem ? "s"
+                                                 : (owner.owner_kind == OwnerKind::kRole ? "r" : "u") + owner.owner_id);
+  }
+  for (const auto& grant : records_->grants) {
+    add(
+        Kind::kAllows, grant.target,
+        [&] {
+          std::vector<std::string> columns;
+          for (const auto& column : grant.columns) columns.push_back(FoldIdentifier(column));
+          return "grant\x1e" + std::to_string(static_cast<int>(grant.scope)) + "\x1e" + grant.role_id + "\x1e" +
+                 std::to_string(static_cast<int>(grant.privilege)) + "\x1e" + (grant.grant_option ? "1" : "0") +
+                 "\x1e" + Joined(std::move(columns));
+        },
+        "r" + grant.role_id);
+  }
+  for (const auto& policy : records_->row_policies) {
+    add(Kind::kRowPolicy, policy.table, [&] {
+      return policy.name + "\x1e" + (policy.permissive ? "1" : "0") + "\x1e" + Joined(policy.role_ids) + "\x1e" +
+             policy.predicate;
+    });
+  }
+  for (const auto& mask : records_->mask_bindings) {
+    add(Kind::kMask, mask.table,
+        [&] { return FoldIdentifier(mask.column) + "\x1e" + mask.policy_id + "\x1e" + Joined(mask.exempt_role_ids); });
+  }
+  std::sort(records.begin(), records.end());
+  return records;
+}
+
+std::vector<NameRecord> Snapshot::NameRecordsUnder(std::string_view line) const {
+  return NameRecordsWhere(line, [&](std::string_view of) { return of.starts_with(line); });
+}
+
+std::vector<NameRecord> Snapshot::NameRecordsAlong(std::string_view line) const {
+  return NameRecordsWhere(line, [&](std::string_view of) { return of.starts_with(line) || line.starts_with(of); });
+}
+
+bool Snapshot::Superseded(const ObjectPath& object, const Principal* principal) const {
+  if (!name_changes_ || object.catalog.empty()) return false;
+  const std::string line = NameLine(object);
+  std::optional<std::vector<NameRecord>> now;
+  std::set<std::string> roles;
+  // Ranger's policies may ask who owns the object: every record counts.
+  if (ranger_) principal = nullptr;
+  if (principal != nullptr) {
+    for (const auto& role : RolesOf(*principal)) roles.insert("r" + role);
+  }
+  const auto counts = [&](const NameRecord& record) {
+    if (principal == nullptr || record.kind != NameRecord::Kind::kAllows || record.who.empty()) return true;
+    return roles.count(record.who) > 0 || (!principal->is_role() && record.who == "u" + principal->user_id);
+  };
+  // The object's own name and each one it is in, from its schema down (a catalog has none).
+  for (size_t end = line.find('\x1f', line.find('\x1f') + 1); end != std::string::npos;
+       end = line.find('\x1f', end + 1)) {
+    const std::string_view name(line.data(), end + 1);
+    const auto changes = name_changes_->names.find(name);
+    if (changes == name_changes_->names.end()) continue;
+    // The first change this transaction does not see: the object it sees had the records of
+    // before it.
+    const auto unseen = std::find_if(changes->second.begin(), changes->second.end(), [&](const NameChange& change) {
+      return change.committed == 0 ? change.session != reader_session_ : change.committed > reader_begin_;
+    });
+    if (unseen == changes->second.end()) continue;
+    if (!now) now = NameRecordsAlong(line);
+    std::vector<NameRecord> before, after;
+    for (const auto& record : *unseen->before) {
+      if (record.line.starts_with(line) || line.starts_with(record.line)) before.push_back(record);
+    }
+    for (const auto& record : *now) {
+      if (record.line.starts_with(name) && counts(record)) after.push_back(record);
+    }
+    if (!NameRecordsOnlyNarrow(before, after)) return true;
+  }
+  return false;
+}
+
+bool Snapshot::ChangedInTransaction(const ObjectPath& object) const {
+  if (!name_changes_ || object.catalog.empty()) return false;
+  const std::string line = NameLine(object);
+  for (size_t end = line.find('\x1f', line.find('\x1f') + 1); end != std::string::npos;
+       end = line.find('\x1f', end + 1)) {
+    const auto changes = name_changes_->names.find(std::string_view(line.data(), end + 1));
+    if (changes == name_changes_->names.end()) continue;
+    if (std::any_of(changes->second.begin(), changes->second.end(), [&](const NameChange& change) {
+          return change.committed == 0 && change.session == reader_session_;
+        })) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::string CatalogConflictKey(const std::string& catalog) { return "\x1d" "catalog\x1d" + FoldIdentifier(catalog); }
 
 bool HolderPersists(const std::string& holder) {
@@ -856,6 +1025,7 @@ AccessDecision Snapshot::RangerCheck(const Principal& principal, const AccessReq
 
 bool Snapshot::RangerListed(const Principal& principal, const AccessRequest& request) const {
   if (RolesOf(principal).empty()) return false;  // an unknown or disabled user, an unknown role
+  if (name_changes_ && Superseded(request.object, &principal)) return false;  // as Check
   ranger::MappedRequest mapped = ranger::MapRequest(request.object, request.type, request.privilege);
   for (const auto& column : request.columns) mapped.resource.parts.emplace_back("column", column);
   const ranger::Subject subject = RangerSubjectOf(*this, *ranger_, principal);
@@ -901,6 +1071,14 @@ AccessDecision Snapshot::Check(const Principal& principal, const AccessRequest& 
   const auto roles = RolesOf(principal);
   if (roles.empty()) {
     return {false, principal.is_role() ? "unknown role" : "unknown or disabled user", ""};
+  }
+  // The name's records are another object's than the one this transaction sees: they give it
+  // nothing (in Ranger mode too: its policies ask who owns the object).
+  if (name_changes_ && Superseded(request.object, &principal)) {
+    AccessDecision refused{false, "the name's access-control records are not those of the object this transaction sees",
+                           ""};
+    refused.superseded = true;
+    return refused;
   }
   // Ranger mode: its policies decide, in place of owners and grants.
   if (ranger_) return RangerCheck(principal, request);

@@ -130,7 +130,7 @@ FROM tpch_sf0_01.lineitem GROUP BY l_returnflag ORDER BY l_returnflag;
 Open the web UI at `http://127.0.0.1:31337/ui/` and select **Cluster** to see the nodes.
 For separate machines, the [distributed query guide](https://docs.hardcharger.gizmodata.com/guides/distributed/)
 covers shared storage, mutual TLS, direct and object-storage exchanges, and reading a distributed plan.
-The [Helm chart](https://github.com/gizmodata/hardcharger/blob/v2.15.1/helm/hardcharger/README.md)
+The [Helm chart](https://github.com/gizmodata/hardcharger/blob/v2.15.2/helm/hardcharger/README.md)
 deploys the cluster on Kubernetes.
 
 ## 🖥️ Desktop app (v2.1.0+)
@@ -2377,7 +2377,15 @@ holding its names while it is stopped (a restart); a server in memory holds noth
 stopped. An attached PostgreSQL or MySQL database, or a DuckLake, is one holder for every
 server that attaches it.
 
-- A drop or rename lets a name's records go only once no other server holds it.
+- A drop or rename lets a name's records go only once no other server holds it. While several
+  servers run, or another server's database file has the name, a drop by someone other than
+  the name's owner or an administrator keeps the records.
+- On a server alone on its store, the name is free once its object is dropped, whoever
+  dropped it: its owner, an administrator or a user with the `DROP` privilege. A name left on
+  record without its object (by an earlier version, say) is an administrator's to free, by
+  making the object again (it starts with none of the old owner, grants, row policies or
+  masks) or with `RELEASE NAME`. A name recorded before 2.15 (held by servers not on record)
+  needs `RELEASE NAME` or an administrator's `DROP ... IF EXISTS`.
 - An administrator's `DROP TABLE | VIEW | SCHEMA IF EXISTS` on a server without the object
   is refused while another server, running or stopped with its database file, holds it:
   drop it there. `RELEASE NAME TABLE | VIEW | SCHEMA <catalog.schema[.name]>` frees a name
@@ -2388,7 +2396,8 @@ server that attaches it.
   principal's records don't reach it. A catalog whose objects can't be listed (its database
   is unreachable at startup or attach) is a conflict as a whole until it is listed. `SHOW
   NAME HOLDERS` lists the names with their owners and holders (an administrator sees every
-  name and this server's conflicts; a user the names she owns).
+  name and this server's conflicts; a user the names she owns); an empty `holders` is a name
+  on record that no server has).
 
 DuckDB may run a `CREATE TABLE ... AS` into an attached PostgreSQL database inside that
 database, as one query (`postgres_query`), also under `EXPLAIN ANALYZE`: it is checked as a
@@ -2618,6 +2627,19 @@ policy bindings to the new name; permissions are installed before the renamed ob
 be exposed. An existing name used with `CREATE ... IF NOT EXISTS` retains its owner.
 Creating a new object first removes stale records for that name, and fails if that cleanup
 cannot reach the access-control store.
+
+A statement in a transaction that began before a table, view or schema was dropped, replaced or
+renamed may be refused (`... was dropped, replaced or renamed by a transaction this one does not
+see ...`), as may one that runs while such a change is not committed yet: run it again in a new
+transaction, once the other one has ended. An owner replacing or swapping its own table
+refuses nobody whose grants stay the same, and an administrator is never refused. Rolling a
+replacement back puts the name's owner, grants and policies back as they were.
+
+A DuckLake table is read at an older version (`AT (VERSION => ...)`, `AT (TIMESTAMP => ...)`) by
+everyone its grants allow while its name is a table now and has been that one table in every
+version the catalog keeps. After a drop, a rename or `CREATE OR REPLACE TABLE`, the name's older
+versions are read by an administrator only; for a name in use again, until `ducklake_expire_snapshots()` has removed the
+versions of the earlier table.
 
 For ownership rows left by older versions, `DROP USER` and `DROP ROLE` check whether each
 owned object still exists. Confirmed missing objects in attached catalogs no longer block
@@ -3350,7 +3372,7 @@ it keeps a node in the cluster while running its client queries locally by defau
   The lab's node certificates last 825 days: `hardcharger cluster init --overwrite` writes a
   new set (and a new password and secret key) when they run out.
 - **A cluster on Kubernetes, in one command.** The Helm chart in `helm/hardcharger` runs a
-  cluster as a StatefulSet: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.1 --set cluster.nodes=3` gives
+  cluster as a StatefulSet: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.2 --set cluster.nodes=3` gives
   three nodes named after their pods, a cluster CA and a certificate per node minted by the
   chart (kept across upgrades; the CA's key in a Secret no pod mounts), the peer list from the
   pods' stable names, a generated administrator password and secret key, and a Service for

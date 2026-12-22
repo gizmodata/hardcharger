@@ -188,7 +188,7 @@ that client's statements.
 
 - **Kubernetes:** the Helm chart in [`helm/hardcharger`](../helm/hardcharger/README.md) runs
   a cluster as a StatefulSet, mints the certificates, and wires up the peers or the
-  PostgreSQL store: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.1 --set cluster.nodes=3`
+  PostgreSQL store: `helm install lake oci://ghcr.io/gizmodata/charts/hardcharger --version 2.15.2 --set cluster.nodes=3`
   (each release publishes the chart under its own version).
 - **Docker Compose:** [`docker/cluster/compose.yml`](../docker/cluster/compose.yml) runs
   three nodes of the release image on one machine.
