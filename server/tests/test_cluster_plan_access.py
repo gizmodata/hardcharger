@@ -8,7 +8,11 @@ would apply a second time; a view read with its owner's rights), the statement r
 and EXPLAIN DISTRIBUTED says why without naming any object, policy or value."""
 
 import json
+import shutil
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -291,3 +295,48 @@ def test_a_view_read_with_its_owners_rights_stays_on_one_node_and_hides_what_it_
     assert plan.get("eligible") != "true", plan
     assert "lake.main" not in str(plan) and '"t"' not in str(plan), plan
     assert "view with its owner's rights" in plan.get("reason", ""), plan
+
+
+def test_a_lake_attached_on_two_nodes_at_once_keeps_its_grants(lake_cluster, tmp_path):
+    """Each node's own ATTACH meets the other's, replayed: one of the two fails ("already
+    exists"). It left the attached catalog marked as one that could not be listed, and users
+    were refused in it on that node until its next ATTACH."""
+    a, b, _ = lake_cluster
+    here = [node.running.admin() for node in (a, b, b)]
+    wait_for_grants_on(node=b, user="pat", sql="SELECT count(*) FROM lake.main.t")
+    pat = session_of(node=b, user="pat")
+    last = {}
+
+    def reads(name: str) -> bool:
+        try:
+            pat.rows(sql=f"SELECT count(*) FROM {name}.main.t")
+            return True
+        except Exception as error:  # noqa: BLE001
+            last[name] = str(error)[:300]
+            return False
+
+    refused = []
+    for n in range(60):  # each ATTACH lists every catalog again, so many more would be slow
+        name = f"race{n}"
+        shutil.copy(tmp_path / "lake" / "lake.ducklake", tmp_path / "lake" / f"{name}.ducklake")
+        attach = (f"ATTACH IF NOT EXISTS 'ducklake:{tmp_path}/lake/{name}.ducklake' AS {name} "
+                  f"(READ_ONLY, DATA_PATH '{tmp_path}/lake/files/')")
+        together = threading.Barrier(len(here))
+
+        def run(session, wait: float, sql: str = attach, start: threading.Barrier = together) -> None:
+            start.wait()
+            time.sleep(wait)  # the second and third meet the first at different points
+            try:
+                session.execute(sql=sql)
+            except Exception as error:  # noqa: BLE001
+                assert "already exists" in str(error), error
+
+        with ThreadPoolExecutor(max_workers=len(here)) as pool:
+            for done in [pool.submit(run, session=session, wait=0.0007 * k * (1 + n % 2)) for k, session in enumerate(here)]:
+                done.result()
+        # Granted on node-b, so the grant applies there at once; checked before the next ATTACH,
+        # which lists the earlier catalogs again.
+        here[1].execute(sql=f"GRANT SELECT ON {name}.main.t TO analysts")
+        if not eventually(check=lambda of=name: reads(of), timeout=2):
+            refused.append(last[name])
+    assert not refused, (len(refused), refused[0])

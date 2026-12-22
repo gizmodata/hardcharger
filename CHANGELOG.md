@@ -30,6 +30,9 @@ own changelog in `python/CHANGELOG.md`.
   `SHOW NAME HOLDERS` also lists owned names that no server has, and the refusal mentions
   other servers only when one may have the name.
   [#154](https://github.com/gizmodata/hardcharger/issues/154)
+- **Access control in a cluster:** when two nodes attached a catalog of the same name at the
+  same moment, one of them could go on refusing users in it, whatever they were granted,
+  until its next `ATTACH` or restart.
 - The **Cluster** page waits for a status query in flight before it closes its session
   on Refresh or after writing the TPC-H sample. Before, it closed the session under
   the running query, and the browser logged the cut-off response as an error
