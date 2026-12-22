@@ -34,7 +34,7 @@
 
 <p align="center"><a href="#try-a-three-node-cluster">Try a three-node cluster locally</a> · <a href="https://docs.hardcharger.gizmodata.com/guides/distributed/">Distributed query guide</a></p>
 
-<p align="center">For a managed single-node server:</p>
+<p align="center">For a managed server or distributed cluster:</p>
 <p align="center">
   <a href="https://gizmodata.com/cloud"><img src="docs/assets/gizmodata-cloud-badge.png" alt="Run it on GizmoData Cloud" height="48"></a>
 </p>
@@ -2776,8 +2776,8 @@ certificate's thumbprint).
 
 <a href="https://gizmodata.com/cloud"><img src="docs/assets/gizmodata-cloud-badge.png" alt="Run it on GizmoData Cloud" height="40"></a>
 
-Distributed clusters are coming soon to [GizmoData Cloud](https://gizmodata.com/cloud), the
-easiest way to run them. To run a cluster yourself, start with the
+[GizmoData Cloud](https://gizmodata.com/cloud) runs distributed clusters of 2 to 64 workers, and
+is the easiest way to run one. To run a cluster yourself, start with the
 **[distributed query guide](docs/distributed.md)**: what it is, when to use it, a cluster on
 one machine in one command, setting one up, how the planner decides, and the settings. This
 section is the full reference.
