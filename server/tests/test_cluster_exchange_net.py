@@ -26,13 +26,13 @@ LONG_PRODUCER = "SELECT i AS k FROM range(3000000000000) t(i) WHERE hash(i) % 10
 REFUSAL = "is internal to the cluster's exchange: only a stage session the server opened"
 
 
-def three_nodes(launcher, pki, args=()):
+def three_nodes(launcher, pki, args=(), node_timeout: int = NODE_TIMEOUT):
     cluster_id = str(uuid.uuid4())
     ports = [free_port() for _ in range(3)]
     names = ["node-a", "node-b", "node-c"]
     nodes = [start_node(launcher=launcher, pki=pki, cluster_id=cluster_id, node_name=name, cluster_port=port,
                         peers=[f"https://127.0.0.1:{p}" for p in ports if p != port],
-                        args=["--cluster-node-timeout-seconds", str(NODE_TIMEOUT),
+                        args=["--cluster-node-timeout-seconds", str(node_timeout),
                               "--init-sql-commands", "SET threads=2", *args])
              for name, port in zip(names, ports)]
     assert eventually(check=lambda: all(alive_names(node=n) == set(names) for n in nodes), timeout=30)
@@ -382,12 +382,13 @@ def sent_bytes(nodes) -> int:
     return total
 
 
-# Serial, as the file's other timing gates: the nodes' 2 s timeout is the lost-node tests', and
-# 60M rows across three nodes next to another worker's suites stalled a node's connection that long
-# (ASan, 2026-12-09).
+# Nodes with the default node timeout (30 s): the other tests' 2 s is for the lost-node ones, and
+# 60M rows across three nodes on one machine stalled a node's connection that long, next to
+# another worker's suites (ASan, 2026-12-09) and alone on a 4-core runner (Linux Arm, 2026-12-21).
 @pytest.mark.serial
-def test_throughput_over_mutual_tls(cluster):
-    nodes, session = cluster
+def test_throughput_over_mutual_tls(launcher, pki):
+    nodes = three_nodes(launcher=launcher, pki=pki, node_timeout=30)
+    session = nodes[0].running.admin()
     n = int(os.environ.get("HC_XNET_ROWS", "20000000"))
     producer = f"SELECT i AS k, repeat('x', 100) || i AS pad FROM range({n}) t(i)"
     before = sent_bytes(nodes)
@@ -400,3 +401,5 @@ def test_throughput_over_mutual_tls(cluster):
     print(f"exchange over mTLS: {3 * n} rows, {crossed / 2**20:.0f} MiB between nodes in {took:.1f} s: "
           f"{crossed / took / 2**20:.0f} MiB/s across the cluster, {crossed / 6 / took / 2**20:.0f} MiB/s per ordered "
           f"node pair (3 nodes on one laptop, end to end incl. producing and consuming)")
+    session.close()
+    session.client.close()

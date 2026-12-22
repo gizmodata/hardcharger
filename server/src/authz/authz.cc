@@ -658,14 +658,21 @@ void CatalogAdoption::Commit(duckdb_v2_connection_handle connection) {
   // schemas or its metadata catalog. A concurrent metadata transaction may
   // postpone enumeration, but its guard must still protect this lake.
   bool committed_alias = false;
-  if (database_id_) {
+  // The committed database under this attachment's name, read while no other change of the
+  // name is pending. Attached() could not record it when one was (another ATTACH of the same
+  // name, which then failed): it is recorded here, so that the catalog is listed. Left out, it
+  // would keep its conflict marker, and no user's records would apply, until a later ATTACH.
+  const auto note_committed = [&](const dd::AttachedDatabase& db) {
+    if (!database_id_) database_id_ = db.oid;
+    if (db.oid != *database_id_) return;
+    engine_->pending_attachments()->NoteMetadata(alias_, metadata_);
+    committed_alias = true;
+  };
+  {
     auto identity = engine_->pending_attachments()->Inspect(alias_, token_, PendingAttachments::InspectionKind::kIdentity);
     if (identity) {
       const auto db = manager.GetDatabase(dd::Identifier(alias_));
-      if (db && db->oid == *database_id_) {
-        engine_->pending_attachments()->NoteMetadata(alias_, metadata_);
-        committed_alias = true;
-      }
+      if (db) note_committed(*db);
     }
   }
   // As at startup, revisit previously attached sources (including any that failed
@@ -680,10 +687,7 @@ void CatalogAdoption::Commit(duckdb_v2_connection_handle connection) {
       continue;
     }
     if (IdentifiersEqual(name, alias_)) {
-      if (!database_id_) {
-        unlisted.insert(name);
-        continue;
-      }
+      if (!database_id_) note_committed(*db);  // the other change ended since
       if (*database_id_ != db->oid) continue;
     }
     auto committed = [&] {
