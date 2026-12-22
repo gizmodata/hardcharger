@@ -19,14 +19,14 @@ no cluster thread starts, and no new setting is required.
 <a href="https://gizmodata.com/cloud"><img src="assets/gizmodata-cloud-badge.png" alt="Run it on GizmoData Cloud" height="48"></a>
 
 GizmoData Cloud is the easiest way to run Hardcharger, and for a cluster even more so:
-certificates, membership, shared storage and upgrades are taken care of. Distributed
-clusters are coming soon to GizmoData Cloud, with workers of equal size and two modes:
+certificates, membership, shared storage and upgrades are taken care of. When you create a
+cluster there, choose **Distributed**, a machine size, 2 to 64 workers of that size, and a mode:
 
-- **Fast:** nodes exchange rows directly, within one zone.
-- **Resilient:** nodes exchange rows through object storage, across zones.
+- **Fast** (the default): nodes exchange rows directly, within one zone.
+- **Resilient:** nodes exchange rows through object storage, and can run in different zones.
 
-Until then, GizmoData Cloud runs single-node Hardcharger, and the rest of this page shows
-how to run a cluster yourself.
+You connect to one endpoint, as with a single server. The rest of this page shows how to run
+a cluster yourself.
 
 ## When to use a cluster
 
