@@ -120,7 +120,7 @@ def test_arrow_types_ingest_as_their_duckdb_types(session):
         "llview": pa.LargeListViewArray.from_arrays(offsets=pa.array([0], type=pa.int64()),
                                                     sizes=pa.array([1], type=pa.int64()),
                                                     values=pa.array([7], type=pa.int32())),
-        "months": pa.array([14], type=pa.month_interval()) if hasattr(pa, "month_interval") else None,
+        "months": pa.array([(14,)], type=pa.month_interval()) if hasattr(pa, "month_interval") else None,
         "ree": pa.RunEndEncodedArray.from_arrays(run_ends=pa.array([1], type=pa.int32()), values=pa.array(["ree"])),
         "uuid": pa.ExtensionArray.from_storage(typ=pa.uuid(), storage=pa.array([b"0123456789abcdef"], type=pa.binary(16))),
         "b8": pa.ExtensionArray.from_storage(typ=pa.bool8(), storage=pa.array([1], type=pa.int8())),
@@ -141,6 +141,9 @@ def test_arrow_types_ingest_as_their_duckdb_types(session):
     assert row == {"sview": "view", "bview": "bv", "fsb": "abcd", "dict": "dict", "dec32": "12.34", "dec64": "123.456",
                    "lview": "[1, 2]", "llview": "[7]", "ree": "ree", "uuid": "30313233-3435-3637-3839-616263646566",
                    "b8": "true", "sunion": "u"}, row
+    if "months" in columns:  # pyarrow 27 and later
+        months = session.query(sql="SELECT months::VARCHAR AS months FROM arrow_types_ingest").to_pylist()
+        assert months == [{"months": "1 year 2 months"}], months
 
 
 def test_unsupported_arrow_type_is_refused_not_stored_as_varchar(session):
