@@ -625,7 +625,7 @@ jobs:
           test "$(export LC_ALL=C; cd "$bin" && printf '%s ' *)" = "hardcharger-server.exe hardcharger.exe "
           # An unsigned copy, which the signature check must refuse (below).
           cp "$bin/hardcharger.exe" "$(cygpath -u "$RUNNER_TEMP")/unsigned-proof.exe"
-      - uses: azure/login@v3.1.0
+      - uses: azure/login@v3.1.1
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -727,7 +727,7 @@ jobs:
             -bindpath "$(cygpath -w "$PWD/installer")" \
             -ext WixToolset.UI.wixext -o "Hardcharger-${{ matrix.name }}.msi"
           ls -la "Hardcharger-${{ matrix.name }}.msi"
-      - uses: azure/login@v3.1.0
+      - uses: azure/login@v3.1.1
         if: inputs.sign
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
