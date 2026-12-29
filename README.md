@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/gizmodata/hardcharger"><img src="https://img.shields.io/badge/GitHub-gizmodata%2Fhardcharger-blue.svg?logo=Github" alt="GitHub repository"></a>
   <a href="https://github.com/gizmodata/hardcharger/actions/workflows/server.yml"><img src="https://github.com/gizmodata/hardcharger/actions/workflows/server.yml/badge.svg" alt="CI"></a>
   <a href="https://pypi.org/project/hardcharger/"><img src="https://img.shields.io/pypi/v/hardcharger?logo=pypi&amp;label=PyPI%20server" alt="PyPI version"></a>
   <a href="https://pypi.org/project/hardcharger/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&amp;logoColor=white" alt="Python 3.10 or later"></a>
