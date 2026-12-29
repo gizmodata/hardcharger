@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/gizmodata/hardcharger"><img src="https://img.shields.io/badge/GitHub-gizmodata%2Fhardcharger-blue.svg?logo=Github" alt="GitHub repository"></a>
   <a href="https://pypi.org/project/hardcharger/"><img src="https://img.shields.io/pepy/dt/hardcharger.svg" alt="PyPI Downloads"></a>
   <a href="https://pypi.org/project/hardcharger/"><img src="https://img.shields.io/badge/PyPI-hardcharger-blue.svg?logo=PyPI" alt="PyPI: hardcharger"></a>
   <a href="https://pypi.org/project/adbc-driver-hardcharger/"><img src="https://img.shields.io/badge/PyPI-adbc--driver--hardcharger-blue.svg?logo=PyPI" alt="PyPI: adbc-driver-hardcharger"></a>
